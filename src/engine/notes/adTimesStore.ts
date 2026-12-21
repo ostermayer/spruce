@@ -11,6 +11,7 @@ import { AdTimesMaps, AdTimesUpdate, holdsEpisodeAdTimes, holdsFinalAdTimes, pla
 import { planAdTimesAsk } from './adTimesAsk';
 import { anyAdPollAudience } from './adTimesPolling';
 import { AdTimesEpisode, AdTimesService, createAdTimesService } from './adTimesService';
+import { PersistedAdAskHold } from './adAskHolds';
 import { DAI_TIER_B_ENABLED, DAI_TRACK_V2_ENABLED } from './daiFlags';
 import {
   EpisodeNote,
@@ -36,6 +37,10 @@ export interface AdTimesStore {
   holdsPartial(episodeKey: string): boolean;
   /** Whether this episode already has a settled episode-key final (including an ad-free final). */
   holdsEpisodeFinal(episodeKey: string): boolean;
+  /** Hydrates persisted final episode keys (including ad-free finals) loaded at startup. */
+  hydrateFinals(episodeKeys: readonly string[]): void;
+  /** Hydrates persisted terminal/timed ad-ask holds loaded at startup. */
+  hydrateHolds(holds: readonly PersistedAdAskHold[]): void;
 }
 
 /** Resolves a library episode as it is now (settings, privacy, subscription), or null when it is gone. */
@@ -85,8 +90,10 @@ export function createAdTimesStore(
   onEpisodeFinal?: OnEpisodeFinal
 ): AdTimesStore {
   const partialKeys = new Set<string>();
-  /** Episodes with a final this session, an ad-free one too (it keeps nothing in the maps). */
+  /** Episodes with a final (session or persisted at startup), including ad-free finals. */
   const finalKeys = new Set<string>();
+  /** Episode keys that currently have a persisted hold in `pine_notes.db`. */
+  const persistedHoldKeys = new Set<string>();
 
   /** An exact final fits one file: the episode's own ad times and state stay for a stream. */
   const putExact = async (u: AdTimesUpdate, updatedAt?: number): Promise<NoteAdSegment[]> => {
@@ -153,10 +160,34 @@ export function createAdTimesStore(
       void put(update);
     },
     isAudience: (episodeIds) => isAudienceNow(episodeIds, resolve),
+    onPersistHold: (hold) => {
+      persistedHoldKeys.add(hold.episodeKey);
+      void NotesStorage.saveAdAskHold(hold).catch(() => {});
+    },
+    onClearHold: (episodeKey) => {
+      if (!persistedHoldKeys.delete(episodeKey)) return;
+      void NotesStorage.deleteAdAskHold(episodeKey).catch(() => {});
+    },
   });
 
   const holdsEpisodeFinal = (episodeKey: string): boolean =>
     finalKeys.has(episodeKey) || (!partialKeys.has(episodeKey) && holdsEpisodeAdTimes(get(), episodeKey));
 
-  return { service, put, holdsPartial: (episodeKey) => partialKeys.has(episodeKey), holdsEpisodeFinal };
+  const hydrateFinals = (episodeKeys: readonly string[]) => {
+    for (const key of episodeKeys) finalKeys.add(key);
+  };
+
+  const hydrateHolds = (holds: readonly PersistedAdAskHold[]) => {
+    for (const hold of holds) persistedHoldKeys.add(hold.episodeKey);
+    service.hydrateHolds(holds);
+  };
+
+  return {
+    service,
+    put,
+    holdsPartial: (episodeKey) => partialKeys.has(episodeKey),
+    holdsEpisodeFinal,
+    hydrateFinals,
+    hydrateHolds,
+  };
 }

@@ -3,7 +3,16 @@ import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 
 import { selectCachedAdTimestamps, upsertAdTimestampsRow } from '../notes/adTimestampRows';
-import { EpisodeNote } from '../notes/notesModel';
+import {
+  AD_ASK_LONG_HOLD_PERSIST_MS,
+  deleteAdAskHoldRow,
+  MAX_PERSISTED_AD_ASK_HOLDS,
+  persistedHoldForError,
+  persistedHoldForReason,
+  selectAdAskHolds,
+  upsertAdAskHoldRow,
+} from '../notes/adAskHolds';
+import { EpisodeNote, NotesApiError } from '../notes/notesModel';
 import {
   deletePersonalNoteRow,
   selectAllNotes,
@@ -652,5 +661,91 @@ describe('1.0.3 review: ad times keep the length of their own cut (Astra F12, F1
       .prepare('UPDATE episode_notes SET ad_segments_json = ?, updated_at = ? WHERE id = ?')
       .run(LATER_CUT_ADS, 1_700_000_900_000, KEY(9));
     assert.equal((await selectNote(db, KEY(9)))?.possibleAdSegments, undefined);
+  });
+});
+
+describe('Caching fixes Round 1 — A3: persisted ad-free finals & bounded ad-ask holds', () => {
+  it('selectCachedAdTimestamps returns finalEpisodeKeys for ad-free episodeKey rows without polluting adSegments maps', async () => {
+    const db = await freshDatabase();
+    await upsertAdTimestampsRow(db, {
+      key: KEY(20),
+      type: 'episodeKey',
+      adSegments: [],
+      possibleAdSegments: [],
+      durationSec: 2400,
+      updatedAt: 1_700_000_000_000,
+    });
+    const cached = await selectCachedAdTimestamps(db);
+    assert.deepEqual(cached.finalEpisodeKeys, [KEY(20)]);
+    assert.equal(cached.byEpisodeKey[KEY(20)], undefined);
+    assert.equal(cached.possibleByEpisodeKey[KEY(20)], undefined);
+    assert.equal(cached.durationSecByEpisodeKey[KEY(20)], 2400);
+  });
+
+  it('persists terminal holds with expiry, drops expired/non-terminal holds, and bounds at 500 dropping oldest', async () => {
+    const db = await freshDatabase();
+    const now = 1_800_000_000_000;
+
+    const tooLong = persistedHoldForReason(KEY(1), 'too_long', Infinity, now);
+    const failed = persistedHoldForReason(KEY(2), 'failed', now + 86_400_000, now);
+    const unverified = persistedHoldForReason(KEY(3), 'unverified', now + 600_000, now);
+    const capped = persistedHoldForReason(KEY(4), 'capped', now + 3_600_000, now);
+    const pubReq = persistedHoldForError(
+      KEY(5),
+      new NotesApiError('INVALID_INPUT', 'Public only', { statusCode: 400, serverCode: 'PUBLIC_FEED_REQUIRED' }),
+      now
+    );
+    const other400 = persistedHoldForError(
+      KEY(6),
+      new NotesApiError('INVALID_INPUT', 'Bad request', { statusCode: 400, serverCode: 'INVALID_REQUEST' }),
+      now
+    );
+
+    assert.ok(tooLong && tooLong.untilMs === now + AD_ASK_LONG_HOLD_PERSIST_MS);
+    assert.ok(failed && failed.untilMs === now + 86_400_000);
+    assert.ok(unverified && unverified.untilMs === now + 600_000);
+    assert.equal(capped, null, 'capped is not persisted as a terminal hold');
+    assert.ok(pubReq && pubReq.reason === 'PUBLIC_FEED_REQUIRED');
+    assert.equal(other400, null);
+
+    await upsertAdAskHoldRow(db, tooLong!, now);
+    await upsertAdAskHoldRow(db, failed!, now);
+    await upsertAdAskHoldRow(db, unverified!, now);
+    await upsertAdAskHoldRow(db, pubReq!, now);
+
+    const loaded = await selectAdAskHolds(db, now + 1);
+    assert.equal(loaded.length, 4);
+    assert.deepEqual(loaded.map((h) => h.episodeKey).sort(), [KEY(1), KEY(2), KEY(3), KEY(5)].sort());
+
+    // Expired hold (unverified at +10m) is dropped on read.
+    const afterTenMin = await selectAdAskHolds(db, now + 600_001);
+    assert.equal(afterTenMin.some((h) => h.episodeKey === KEY(3)), false);
+    assert.equal(afterTenMin.length, 3);
+
+    // Explicit delete removes a cleared hold.
+    await deleteAdAskHoldRow(db, KEY(2), now + 1);
+    const afterDelete = await selectAdAskHolds(db, now + 1);
+    assert.equal(afterDelete.some((h) => h.episodeKey === KEY(2)), false);
+
+    // Bounded at 500 rows, dropping the oldest updatedAt entries.
+    assert.equal(MAX_PERSISTED_AD_ASK_HOLDS, 500);
+    const dbBounded = await freshDatabase();
+    for (let i = 1; i <= 505; i += 1) {
+      await upsertAdAskHoldRow(
+        dbBounded,
+        {
+          episodeKey: KEY(i),
+          reason: 'too_long',
+          untilMs: now + AD_ASK_LONG_HOLD_PERSIST_MS,
+          updatedAt: now + i,
+        },
+        now + i
+      );
+    }
+    const bounded = await selectAdAskHolds(dbBounded, now + 1000);
+    assert.equal(bounded.length, 500);
+    const keys = new Set(bounded.map((h) => h.episodeKey));
+    for (let i = 1; i <= 5; i += 1) assert.equal(keys.has(KEY(i)), false, `oldest ${i} dropped`);
+    for (let i = 6; i <= 505; i += 1) assert.equal(keys.has(KEY(i)), true, `newer ${i} kept`);
   });
 });

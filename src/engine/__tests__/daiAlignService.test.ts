@@ -10,6 +10,7 @@ import {
   DAI_TRACK_ALIGN_VERSION,
   DaiAlignmentRecord,
   DaiTrackAlignmentRecord,
+  hasSettledDaiAlignmentForPolicy,
   selectAllSettledDaiRows,
   selectSettledDaiRows,
   selectSettledDaiTrackRows,
@@ -678,5 +679,45 @@ describe('DAI alignment: Smart Skip treats an aligned result as exact for that f
     assert.equal(decodedWindowFrom({ startSec: 0, phases: [''], fileDurationSec: 1 }).phases[0].length, 0);
     assert.throws(() => decodedWindowFrom({ startSec: 0, phases: ['A'], fileDurationSec: 1 }));
     assert.throws(() => decodedWindowFrom({ startSec: 0, phases: [], fileDurationSec: 1 }));
+  });
+
+  it('checks settled DAI alignment against active v2 and Tier B flags (A3)', () => {
+    const v1 = record({ version: DAI_ALIGN_VERSION, status: 'aligned' });
+    const v2TierA: DaiTrackAlignmentRecord = {
+      episodeKey: KEY,
+      contentHash: HASH,
+      trackSha256: 'a'.repeat(64),
+      timelineDigest: 'b'.repeat(64),
+      adLibrarySha256: '',
+      version: DAI_TRACK_ALIGN_VERSION,
+      tier: 'A',
+      status: 'aligned',
+      coverage: 0.9,
+      adSegments: [{ startSec: 10, endSec: 50, source: 'ai', confidence: 0.95 }],
+      possibleAdSegments: [],
+      showRuns: [{ startSec: 50, endSec: 600 }],
+      attempts: 1,
+      updatedAt: 2000,
+    };
+    const v2TierB: DaiTrackAlignmentRecord = {
+      ...v2TierA,
+      adLibrarySha256: 'c'.repeat(64),
+      tier: 'B',
+      updatedAt: 3000,
+    };
+
+    const withV1 = withAlignedRecords(empty, [v1], { v2Enabled: false, tierBEnabled: false });
+    assert.equal(hasSettledDaiAlignmentForPolicy(withV1, fileKey, { v2Enabled: false, tierBEnabled: false }), true);
+    assert.equal(hasSettledDaiAlignmentForPolicy(withV1, fileKey, { v2Enabled: true, tierBEnabled: false }), false);
+
+    const withV2A = withAlignedRecords(empty, [v2TierA], { v2Enabled: true, tierBEnabled: false });
+    assert.equal(hasSettledDaiAlignmentForPolicy(withV2A, fileKey, { v2Enabled: true, tierBEnabled: false }), true);
+    assert.equal(hasSettledDaiAlignmentForPolicy(withV2A, fileKey, { v2Enabled: true, tierBEnabled: true }), false);
+
+    const withV2B = withAlignedRecords(empty, [v2TierB], { v2Enabled: true, tierBEnabled: true });
+    assert.equal(hasSettledDaiAlignmentForPolicy(withV2B, fileKey, { v2Enabled: true, tierBEnabled: true }), true);
+    // Late Tier A record never downgrades a settled Tier B verdict.
+    const afterLateA = withAlignedRecords(withV2B, [v2TierA], { v2Enabled: true, tierBEnabled: true });
+    assert.equal(hasSettledDaiAlignmentForPolicy(afterLateA, fileKey, { v2Enabled: true, tierBEnabled: true }), true);
   });
 });

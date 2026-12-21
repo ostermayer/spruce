@@ -7955,3 +7955,193 @@ describe('Caching fixes Round 1 — A2: captureEpisodeNow dedupe, failed auto-sk
     assert.ok(src.includes('retryingKeysRef.current.delete(note.episodeKey);'));
   });
 });
+
+describe('Caching fixes Round 1 — A3: persisted ad-free finals, holds, and ensureAdTimestampsForEpisode short-circuits', () => {
+  type A3Store = {
+    initializeNotes: () => Promise<void>;
+    ensureAdTimestampsForEpisode: (input: Record<string, unknown>) => Promise<NoteAdSegment[]>;
+    askForAdTimes: (input: Record<string, unknown>) => Promise<void>;
+    pauseAdTimesPolling: () => void;
+    alignedAdSegmentsByFile: Record<string, NoteAdSegment[]>;
+    alignedVersionByFile: Record<string, number>;
+    alignedTierByFile: Record<string, 'A' | 'B'>;
+    episodeContentHashById: Record<string, { contentHash: string; downloadedAt?: number }>;
+    daiAlignmentsLoaded: boolean;
+  };
+
+  function sampleEp(suffix: string) {
+    return {
+      episodeId: `ep-a3-${suffix}`,
+      podcastId: 'pod-a3',
+      podcastTitle: 'A3 Show',
+      episodeTitle: `Episode ${suffix}`,
+      feedUrl: 'https://feeds.example.com/a3.xml',
+      episodeGuid: `guid-a3-${suffix}`,
+      mediaUrl: `https://cdn.example.com/a3-${suffix}.mp3`,
+      durationSec: 1800,
+    };
+  }
+
+  it('persists ad-free episodeKey finals across restarts so stream play and askForAdTimes make zero network calls', async () => {
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    let lookupCalls = 0;
+    let requestCalls = 0;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/ad-timestamps/lookup')) {
+        lookupCalls += 1;
+        return new Response(
+          JSON.stringify({ hit: true, matchType: 'episodeKey', adSegments: [], possibleAdSegments: [], durationSec: 1800 }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (url.endsWith('/ad-timestamps/request')) {
+        requestCalls += 1;
+        return new Response(JSON.stringify({ status: 'ready', adSegments: [], possibleAdSegments: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    try {
+      const ep = sampleEp('adfree');
+      const store1 = h.notesService.usePineNotesStore.getState() as unknown as A3Store;
+      await store1.initializeNotes();
+      const first = await store1.ensureAdTimestampsForEpisode(ep);
+      assert.deepEqual(first, []);
+      assert.equal(lookupCalls, 1);
+
+      // Same session: stream play short-circuits without hitting /ad-timestamps/lookup.
+      await store1.ensureAdTimestampsForEpisode(ep);
+      assert.equal(lookupCalls, 1);
+
+      // After app restart: persisted ad-free final hydrates at startup so neither lookup nor ask runs.
+      const relaunched = h.relaunch();
+      const store2 = relaunched.notesService.usePineNotesStore.getState() as unknown as A3Store;
+      await store2.initializeNotes();
+      await store2.ensureAdTimestampsForEpisode(ep);
+      await store2.askForAdTimes({ ...ep, smartSkipMode: 'auto' });
+      assert.equal(lookupCalls, 1, 'no stream lookup after restart for persisted ad-free final');
+      assert.equal(requestCalls, 0, 'no /ad-timestamps/request after restart for persisted ad-free final');
+      store2.pauseAdTimesPolling();
+    } finally {
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+
+  it('persists terminal ad-ask holds (too_long, failed, unverified, PUBLIC_FEED_REQUIRED) across restarts', async () => {
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    let requestCalls = 0;
+    const responsesByGuid: Record<string, () => Response> = {
+      'guid-a3-long': () =>
+        new Response(JSON.stringify({ status: 'unavailable', reason: 'too_long' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      'guid-a3-fail': () =>
+        new Response(JSON.stringify({ status: 'unavailable', reason: 'failed' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      'guid-a3-unver': () =>
+        new Response(JSON.stringify({ status: 'unavailable', reason: 'unverified' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      'guid-a3-pubreq': () =>
+        new Response(JSON.stringify({ error: 'PUBLIC_FEED_REQUIRED' }), {
+          status: 400,
+          headers: { 'content-type': 'application/json' },
+        }),
+    };
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/ad-timestamps/request')) {
+        requestCalls += 1;
+        const body = JSON.parse(String(init?.body ?? '{}')) as { guid?: string };
+        const responder = body.guid ? responsesByGuid[body.guid] : undefined;
+        assert.ok(responder, `expected responder for ${body.guid}`);
+        return responder();
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    try {
+      const store1 = h.notesService.usePineNotesStore.getState() as unknown as A3Store;
+      await store1.initializeNotes();
+      const eps = [sampleEp('long'), sampleEp('fail'), sampleEp('unver'), sampleEp('pubreq')];
+      for (const ep of eps) {
+        await store1.askForAdTimes({ ...ep, smartSkipMode: 'auto' });
+      }
+      assert.equal(requestCalls, 4);
+      // Let serialized KV writes settle before relaunching.
+      await (
+        h.notesStorage.NotesStorage as unknown as { loadAdAskHolds: () => Promise<unknown[]> }
+      ).loadAdAskHolds();
+
+      const relaunched = h.relaunch();
+      const store2 = relaunched.notesService.usePineNotesStore.getState() as unknown as A3Store;
+      await store2.initializeNotes();
+      for (const ep of eps) {
+        await store2.askForAdTimes({ ...ep, smartSkipMode: 'auto' });
+      }
+      assert.equal(requestCalls, 4, 'all 4 terminal holds survive restart and suppress /ad-timestamps/request');
+      store2.pauseAdTimesPolling();
+    } finally {
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+
+  it('ensureAdTimestampsForEpisode returns early for a download with a settled v2 DAI alignment', async () => {
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    let lookupCalls = 0;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/ad-timestamps/lookup')) lookupCalls += 1;
+      return new Response(JSON.stringify({ hit: false, adSegments: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    try {
+      const filePath = path.join(h.docsDir, 'a3-settled.mp3');
+      fs.writeFileSync(filePath, Buffer.from(Array.from({ length: 4096 }, (_, i) => i % 239)));
+      const fileUri = `file://${filePath}`;
+      const contentHash = crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+      const ep = sampleEp('dai');
+      const epKey = computeEpisodeKey({ feedUrl: ep.feedUrl, guid: ep.episodeGuid });
+      const fileKey = alignedFileKey(epKey, contentHash);
+      const settledAds: NoteAdSegment[] = [{ startSec: 45, endSec: 95, confidence: 0.95, source: 'ai' }];
+
+      h.pineStoreState.episodes = [
+        { id: ep.episodeId, downloadStatus: 'downloaded', localFileUri: fileUri, downloadedAt: 5000 },
+      ];
+      h.pineStoreState.fingerprintWindow = async () => ({ startSec: 0, phases: [], fileDurationSec: 0 });
+      await h.notesService.usePineNotesStore.getState().initializeNotes();
+      h.notesService.usePineNotesStore.setState({
+        daiAlignmentsLoaded: true,
+        // Even with empty RAM episodeContentHashById (cold start), noteLocalFile hashes first and short-circuits.
+        episodeContentHashById: {},
+        alignedAdSegmentsByFile: { [fileKey]: settledAds },
+        alignedVersionByFile: { [fileKey]: 2 },
+        alignedTierByFile: { [fileKey]: 'A' },
+      });
+
+      const store = h.notesService.usePineNotesStore.getState() as unknown as A3Store;
+      const result = await store.ensureAdTimestampsForEpisode({ ...ep, localFilePath: fileUri });
+      assert.deepEqual(result, settledAds);
+      assert.equal(lookupCalls, 0, 'settled v2 DAI download skips /ad-timestamps/lookup even on cold start');
+    } finally {
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+});

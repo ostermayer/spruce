@@ -23,6 +23,7 @@ import {
 import { AdTimesUpdate, classifyLookup, LookupReading, requestUpdate } from './adTimesMaps';
 import { AdPollOutcome, AdTimesPollers } from './adTimesPolling';
 import { AdTimeRetries } from './adTimeRetries';
+import { PersistedAdAskHold, persistedHoldForError, persistedHoldForReason } from './adAskHolds';
 import {
   AdTimesRequestAnswer,
   AdTimesRequestPayload,
@@ -55,6 +56,10 @@ export interface AdTimesServiceDeps {
   apply(update: AdTimesUpdate): void;
   /** Someone is about to hear one of these episodes now (`anyAdPollAudience`). */
   isAudience(episodeIds: ReadonlySet<string>): boolean;
+  /** Optional persistence hook for terminal/timed holds (`too_long`, `failed`, `unverified`, `PUBLIC_FEED_REQUIRED`). */
+  onPersistHold?(hold: PersistedAdAskHold): void;
+  /** Optional persistence cleanup when an episode later settles with a final answer. */
+  onClearHold?(episodeKey: string): void;
 }
 
 export interface AdTimesService {
@@ -64,6 +69,8 @@ export interface AdTimesService {
   watch(episodeKey: string, episodeId: string, retryAfterSec?: number): void;
   /** A lookup elsewhere said no job will run now: no ask until the reason's time. */
   hold(episodeKey: string, reason: AdTimesUnavailableReason, retryAfterSec?: number): void;
+  /** Hydrates persisted terminal/timed holds loaded at startup (never overwrites a live record). */
+  hydrateHolds(holds: readonly PersistedAdAskHold[]): void;
   /**
    * The episode final's anchors for a download a sampled-hash exact match answered: one lookup a
    * session, so the download is aligned all the same (final check, Carbon F2).
@@ -121,9 +128,13 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
   };
 
   const holdRecord = (episodeKey: string, reason: AdTimesUnavailableReason, retryAfterSec?: number) => {
+    const now = deps.now();
     transientRetryUntilMs.delete(episodeKey);
     retries.cancel(episodeKey);
-    records.set(episodeKey, { kind: 'held', untilMs: unavailableUntilMs(reason, deps.now(), retryAfterSec) });
+    const untilMs = unavailableUntilMs(reason, now, retryAfterSec);
+    records.set(episodeKey, { kind: 'held', untilMs });
+    const persisted = persistedHoldForReason(episodeKey, reason, untilMs, now);
+    if (persisted) deps.onPersistHold?.(persisted);
   };
 
   const pollOnce = async (episodeKey: string): Promise<AdPollOutcome> => {
@@ -144,6 +155,7 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
       transientRetryUntilMs.delete(episodeKey);
       retries.cancel(episodeKey);
       records.set(episodeKey, { kind: 'ready' });
+      deps.onClearHold?.(episodeKey);
     }
     if (reading.job === 'unavailable') holdRecord(episodeKey, reading.reason ?? 'unknown', reading.retryAfterSec);
     if (reading.job === 'none') {
@@ -198,6 +210,11 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
   const takeAnswer = (episodeKey: string, episodeId: string, answer: AdTimesRequestAnswer) => {
     transientRetryUntilMs.delete(episodeKey);
     retries.cancel(episodeKey);
+    if (answer.status === 'unavailable') {
+      holdRecord(episodeKey, answer.reason, answer.retryAfterSec);
+      rechecked.delete(episodeKey);
+      return;
+    }
     records.set(episodeKey, recordForAdTimesAnswer(answer, deps.now()));
     rechecked.delete(episodeKey);
     const update = requestUpdate(episodeKey, answer);
@@ -208,7 +225,10 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
     }
     // A final that came between the lookup and this ask has anchors the ask's answer leaves out:
     // one lookup brings them, for a download's alignment (review round 2, Astra F14).
-    if (answer.status === 'ready') void fetchAnchors(episodeKey);
+    if (answer.status === 'ready') {
+      deps.onClearHold?.(episodeKey);
+      fetchAnchorsOnce(episodeKey);
+    }
   };
 
   /** The episode final's anchors / full-track descriptor, from one lookup; nothing else is taken. False when it failed. */
@@ -252,11 +272,14 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
   };
 
   const takeError = (episodeKey: string, err: unknown) => {
-    const failure = recordForAdTimesError(err, deps.now());
+    const now = deps.now();
+    const failure = recordForAdTimesError(err, now);
     if (failure.record) records.set(episodeKey, failure.record);
     else records.delete(episodeKey);
+    const persisted = persistedHoldForError(episodeKey, err, now);
+    if (persisted) deps.onPersistHold?.(persisted);
     if (failure.holdAllUntilMs) holdAllUntilMs = Math.max(holdAllUntilMs, failure.holdAllUntilMs);
-    if (failure.comeBackLater) comeBackLater(episodeKey, (failure.retryAtMs ?? deps.now()) - deps.now());
+    if (failure.comeBackLater) comeBackLater(episodeKey, (failure.retryAtMs ?? now) - now);
     else if (failure.retryAtMs !== undefined) {
       transientRetryUntilMs.set(episodeKey, failure.retryAtMs);
       retries.schedule(episodeKey, failure.retryAtMs);
@@ -328,6 +351,16 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
     },
 
     hold: holdRecord,
+
+    hydrateHolds: (holds) => {
+      const now = deps.now();
+      for (const hold of holds) {
+        if (!Number.isFinite(hold.untilMs) || hold.untilMs <= now) continue;
+        if (!records.has(hold.episodeKey)) {
+          records.set(hold.episodeKey, { kind: 'held', untilMs: hold.untilMs });
+        }
+      }
+    },
 
     isPending: (episodeKey) => {
       const record = records.get(episodeKey);

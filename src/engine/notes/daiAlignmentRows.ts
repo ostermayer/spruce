@@ -338,6 +338,28 @@ export interface AlignedAdTimes {
   alignedShowRunsByFile?: Record<string, DaiShowRunSpan[]>;
   /** Highest settled alignment version applied for each file key (1 or 2). */
   alignedVersionByFile?: Record<string, number>;
+  /** Highest settled v2 tier applied for each file key (`'A'` or `'B'`; absent on v1 rows). */
+  alignedTierByFile?: Record<string, DaiTrackTier>;
+}
+
+/**
+ * Whether `fileKey` already holds a settled DAI alignment at the highest enabled version and tier.
+ * When `tierBEnabled` is true, a v2 Tier A row is NOT yet settled so a Tier B upgrade still runs once.
+ */
+export function hasSettledDaiAlignmentForPolicy(
+  maps: Pick<AlignedAdTimes, 'alignedVersionByFile' | 'alignedTierByFile'>,
+  fileKey: string,
+  policy: DaiAlignmentPolicy = {}
+): boolean {
+  const v2Enabled = policy.v2Enabled ?? DAI_TRACK_V2_ENABLED;
+  const tierBEnabled = policy.tierBEnabled ?? DAI_TIER_B_ENABLED;
+  const version = maps.alignedVersionByFile?.[fileKey] ?? 0;
+  const requiredVersion = v2Enabled ? DAI_TRACK_ALIGN_VERSION : DAI_ALIGN_VERSION;
+  if (version < requiredVersion) return false;
+  if (v2Enabled && tierBEnabled && maps.alignedTierByFile?.[fileKey] !== 'B') {
+    return false;
+  }
+  return true;
 }
 
 function isSupportedVersion(r: AnyDaiAlignmentRecord): boolean {
@@ -364,6 +386,7 @@ export function withAlignedRecords(
   const divergent = { ...maps.divergentFiles };
   const showRuns = { ...(maps.alignedShowRunsByFile ?? {}) };
   const versions = { ...(maps.alignedVersionByFile ?? {}) };
+  const tiers = { ...(maps.alignedTierByFile ?? {}) };
 
   for (const r of records) {
     if (r.status === 'failed' || !isSupportedVersion(r)) continue;
@@ -374,7 +397,20 @@ export function withAlignedRecords(
     const key = alignedFileKey(r.episodeKey, r.contentHash);
     const currentVersion = versions[key] ?? 0;
     if (r.version < currentVersion) continue;
+    if (
+      r.version === currentVersion &&
+      isTrackAlignmentRecord(r) &&
+      tiers[key] === 'B' &&
+      r.tier !== 'B'
+    ) {
+      continue;
+    }
     versions[key] = r.version;
+    if (isTrackAlignmentRecord(r)) {
+      tiers[key] = r.tier;
+    } else {
+      delete tiers[key];
+    }
     if (r.status === 'aligned') {
       ads[key] = r.adSegments;
       possible[key] = r.possibleAdSegments;
@@ -397,5 +433,6 @@ export function withAlignedRecords(
     divergentFiles: divergent,
     alignedShowRunsByFile: showRuns,
     alignedVersionByFile: versions,
+    alignedTierByFile: tiers,
   };
 }

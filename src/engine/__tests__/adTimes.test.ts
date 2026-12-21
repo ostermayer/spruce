@@ -1329,6 +1329,85 @@ describe('the ad times service', () => {
     await refused.service.ask(publicEpisode());
     assert.equal(refused.service.isRetrying(KEY), false);
   });
+
+  it('ready answer routes anchor lookup through fetchAnchorsOnce so follow-up lookup does not repeat (A3)', async () => {
+    const anchors = parseDaiAnchors(wireAnchors({ frames: randomFrames(5000, rng(7)), blocks: [{ startSec: 30, endSec: 300 }] }))!;
+    const final = { hit: true, matchType: 'episodeKey', adSegments: [ad(0, 30)], possibleAdSegments: [], durationSec: 320, daiAnchors: anchors } as AdTimestampsLookupResult;
+    const h = serviceHarness({
+      answers: [{ status: 'ready', adSegments: [ad(0, 30)], possibleAdSegments: [], durationSec: 320 }],
+      lookups: [final, final],
+    });
+    await h.service.ask(publicEpisode());
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(h.lookups.length, 1);
+    h.service.fetchAnchorsOnce(KEY);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(h.lookups.length, 1, 'anchorsFetched prevents a second lookup');
+  });
+
+  it('persists terminal holds via onPersistHold and honors hydrated holds until expiry (A3)', async () => {
+    const persisted: { episodeKey: string; reason: string; untilMs: number }[] = [];
+    const cleared: string[] = [];
+    const clock = fakeClock();
+    const requests: AdTimesRequestPayload[] = [];
+    const answers: (AdTimesRequestAnswer | Error)[] = [
+      { status: 'unavailable', reason: 'too_long' },
+      new NotesApiError('INVALID_INPUT', 'public only', { statusCode: 400, serverCode: 'PUBLIC_FEED_REQUIRED' }),
+    ];
+    const svc = createAdTimesService({
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+      request: async (p) => {
+        requests.push(p);
+        const next = answers.shift() ?? { status: 'ready', adSegments: [], possibleAdSegments: [] };
+        if (next instanceof Error) throw next;
+        return next;
+      },
+      lookup: async () => ({ result: { hit: false, adSegments: [] } }),
+      resolve: () => publicEpisode(),
+      holdsFinal: () => false,
+      apply: () => {},
+      isAudience: () => true,
+      onPersistHold: (hold) => persisted.push(hold),
+      onClearHold: (k) => cleared.push(k),
+    });
+
+    await svc.ask(publicEpisode());
+    const ep2 = publicEpisode({ episodeId: 'ep-202', episodeGuid: 'coin-stories-ep-202' });
+    await svc.ask(ep2);
+    assert.deepEqual(
+      persisted.map((p) => p.reason),
+      ['too_long', 'PUBLIC_FEED_REQUIRED']
+    );
+
+    // Hydrate into a fresh service (simulating app restart) and verify no asks until expiry.
+    const restartedRequests: AdTimesRequestPayload[] = [];
+    const restarted = createAdTimesService({
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+      request: async (p) => {
+        restartedRequests.push(p);
+        return { status: 'ready', adSegments: [], possibleAdSegments: [] };
+      },
+      lookup: async () => ({ result: { hit: false, adSegments: [] } }),
+      resolve: () => publicEpisode(),
+      holdsFinal: () => false,
+      apply: () => {},
+      isAudience: () => true,
+      onClearHold: (k) => cleared.push(k),
+    });
+    restarted.hydrateHolds([
+      { episodeKey: KEY, reason: 'failed', untilMs: START_MS + 60_000, updatedAt: START_MS },
+    ]);
+    await restarted.ask(publicEpisode());
+    assert.equal(restartedRequests.length, 0, 'hydrated hold suppresses ask after restart');
+    clock.skip(60_000);
+    await restarted.ask(publicEpisode());
+    assert.equal(restartedRequests.length, 1, 'expired hydrated hold allows asking again');
+    assert.equal(cleared.includes(KEY), true, 'ready clears the previously persisted hold');
+  });
 });
 
 describe('store wiring: ask as the download starts, not when it ends', () => {
@@ -1429,5 +1508,12 @@ describe('store wiring: ask as the download starts, not when it ends', () => {
     assert.ok(background.includes('pauseAdTimesPolling()'));
     const foreground = between(layoutSrc, 'const returnedFromBackground', 'pollPendingJobs');
     assert.ok(foreground.includes('resumeAdTimesPolling()'));
+  });
+
+  it('skips duplicate askForEpisodeAdTimes on silentStreamCache when playEpisode already asked (A3)', () => {
+    const download = between(storeSrc, 'downloadEpisode: async (episodeId, options = {}) => {', 'drainQueuedDownloads: async () => {');
+    assert.ok(download.includes('if (!(silentStreamCache && adTimesAskedOnPlayEpisodeId === episodeId))'));
+    const play = between(storeSrc, 'Non-blocking lookup/pre-warm of hashed ad timestamps', 'maybeAutoArchiveEpisode');
+    assert.ok(play.includes('adTimesAskedOnPlayEpisodeId = episodeId;'));
   });
 });
