@@ -12,7 +12,9 @@ import { planAdTimesAsk } from './adTimesAsk';
 import { anyAdPollAudience } from './adTimesPolling';
 import { AdTimesEpisode, AdTimesService, createAdTimesService } from './adTimesService';
 import { PersistedAdAskHold } from './adAskHolds';
+import { DaiTrackTier, hasSettledDaiAlignmentForPolicy } from './daiAlignmentRows';
 import { DAI_TIER_B_ENABLED, DAI_TRACK_V2_ENABLED } from './daiFlags';
+import { alignedFileKey, DownloadContentHash, resolveAlignedContentHash } from '../playback/smartSkip';
 import {
   EpisodeNote,
   isValidAudioHash,
@@ -27,6 +29,10 @@ import { NotesStorage } from './notesStorage';
 export interface AdTimesStoreState extends AdTimesMaps {
   episodeAudioHashByKey: Record<string, string>;
   notesByKey: Record<string, EpisodeNote>;
+  daiAlignmentsLoaded?: boolean;
+  episodeContentHashById?: Record<string, DownloadContentHash>;
+  alignedVersionByFile?: Record<string, number>;
+  alignedTierByFile?: Record<string, DaiTrackTier>;
 }
 
 export interface AdTimesStore {
@@ -128,6 +134,19 @@ export function createAdTimesStore(
 
   const holdsFinal = (episodeKey: string, episode: AdTimesEpisode): boolean => {
     const s = get();
+    if (episode.hasLocalFile && s.daiAlignmentsLoaded && episode.episodeId && s.episodeContentHashById) {
+      const liveDownloadedAt = usePineStore
+        .getState()
+        .episodes.find((e) => e.id === episode.episodeId)?.downloadedAt;
+      const contentHash = resolveAlignedContentHash({
+        noted: s.episodeContentHashById[episode.episodeId],
+        downloadedAt: liveDownloadedAt,
+        playingLocalFile: true,
+      });
+      if (contentHash && hasSettledDaiAlignmentForPolicy(s, alignedFileKey(episodeKey, contentHash))) {
+        return true;
+      }
+    }
     const note = s.notesByKey[episodeKey];
     return holdsFinalAdTimes(s, {
       episodeKey,

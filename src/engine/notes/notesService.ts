@@ -1464,7 +1464,10 @@ const AD_LOOKUP_MISS_TTL_MS = 15 * 60_000;
 const MAX_AD_LOOKUP_MISS_ENTRIES = 500;
 const adLookupMissTimestampByKey = new Map<string, number>();
 const adLookupInFlight = new Set<string>();
-const captureInFlightByKey = new Map<string, Promise<EpisodeNote>>();
+const captureInFlightByKey = new Map<
+  string,
+  { promise: Promise<EpisodeNote>; manualJoined: boolean; allowPrivateOverride: boolean }
+>();
 const searchExpandCache = new SearchExpandCache(SEARCH_EXPAND_CACHE_MAX_ENTRIES);
 const noteDeleteGenByKey = new Map<string, number>();
 
@@ -2657,30 +2660,48 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
         hasPassword: input.hasPassword,
         isImportedMedia: input.isImportedMedia,
       });
-      if (hashedFile && !isPrivate) {
-        await daiAlign
-          .noteLocalFile({ episodeKey, episodeId: input.episodeId, localFilePath: input.localFilePath })
-          .catch(() => {});
-      }
 
-      const state = get();
-      // A downloaded file with a settled DAI alignment at the active policy needs no further lookup.
-      if (hashedFile && !isPrivate && input.episodeId && state.daiAlignmentsLoaded) {
+      const findSettledDaiFileKey = (s: PineNotesStoreState): string | undefined => {
+        if (!input.episodeId || !s.daiAlignmentsLoaded) return undefined;
         const liveDownloadedAt = usePineStore
           .getState()
           .episodes.find((e) => e.id === input.episodeId)?.downloadedAt;
         const contentHash = resolveAlignedContentHash({
-          noted: state.episodeContentHashById[input.episodeId],
+          noted: s.episodeContentHashById[input.episodeId],
           downloadedAt: liveDownloadedAt,
           playingLocalFile: true,
         });
-        if (contentHash) {
-          const fileKey = alignedFileKey(episodeKey, contentHash);
-          if (hasSettledDaiAlignmentForPolicy(state, fileKey)) {
-            return state.alignedAdSegmentsByFile[fileKey] ?? [];
+        if (!contentHash) return undefined;
+        const fileKey = alignedFileKey(episodeKey, contentHash);
+        return hasSettledDaiAlignmentForPolicy(s, fileKey) ? fileKey : undefined;
+      };
+
+      if (input.localFilePath && !isPrivate) {
+        const warmSettledKey = findSettledDaiFileKey(get());
+        if (warmSettledKey) {
+          // Already settled for this download (`downloadedAt` matches): re-hash in background to
+          // preserve same-URI replacement detection without blocking warm play on full-file SHA-256.
+          if (hashedFile) {
+            void daiAlign.noteLocalFile({
+              episodeKey,
+              episodeId: input.episodeId,
+              localFilePath: input.localFilePath,
+            });
           }
+          return get().alignedAdSegmentsByFile[warmSettledKey] ?? [];
+        }
+        if (hashedFile) {
+          await daiAlign
+            .noteLocalFile({ episodeKey, episodeId: input.episodeId, localFilePath: input.localFilePath })
+            .catch(() => {});
+        }
+        const coldSettledKey = findSettledDaiFileKey(get());
+        if (coldSettledKey) {
+          return get().alignedAdSegmentsByFile[coldSettledKey] ?? [];
         }
       }
+
+      const state = get();
 
       // Authoritative exact DAI audioHash cache hit (even `[]` for verified ad-free cut!), with
       // the episode's anchors for a download all the same (final check, Carbon F2).
@@ -2968,8 +2989,17 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       const episodeKey = captureEpisodeKey(input);
       const existingInFlight = captureInFlightByKey.get(episodeKey);
       if (existingInFlight) {
-        return existingInFlight;
+        if (!options?.isAutoCapture) existingInFlight.manualJoined = true;
+        if (options?.allowPrivateOverride) existingInFlight.allowPrivateOverride = true;
+        return existingInFlight.promise;
       }
+
+      const entry = {
+        promise: null as unknown as Promise<EpisodeNote>,
+        manualJoined: !options?.isAutoCapture,
+        allowPrivateOverride: Boolean(options?.allowPrivateOverride),
+      };
+      const isEffectiveAuto = (): boolean => Boolean(options?.isAutoCapture) && !entry.manualJoined;
 
       const run = (async (): Promise<EpisodeNote> => {
         if (!get().initialized) {
@@ -2985,7 +3015,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
 
         const captureBlock = getNotesCaptureBlock(input, {
           skipPrivateFeeds: get().preferences.skipPrivateFeeds,
-          allowPrivateOverride: options?.allowPrivateOverride,
+          allowPrivateOverride: options?.allowPrivateOverride || entry.allowPrivateOverride,
         });
         if (captureBlock === 'archived_copy') {
           throw new NotesApiError('INVALID_INPUT', ARCHIVED_COPY_CAPTURE_NOTICE.message);
@@ -3042,7 +3072,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
             );
 
         const isAutoCaptureAborted = (): boolean => {
-          if (!options?.isAutoCapture) return false;
+          if (!isEffectiveAuto()) return false;
           const livePrefs = get().preferences;
           if (!livePrefs.autoCaptureListened) return true;
           if (isPodcastExcludedFromNotes(baseNote.feedUrl, livePrefs.excludedFeedUrls)) {
@@ -3059,7 +3089,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
         const requestCreditKey = wallet.creditKey;
         if (!hasUsableCredits(wallet) || !requestCreditKey) {
           // Automatic Notes never leave a silent "waiting" item at $0; a manual tap does.
-          if (options?.isAutoCapture) {
+          if (isEffectiveAuto()) {
             set({ lastDepletedAt: Date.now() });
           } else {
             const savedStub = await NotesStorage.upsertNote({
@@ -3114,7 +3144,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
         } catch (err) {
           if (err instanceof NotesApiError && err.code === 'INSUFFICIENT_CREDITS') {
             await persistBalanceUpdate(sent, err.balanceMicros ?? 0, 0);
-            if (!options?.isAutoCapture) {
+            if (!isEffectiveAuto()) {
               await persistNoteUnlessDeleted(
                 { ...sentNote, status: 'pending_backfill', errorMessage: undefined, updatedAt: Date.now() },
                 startDeleteGen
@@ -3134,11 +3164,12 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
         }
       })();
 
-      captureInFlightByKey.set(episodeKey, run);
+      entry.promise = run;
+      captureInFlightByKey.set(episodeKey, entry);
       try {
         return await run;
       } finally {
-        if (captureInFlightByKey.get(episodeKey) === run) {
+        if (captureInFlightByKey.get(episodeKey) === entry) {
           captureInFlightByKey.delete(episodeKey);
         }
       }

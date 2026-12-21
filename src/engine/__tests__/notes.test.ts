@@ -8543,3 +8543,167 @@ describe('Caching fixes Round 1 — A5: buildRerankCandidates omits duplicated s
     assert.equal(bareCand.highlights?.length, 1);
   });
 });
+
+describe('Caching fixes Round 1 — Carbon Batch 1 review fixes (A2 & A3)', () => {
+  const autoPrefs = { ...DEFAULT_NOTES_PREFERENCES, autoCaptureListened: true, skipPrivateFeeds: false };
+  const fundedWallet: NotesWalletState = {
+    ...EMPTY_NOTES_WALLET,
+    creditKey: SAMPLE_CREDIT_KEY,
+    balanceMicros: 500_000,
+    balanceUsd: 0.5,
+  };
+
+  it('A2 Carbon F1: manual capture joining an in-flight auto capture upgrades it so toggling autoCapture off never aborts it and 402 still saves pending_backfill', async () => {
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    let releaseLookup: (() => void) | null = null;
+    let mode: 'queue' | '402' = 'queue';
+    let queueCalls = 0;
+
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/api/notes/lookup')) {
+        await new Promise<void>((resolve) => {
+          releaseLookup = resolve;
+        });
+        if (mode === '402') {
+          return new Response(
+            JSON.stringify({ error: 'INSUFFICIENT_CREDITS', balanceMicros: 0 }),
+            { status: 402, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        return new Response(JSON.stringify({ status: 'miss' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/notes/queue')) {
+        queueCalls += 1;
+        return new Response(JSON.stringify({ status: 'queued', jobId: 'job-manual-join' }), {
+          status: 202,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    const store = h.notesService.usePineNotesStore;
+    store.setState({ initialized: true, wallet: fundedWallet, preferences: autoPrefs });
+    const api = store.getState() as unknown as {
+      captureEpisodeNow: (input: Record<string, unknown>, opts?: Record<string, unknown>) => Promise<EpisodeNote>;
+      pauseJobPolling: () => void;
+    };
+    const ep1 = {
+      episodeId: 'ep-join-1',
+      podcastId: 'pod-1',
+      podcastTitle: 'Show',
+      episodeTitle: 'Join 1',
+      feedUrl: 'https://feeds.example.com/join.xml',
+      episodeGuid: 'guid-join-1',
+      mediaUrl: 'https://cdn.example.com/join-1.mp3',
+      durationSec: 1800,
+    };
+
+    try {
+      // Scenario 1: Auto capture starts, manual capture joins, then autoCaptureListened is toggled off -> still queues!
+      const autoP = api.captureEpisodeNow(ep1, { isAutoCapture: true });
+      const manualP = api.captureEpisodeNow(ep1);
+      for (let i = 0; i < 50 && !releaseLookup; i += 1) await new Promise((r) => setImmediate(r));
+      store.setState({ preferences: { ...autoPrefs, autoCaptureListened: false } });
+      releaseLookup!();
+      const [r1, r2] = await Promise.all([autoP, manualP]);
+      assert.equal(queueCalls, 1);
+      assert.equal(r1.status, 'queued');
+      assert.equal(r2.status, 'queued');
+
+      // Scenario 2: Auto capture starts, manual capture joins, server returns 402 -> pending_backfill stub IS saved!
+      const ep2 = { ...ep1, episodeId: 'ep-join-2', episodeGuid: 'guid-join-2', mediaUrl: 'https://cdn.example.com/join-2.mp3' };
+      const ep2Key = computeEpisodeKey({ feedUrl: ep2.feedUrl, guid: ep2.episodeGuid });
+      store.setState({ preferences: autoPrefs, wallet: fundedWallet });
+      mode = '402';
+      releaseLookup = null;
+      const auto402 = api.captureEpisodeNow(ep2, { isAutoCapture: true });
+      const manual402 = api.captureEpisodeNow(ep2);
+      for (let i = 0; i < 50 && !releaseLookup; i += 1) await new Promise((r) => setImmediate(r));
+      releaseLookup!();
+      await assert.rejects(() => auto402);
+      await assert.rejects(() => manual402);
+      const saved = (store.getState() as unknown as { notesByKey: Record<string, EpisodeNote> }).notesByKey[ep2Key];
+      assert.equal(saved?.status, 'pending_backfill', 'manual caller joining auto capture still gets pending_backfill on 402');
+    } finally {
+      api.pauseJobPolling();
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+
+  it('A3 Carbon F2 & F3: settled DAI download suppresses follow-up askForAdTimes and returns without awaiting full-file re-hash on warm play', async () => {
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    let adLookupCalls = 0;
+    let adRequestCalls = 0;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/ad-timestamps/lookup')) adLookupCalls += 1;
+      if (url.endsWith('/ad-timestamps/request')) adRequestCalls += 1;
+      return new Response(JSON.stringify({ hit: false, adSegments: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    try {
+      const filePath = path.join(h.docsDir, 'a3-warm.mp3');
+      fs.writeFileSync(filePath, Buffer.from(Array.from({ length: 4096 }, (_, i) => i % 227)));
+      const fileUri = `file://${filePath}`;
+      const contentHash = crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+      const ep = {
+        episodeId: 'ep-a3-warm',
+        podcastId: 'pod-a3',
+        podcastTitle: 'Warm Show',
+        episodeTitle: 'Warm Ep',
+        feedUrl: 'https://feeds.example.com/a3-warm.xml',
+        episodeGuid: 'guid-a3-warm',
+        mediaUrl: 'https://cdn.example.com/a3-warm.mp3',
+        durationSec: 1800,
+      };
+      const epKey = computeEpisodeKey({ feedUrl: ep.feedUrl, guid: ep.episodeGuid });
+      const fileKey = alignedFileKey(epKey, contentHash);
+      const settledAds: NoteAdSegment[] = [{ startSec: 100, endSec: 145, confidence: 0.95, source: 'ai' }];
+
+      h.pineStoreState.episodes = [
+        { id: ep.episodeId, downloadStatus: 'downloaded', localFileUri: fileUri, downloadedAt: 9000 },
+      ];
+      h.pineStoreState.fingerprintWindow = async () => ({ startSec: 0, phases: [], fileDurationSec: 0 });
+      await h.notesService.usePineNotesStore.getState().initializeNotes();
+      // Pre-A3 state: settled v2 DAI alignment exists, but NO episodeKey row in ad_timestamps_cache!
+      h.notesService.usePineNotesStore.setState({
+        daiAlignmentsLoaded: true,
+        episodeContentHashById: { [ep.episodeId]: { contentHash, downloadedAt: 9000 } },
+        alignedAdSegmentsByFile: { [fileKey]: settledAds },
+        alignedVersionByFile: { [fileKey]: 2 },
+        alignedTierByFile: { [fileKey]: 'A' },
+      });
+
+      const store = h.notesService.usePineNotesStore.getState() as unknown as {
+        ensureAdTimestampsForEpisode: (input: Record<string, unknown>) => Promise<NoteAdSegment[]>;
+        askForAdTimes: (input: Record<string, unknown>) => Promise<void>;
+        pauseAdTimesPolling: () => void;
+      };
+      // Also test pre-supplied audioHash alongside localFilePath (Carbon F2).
+      const out = await store.ensureAdTimestampsForEpisode({
+        ...ep,
+        localFilePath: fileUri,
+        audioHash: 'e'.repeat(64),
+      });
+      assert.deepEqual(out, settledAds);
+      await store.askForAdTimes({ ...ep, smartSkipMode: 'auto', hasLocalFile: true });
+      assert.equal(adLookupCalls, 0);
+      assert.equal(adRequestCalls, 0, 'holdsFinal treats settled DAI download as final so askForAdTimes makes 0 requests');
+      store.pauseAdTimesPolling();
+    } finally {
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+});
