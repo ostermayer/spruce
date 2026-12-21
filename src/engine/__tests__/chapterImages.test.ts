@@ -32,6 +32,14 @@ describe('chapter image cleanup: which files to delete', () => {
     assert.deepEqual(stale, ['d'.repeat(64) + '.jpg.part']);
   });
 
+  it('deletes an abandoned part even beside a referenced image and protects both paths of a live write', () => {
+    const keep = 'a'.repeat(64) + '.jpg';
+    const writing = 'c'.repeat(64) + '.png';
+    assert.deepEqual(selectStaleChapterImageFiles(
+      [keep, keep + '.part', writing, writing + '.part'], referenced, new Set([writing])
+    ), [keep + '.part']);
+  });
+
   it('leaves files it did not write alone', () => {
     const stale = selectStaleChapterImageFiles(
       ['readme.txt', 'pictures', 'zz.jpg', '12.jpg'],

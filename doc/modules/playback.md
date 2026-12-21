@@ -282,6 +282,8 @@ Exports: `VOICE_BOOST_SPECS`, `BiquadCoefficients`, `designHighPassBiquad`, `des
 
 ## Smart Skip (`smartSkip.ts`)
 
+Sponsor chapters retain their millisecond boundaries through detection and button generation. An intervening show chapter keeps adjacent ads separate even when the gap is shorter than the usual merge threshold.
+
 Pure module. Modes are `auto`, `manual`, `off` (`SmartSkipMode`), set globally or per podcast.
 
 | Export | Purpose |

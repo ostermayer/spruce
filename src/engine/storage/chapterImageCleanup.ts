@@ -32,8 +32,8 @@ export function referencedChapterImageNames(
 }
 
 /**
- * Files of `chapter-images/` to delete: unreferenced pictures, and `.part` files whose image is
- * neither referenced nor being written right now. Anything else the folder holds stays.
+ * Chapters never reference .part files. Keep both paths of an in-flight write and
+ * the finished pictures still in use. Leave unrelated files alone.
  */
 export function selectStaleChapterImageFiles(
   fileNames: readonly string[],
@@ -42,18 +42,10 @@ export function selectStaleChapterImageFiles(
 ): string[] {
   const stale: string[] = [];
   for (const name of fileNames) {
-    if (name.endsWith('.part')) {
-      const image = name.slice(0, -'.part'.length);
-      if (
-        CHAPTER_IMAGE_FILE_RE.test(image) &&
-        !referencedNames.has(image) &&
-        !inFlightNames.has(image)
-      ) {
-        stale.push(name);
-      }
-      continue;
-    }
-    if (CHAPTER_IMAGE_FILE_RE.test(name) && !referencedNames.has(name)) stale.push(name);
+    const partial = name.endsWith('.part');
+    const image = partial ? name.slice(0, -'.part'.length) : name;
+    if (!CHAPTER_IMAGE_FILE_RE.test(image) || inFlightNames.has(image)) continue;
+    if (partial || !referencedNames.has(image)) stale.push(name);
   }
   return stale;
 }
