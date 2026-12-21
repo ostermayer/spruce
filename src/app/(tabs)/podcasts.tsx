@@ -34,6 +34,7 @@ import { resolvePodcastArtwork } from '../../engine/utils/artwork';
 import { formatRelativeDate } from '../../engine/utils/formatters';
 import { countsAsUnplayed, getBacklogIndex } from '../../engine/library/backlog';
 import { createSearcher, splitHits } from '../../engine/search/localSearch';
+import { canSuperSearchAddMatches } from '../../engine/search/superSearch';
 import {
   deleteImportedMediaConfirmation,
   unsubscribePodcastConfirmation,
@@ -127,7 +128,17 @@ export default function PodcastsTabScreen() {
   const [sortSheetVisible, setSortSheetVisible] = useState(false);
   const [addingStarters, setAddingStarters] = useState(false);
   const [pullRefreshing, setPullRefreshing] = useState(false);
-  const superSearchTerms = useSuperSearchTerms(filterQuery, !editMode);
+  const directShowMatches = useMemo(
+    () =>
+      filterQuery.trim()
+        ? searchLibraryShows(podcasts, filterQuery, { order: 'original' }).map((h) => h.item)
+        : podcasts,
+    [podcasts, filterQuery]
+  );
+  const superSearchTerms = useSuperSearchTerms(
+    filterQuery,
+    !editMode && canSuperSearchAddMatches(podcasts.length, directShowMatches.length)
+  );
 
   // Nothing left to edit: leave Edit mode in this render rather than after it paints.
   if (podcasts.length === 0 && editMode) {
@@ -218,7 +229,10 @@ export default function PodcastsTabScreen() {
         latestEpisodeDate: agg?.latestDate ?? p.subscribedAt,
       };
     };
-    const matches = matchLibraryShows(podcasts, filterQuery, superSearchTerms);
+    const matches =
+      superSearchTerms.length > 0
+        ? matchLibraryShows(podcasts, filterQuery, superSearchTerms)
+        : { direct: directShowMatches, related: [] as Podcast[] };
     const list = matches.direct.map(toListItem);
 
     const sortList = (items: PodcastListItem[]) => {
@@ -275,7 +289,7 @@ export default function PodcastsTabScreen() {
       });
     }
     return out;
-  }, [podcasts, episodes, filterQuery, superSearchTerms, sortOrder]);
+  }, [podcasts, episodes, filterQuery, directShowMatches, superSearchTerms, sortOrder]);
 
   const refreshSpinnerAnimating = isRefreshingAll && isFocused && appActive;
   // Read from the screen's numeric menus factor, so other areas' sizes do not re-render it.

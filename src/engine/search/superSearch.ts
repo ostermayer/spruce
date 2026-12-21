@@ -41,6 +41,14 @@ export type SuperSearchOutcome =
 const FAILED: SuperSearchOutcome = { kind: 'failed' };
 
 /**
+ * Whether Super Search can possibly add any new matches to a local list: false when the list
+ * is empty or when local direct matching already matched every item in it.
+ */
+export function canSuperSearchAddMatches(listLength: number, directMatchCount: number): boolean {
+  return listLength > 0 && directMatchCount < listLength;
+}
+
+/**
  * The text to send for a typed query, or null when Super Search should not run for it
  * (too short to mean anything, or longer than the server accepts).
  */
@@ -148,9 +156,13 @@ function cacheKey(query: string): string {
   return foldCharacters(query).replace(WHITESPACE_RUN, ' ').trim();
 }
 
-/** Shared by every search box: one in-memory cache and one pause after "unavailable". */
+/** Shared by every search box: one in-memory cache, in-flight dedupe, and one pause after "unavailable". */
 export class SuperSearchClient {
   private readonly cache = new Map<string, string[]>();
+  private readonly inFlight = new Map<
+    string,
+    { controller: AbortController; waiters: number; promise: Promise<string[] | null> }
+  >();
   private pausedUntilMs = 0;
   private readonly now: () => number;
   private readonly cacheEntries: number;
@@ -173,14 +185,66 @@ export class SuperSearchClient {
 
   /** Terms for the query, or null when the server could not help this time. */
   async load(query: string, signal: AbortSignal): Promise<string[] | null> {
+    if (signal.aborted) return null;
     const hit = this.cached(query);
     if (hit) return hit;
     if (this.now() < this.pausedUntilMs) return null;
-    const outcome = await this.options.fetchTerms(query, signal).catch(() => FAILED);
-    if (outcome.kind === 'unavailable') this.pausedUntilMs = this.now() + outcome.retryAfterMs;
-    if (outcome.kind !== 'terms') return null;
-    this.remember(query, outcome.terms);
-    return outcome.terms;
+
+    const key = cacheKey(query);
+    let entry = this.inFlight.get(key);
+    if (!entry) {
+      const controller = new AbortController();
+      const created = {
+        controller,
+        waiters: 0,
+        promise: null as unknown as Promise<string[] | null>,
+      };
+      created.promise = this.options
+        .fetchTerms(query, controller.signal)
+        .catch(() => FAILED)
+        .then((outcome) => {
+          if (outcome.kind === 'unavailable') this.pausedUntilMs = this.now() + outcome.retryAfterMs;
+          if (outcome.kind !== 'terms') return null;
+          this.remember(query, outcome.terms);
+          return outcome.terms;
+        })
+        .finally(() => {
+          if (this.inFlight.get(key) === created) {
+            this.inFlight.delete(key);
+          }
+        });
+      this.inFlight.set(key, created);
+      entry = created;
+    }
+
+    const activeEntry = entry;
+    activeEntry.waiters += 1;
+    return await new Promise<string[] | null>((resolve) => {
+      let settled = false;
+      const release = (abortIfEmpty: boolean) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        activeEntry.waiters -= 1;
+        if (abortIfEmpty && activeEntry.waiters <= 0) {
+          activeEntry.controller.abort();
+        }
+      };
+      const onAbort = () => {
+        release(true);
+        resolve(null);
+      };
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+      activeEntry.promise.then((terms) => {
+        if (settled) return;
+        release(false);
+        resolve(terms);
+      });
+    });
   }
 
   private remember(query: string, terms: string[]): void {

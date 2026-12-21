@@ -16,6 +16,7 @@ import {
   searchPersonalNotes,
 } from '../../engine/notes/personalNotes';
 import { appendRelated } from '../../engine/search/localSearch';
+import { canSuperSearchAddMatches } from '../../engine/search/superSearch';
 import { superSearchNoteHits } from '../../engine/search/superSearchNotes';
 import { useSuperSearchTerms } from '../useSuperSearch';
 
@@ -103,19 +104,24 @@ export function useNotesSearch(notes: EpisodeNote[]) {
     });
   }, [personalNotes, notesByKey, query]);
 
-  const instantLocalHits = useMemo<NoteSearchHit[]>(() => {
+  const spruceLocalHits = useMemo<NoteSearchHit[]>(() => {
     const trimmed = query.trim();
     if (!trimmed) return [];
-    const spruceHits = searchNotesLocally(readyNotes, trimmed, {
+    return searchNotesLocally(readyNotes, trimmed, {
       limit: 30,
       bookmarksByEpisodeKey: bookmarksMap,
     });
-    return mergePersonalSearchHits(spruceHits, personalLocalHits, 30);
-  }, [readyNotes, personalLocalHits, query, bookmarksMap]);
+  }, [readyNotes, query, bookmarksMap]);
+
+  const instantLocalHits = useMemo<NoteSearchHit[]>(
+    () => mergePersonalSearchHits(spruceLocalHits, personalLocalHits, 30),
+    [spruceLocalHits, personalLocalHits]
+  );
 
   const superSearchTerms = useSuperSearchTerms(
     query,
-    !(preferences.aiSearchEnabled && hasCredits)
+    !(preferences.aiSearchEnabled && hasCredits) &&
+      canSuperSearchAddMatches(readyNotes.length, spruceLocalHits.length)
   );
   const superSearchHits = useMemo(
     () =>

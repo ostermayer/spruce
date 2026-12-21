@@ -1,5 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 
 import {
   appendRelated,
@@ -11,6 +13,7 @@ import {
   tokenizeQuery,
 } from '../search/localSearch';
 import {
+  canSuperSearchAddMatches,
   fetchSuperSearchTerms,
   parseSuperSearchTerms,
   SUPER_SEARCH_DEBOUNCE_MS,
@@ -622,5 +625,64 @@ describe('Super Search for the Archive', () => {
   it('is the plain Archive search without terms or without a query', () => {
     assert.deepEqual(searchArchiveWithSuperSearch(shows, 'roses', []).relatedEpisodeKeys.size, 0);
     assert.equal(searchArchiveWithSuperSearch(shows, '  ', ['roses']).matches.length, shows.length);
+  });
+});
+
+describe('Caching fixes Round 1 — A6: Super Search empty/exhausted gating and in-flight dedupe', () => {
+  it('canSuperSearchAddMatches is false for empty lists or when every item already matched', () => {
+    assert.equal(canSuperSearchAddMatches(0, 0), false);
+    assert.equal(canSuperSearchAddMatches(5, 5), false);
+    assert.equal(canSuperSearchAddMatches(5, 6), false);
+    assert.equal(canSuperSearchAddMatches(5, 0), true);
+    assert.equal(canSuperSearchAddMatches(5, 4), true);
+  });
+
+  it('SuperSearchClient.load shares one in-flight request per normalized query and aborts upstream only when all waiters abort', async () => {
+    const started: { query: string; signal: AbortSignal; resolve: (o: SuperSearchOutcome) => void }[] = [];
+    const client = new SuperSearchClient({
+      fetchTerms: (query, signal) =>
+        new Promise<SuperSearchOutcome>((resolve) => started.push({ query, signal, resolve })),
+    });
+
+    const c1 = new AbortController();
+    const c2 = new AbortController();
+    const p1 = client.load('Bitcoin', c1.signal);
+    const p2 = client.load('  bitcoin  ', c2.signal);
+    assert.equal(started.length, 1, 'concurrent loads for same normalized query share one fetch');
+
+    // First waiter aborts; second waiter keeps upstream alive.
+    c1.abort();
+    assert.equal(await p1, null);
+    assert.equal(started[0].signal.aborted, false);
+
+    started[0].resolve({ kind: 'terms', terms: ['lightning'] });
+    assert.deepEqual(await p2, ['lightning']);
+    assert.deepEqual(client.cached('bitcoin'), ['lightning']);
+
+    // When all waiters abort, upstream aborts too.
+    const c3 = new AbortController();
+    const c4 = new AbortController();
+    const p3 = client.load('podcasts', c3.signal);
+    const p4 = client.load('PODCASTS', c4.signal);
+    assert.equal(started.length, 2);
+    c3.abort();
+    assert.equal(started[1].signal.aborted, false);
+    c4.abort();
+    assert.equal(started[1].signal.aborted, true);
+    assert.deepEqual(await Promise.all([p3, p4]), [null, null]);
+  });
+
+  it('keeps SUPER_SEARCH_DEBOUNCE_MS at 350 and gates local Super Search screens without touching Add tab directory search', () => {
+    assert.equal(SUPER_SEARCH_DEBOUNCE_MS, 350);
+    const root = path.resolve(__dirname, '../../..');
+    for (const rel of [
+      'src/app/(tabs)/podcasts.tsx',
+      'src/app/podcast/[id].tsx',
+      'src/components/archive/useArchiveBrowser.ts',
+      'src/components/notes/useNotesSearch.ts',
+    ]) {
+      const src = fs.readFileSync(path.join(root, rel), 'utf8');
+      assert.ok(src.includes('canSuperSearchAddMatches('), `${rel} should gate Super Search with canSuperSearchAddMatches`);
+    }
   });
 });

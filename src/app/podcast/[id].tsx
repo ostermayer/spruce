@@ -65,6 +65,7 @@ import { DetailMiniPlayer } from '../../components/DetailMiniPlayer';
 import { SuperSearchDivider } from '../../components/SuperSearchDivider';
 import { useSuperSearchTerms } from '../../components/useSuperSearch';
 import { createSearcher, splitHits } from '../../engine/search/localSearch';
+import { canSuperSearchAddMatches } from '../../engine/search/superSearch';
 
 // The toolbar's background spans the window; its buttons keep this side padding plus the insets.
 const TOOLBAR_SIDE_PADDING = 20;
@@ -200,7 +201,6 @@ export default function PodcastDetailScreen() {
   const [zapModalVisible, setZapModalVisible] = useState(false);
   const [pullRefreshing, setPullRefreshing] = useState(false);
   const v4vCheckedPodcastIdRef = useRef<string | null>(null);
-  const superSearchTerms = useSuperSearchTerms(searchQuery);
 
   const podcastEpisodes = useMemo(
     () => episodes.filter((e) => e.podcastId === podcastId && !e.isArchived),
@@ -241,18 +241,38 @@ export default function PodcastDetailScreen() {
     });
   }, [podcastEpisodes, sortOrder]);
 
+  const inTabEpisodes = useMemo(
+    () =>
+      sortedPodcastEpisodes.filter((ep) => {
+        if (filterTab === 'unplayed' && !countsAsUnplayed(ep, backlog)) return false;
+        if (filterTab === 'downloaded' && ep.downloadStatus !== 'downloaded') return false;
+        return true;
+      }),
+    [sortedPodcastEpisodes, filterTab, backlog]
+  );
+
+  const directEpisodeMatches = useMemo(
+    () =>
+      searchQuery.trim()
+        ? searchShowEpisodes(inTabEpisodes, searchQuery, { order: 'original' }).map((h) => h.item)
+        : inTabEpisodes,
+    [inTabEpisodes, searchQuery]
+  );
+
+  const superSearchTerms = useSuperSearchTerms(
+    searchQuery,
+    canSuperSearchAddMatches(inTabEpisodes.length, directEpisodeMatches.length)
+  );
+
   // Direct matches drive counts and batch actions; Super Search matches are only listed.
   const episodeMatches = useMemo(() => {
-    const inTab = sortedPodcastEpisodes.filter((ep) => {
-      if (filterTab === 'unplayed' && !countsAsUnplayed(ep, backlog)) return false;
-      if (filterTab === 'downloaded' && ep.downloadStatus !== 'downloaded') return false;
-      return true;
-    });
-    if (!searchQuery.trim()) return { direct: inTab, related: [] as Episode[] };
+    if (!searchQuery.trim() || superSearchTerms.length === 0) {
+      return { direct: directEpisodeMatches, related: [] as Episode[] };
+    }
     return splitHits(
-      searchShowEpisodes(inTab, searchQuery, { extraTerms: superSearchTerms, order: 'original' })
+      searchShowEpisodes(inTabEpisodes, searchQuery, { extraTerms: superSearchTerms, order: 'original' })
     );
-  }, [sortedPodcastEpisodes, filterTab, searchQuery, superSearchTerms, backlog]);
+  }, [inTabEpisodes, directEpisodeMatches, searchQuery, superSearchTerms]);
   const filteredEpisodes: Episode[] = episodeMatches.direct;
   const listedEpisodes = useMemo(
     () => [...episodeMatches.direct, ...episodeMatches.related],
