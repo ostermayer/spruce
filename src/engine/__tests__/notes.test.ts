@@ -7752,3 +7752,206 @@ describe('Caching fixes Round 1 — A1: download-time ad lookup hit & transient 
     }
   });
 });
+
+describe('Caching fixes Round 1 — A2: captureEpisodeNow dedupe, failed auto-skip, and retry tap guard', () => {
+  const autoPrefs = { ...DEFAULT_NOTES_PREFERENCES, autoCaptureListened: true, skipPrivateFeeds: false };
+  const fundedWallet: NotesWalletState = {
+    ...EMPTY_NOTES_WALLET,
+    creditKey: SAMPLE_CREDIT_KEY,
+    balanceMicros: 500_000,
+    balanceUsd: 0.5,
+  };
+
+  it('shouldAutoQueueEpisodeForNotes skips failed notes for automatic capture', () => {
+    const decision = shouldAutoQueueEpisodeForNotes({
+      wallet: fundedWallet,
+      preferences: autoPrefs,
+      feedUrl: 'https://feeds.example.com/daily.xml',
+      mediaUrl: 'https://cdn.example.com/ep1.mp3',
+      existingNoteStatus: 'failed',
+    });
+    assert.deepEqual(decision, { action: 'skip', reason: 'previous_failure' });
+
+    const pendingDecision = shouldAutoQueueEpisodeForNotes({
+      wallet: fundedWallet,
+      preferences: autoPrefs,
+      feedUrl: 'https://feeds.example.com/daily.xml',
+      mediaUrl: 'https://cdn.example.com/ep1.mp3',
+      existingNoteStatus: 'pending_backfill',
+    });
+    assert.equal(pendingDecision.action, 'queue_now');
+  });
+
+  it('captureEpisodeNow deduplicates concurrent calls for the same episode key and allows a later retry after failure', async () => {
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    let lookupCalls = 0;
+    let queueCalls = 0;
+    let releaseLookup: (() => void) | null = null;
+    let failNext = false;
+
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/api/notes/lookup')) {
+        lookupCalls += 1;
+        if (failNext) {
+          return new Response(JSON.stringify({ error: 'SERVER_ERROR' }), {
+            status: 503,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        await new Promise<void>((resolve) => {
+          releaseLookup = resolve;
+        });
+        return new Response(JSON.stringify({ status: 'miss' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/notes/queue')) {
+        queueCalls += 1;
+        return new Response(JSON.stringify({ status: 'queued', jobId: `job-${queueCalls}` }), {
+          status: 202,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    const store = h.notesService.usePineNotesStore;
+    store.setState({ initialized: true, wallet: fundedWallet, preferences: autoPrefs });
+    const api = store.getState() as unknown as {
+      captureEpisodeNow: (input: Record<string, unknown>, opts?: Record<string, unknown>) => Promise<EpisodeNote>;
+      pauseJobPolling: () => void;
+    };
+    const ep = {
+      episodeId: 'ep-dedupe-1',
+      podcastId: 'pod-1',
+      podcastTitle: 'Daily Show',
+      episodeTitle: 'Dedupe Ep',
+      feedUrl: 'https://feeds.example.com/daily.xml',
+      episodeGuid: 'guid-dedupe-1',
+      mediaUrl: 'https://cdn.example.com/dedupe-1.mp3',
+      durationSec: 1800,
+    };
+
+    try {
+      const p1 = api.captureEpisodeNow(ep);
+      const p2 = api.captureEpisodeNow(ep);
+      // Wait for lookup to start
+      for (let i = 0; i < 50 && !releaseLookup; i += 1) {
+        await new Promise((r) => setImmediate(r));
+      }
+      assert.equal(lookupCalls, 1, 'second concurrent capture joins the first');
+      releaseLookup!();
+      const [n1, n2] = await Promise.all([p1, p2]);
+      assert.equal(lookupCalls, 1);
+      assert.equal(queueCalls, 1);
+      assert.equal(n1.jobId, 'job-1');
+      assert.equal(n2.jobId, 'job-1');
+
+      // Different episode key fails cleanly and releases its in-flight slot so a later retry runs.
+      const epFail = { ...ep, episodeId: 'ep-dedupe-2', episodeGuid: 'guid-dedupe-2', mediaUrl: 'https://cdn.example.com/dedupe-2.mp3' };
+      failNext = true;
+      await assert.rejects(() => api.captureEpisodeNow(epFail));
+      failNext = false;
+      releaseLookup = null;
+      const retryPromise = api.captureEpisodeNow(epFail);
+      for (let i = 0; i < 50 && !releaseLookup; i += 1) {
+        await new Promise((r) => setImmediate(r));
+      }
+      releaseLookup!();
+      const retried = await retryPromise;
+      assert.equal(retried.status, 'queued');
+      assert.equal(queueCalls, 2);
+    } finally {
+      api.pauseJobPolling();
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+
+  it('skips failed notes on automatic onEpisodeListened/onEpisodeDownloaded while manual retryNote still runs', async () => {
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    let paidCalls = 0;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/ad-timestamps/lookup')) {
+        return new Response(JSON.stringify({ hit: false, adSegments: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/notes/lookup')) {
+        paidCalls += 1;
+        return new Response(JSON.stringify({ status: 'miss' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/notes/queue')) {
+        paidCalls += 1;
+        return new Response(JSON.stringify({ status: 'queued', jobId: 'job-manual-retry' }), {
+          status: 202,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    const failedNote = makeSampleNote({ status: 'failed', errorMessage: 'Audio too long.' });
+    const store = h.notesService.usePineNotesStore;
+    store.setState({
+      initialized: true,
+      wallet: fundedWallet,
+      preferences: autoPrefs,
+      notes: [failedNote],
+      notesByKey: { [failedNote.episodeKey]: failedNote },
+    });
+    const api = store.getState() as unknown as {
+      onEpisodeListened: (input: Record<string, unknown>) => Promise<EpisodeNote | null>;
+      onEpisodeDownloaded: (input: Record<string, unknown>) => Promise<{ queued: boolean }>;
+      retryNote: (episodeKey: string) => Promise<EpisodeNote>;
+      pauseJobPolling: () => void;
+    };
+    const ep = {
+      episodeId: failedNote.episodeId,
+      podcastId: failedNote.podcastId,
+      podcastTitle: failedNote.podcastTitle,
+      episodeTitle: failedNote.episodeTitle,
+      feedUrl: failedNote.feedUrl,
+      episodeGuid: failedNote.episodeGuid,
+      mediaUrl: failedNote.mediaUrl,
+      durationSec: failedNote.durationSec,
+    };
+
+    try {
+      const listened = await api.onEpisodeListened(ep);
+      assert.equal(listened?.status, 'failed');
+      const downloaded = await api.onEpisodeDownloaded(ep);
+      assert.equal(downloaded.queued, false);
+      assert.equal(paidCalls, 0, 'automatic triggers must not re-queue a failed note');
+
+      const retried = await api.retryNote(failedNote.episodeKey);
+      assert.equal(retried.status, 'queued');
+      assert.equal(retried.jobId, 'job-manual-retry');
+      assert.equal(paidCalls, 2, 'manual Retry still runs /lookup + /queue');
+    } finally {
+      api.pauseJobPolling();
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+
+  it('useNoteActions.retryFailedNote guards against overlapping retry taps per episodeKey', () => {
+    const src = fs.readFileSync(
+      path.resolve(__dirname, '../../../src/components/notes/useNoteActions.ts'),
+      'utf8'
+    );
+    assert.ok(src.includes('retryingKeysRef'), 'tracks in-flight retries in a ref Set');
+    assert.ok(src.includes('if (retryingKeysRef.current.has(note.episodeKey)) return;'));
+    assert.ok(src.includes('retryingKeysRef.current.add(note.episodeKey);'));
+    assert.ok(src.includes('retryingKeysRef.current.delete(note.episodeKey);'));
+  });
+});

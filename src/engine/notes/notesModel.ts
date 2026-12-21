@@ -1400,6 +1400,9 @@ export function shouldAutoQueueEpisodeForNotes(params: {
   if (params.existingNoteStatus === 'ready' || params.existingNoteStatus === 'queued' || params.existingNoteStatus === 'processing') {
     return { action: 'skip', reason: 'already_captured' };
   }
+  if (params.existingNoteStatus === 'failed') {
+    return { action: 'skip', reason: 'previous_failure' };
+  }
 
   if (isPodcastExcludedFromNotes(params.feedUrl, params.preferences.excludedFeedUrls)) {
     return { action: 'skip', reason: 'podcast_excluded' };

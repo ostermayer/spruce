@@ -1454,6 +1454,7 @@ const AD_LOOKUP_MISS_TTL_MS = 15 * 60_000;
 const MAX_AD_LOOKUP_MISS_ENTRIES = 500;
 const adLookupMissTimestampByKey = new Map<string, number>();
 const adLookupInFlight = new Set<string>();
+const captureInFlightByKey = new Map<string, Promise<EpisodeNote>>();
 const noteDeleteGenByKey = new Map<string, number>();
 
 function hasFreshAdLookupMiss(key: string): boolean {
@@ -2920,166 +2921,182 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     },
 
     async captureEpisodeNow(input, options) {
-      if (!get().initialized) {
-        await get().initializeNotes();
-      }
-
       const episodeKey = captureEpisodeKey(input);
-      const existing = get().notes.find((n) => n.episodeKey === episodeKey);
-      // A ready note, or one whose job still runs, opens as it is: nothing is sent, so no
-      // capture rule applies, and a running job is never started again under another key.
-      if (existing && opensNoteAsIs(existing)) {
-        return existing;
+      const existingInFlight = captureInFlightByKey.get(episodeKey);
+      if (existingInFlight) {
+        return existingInFlight;
       }
 
-      const captureBlock = getNotesCaptureBlock(input, {
-        skipPrivateFeeds: get().preferences.skipPrivateFeeds,
-        allowPrivateOverride: options?.allowPrivateOverride,
-      });
-      if (captureBlock === 'archived_copy') {
-        throw new NotesApiError('INVALID_INPUT', ARCHIVED_COPY_CAPTURE_NOTICE.message);
-      }
-      if (captureBlock === 'local_media') {
-        throw new NotesApiError(
-          'INVALID_INPUT',
-          'Local or imported media files cannot be sent to the remote transcription server.'
-        );
-      }
-      if (captureBlock === 'private_feed') {
-        throw new NotesApiError(
-          'INVALID_INPUT',
-          'Private, password-protected, or local media episodes are skipped by default to protect your feed credentials.'
-        );
-      }
+      const run = (async (): Promise<EpisodeNote> => {
+        if (!get().initialized) {
+          await get().initializeNotes();
+        }
 
-      const startDeleteGen = noteDeleteGenByKey.get(episodeKey) ?? 0;
+        const existing = get().notes.find((n) => n.episodeKey === episodeKey);
+        // A ready note, or one whose job still runs, opens as it is: nothing is sent, so no
+        // capture rule applies, and a running job is never started again under another key.
+        if (existing && opensNoteAsIs(existing)) {
+          return existing;
+        }
 
-      const resolvedAudioHash = isValidAudioHash(input.audioHash)
-        ? input.audioHash
-        : input.localFilePath
-          ? await computeLocalFileAudioHash(input.localFilePath)
-          : undefined;
-
-      if (resolvedAudioHash) {
-        recordResolvedAudioHash(episodeKey, input.episodeId, resolvedAudioHash);
-      }
-
-      // The private record and first private source are kept on the note, so a Retry keeps the
-      // feed private and under the same key after its show's login changes or the show is gone.
-      // A note this capture turns private takes its feed and audio link, and the IDs come only
-      // from the note's own subscription (`recapturedNote`).
-      const kept = existing && recapturedNote(existing, input);
-      const baseNote: EpisodeNote = kept
-        ? {
-            ...kept,
-            audioHash: resolvedAudioHash ?? kept.audioHash,
-            listenedAt: input.listenedAt ?? kept.listenedAt ?? Date.now(),
-            updatedAt: Date.now(),
-          }
-        : withPrivateSource(
-            {
-              ...createLocalEpisodeNoteStub({
-                ...input,
-                status: 'pending_backfill',
-              }),
-              // Recorded now, the key is pinned: a listing that comes or goes later never re-keys it (ADR-047).
-              isPrivateFeed: isPrivateEpisodeCapture(input),
-              privateSourceHash: input.privateSourceHash,
-              audioHash: resolvedAudioHash,
-            },
-            input
+        const captureBlock = getNotesCaptureBlock(input, {
+          skipPrivateFeeds: get().preferences.skipPrivateFeeds,
+          allowPrivateOverride: options?.allowPrivateOverride,
+        });
+        if (captureBlock === 'archived_copy') {
+          throw new NotesApiError('INVALID_INPUT', ARCHIVED_COPY_CAPTURE_NOTICE.message);
+        }
+        if (captureBlock === 'local_media') {
+          throw new NotesApiError(
+            'INVALID_INPUT',
+            'Local or imported media files cannot be sent to the remote transcription server.'
           );
-
-      const isAutoCaptureAborted = (): boolean => {
-        if (!options?.isAutoCapture) return false;
-        const livePrefs = get().preferences;
-        if (!livePrefs.autoCaptureListened) return true;
-        if (isPodcastExcludedFromNotes(baseNote.feedUrl, livePrefs.excludedFeedUrls)) {
-          return true;
         }
-        return false;
-      };
-
-      if (isAutoCaptureAborted()) {
-        return existing ?? baseNote;
-      }
-
-      const wallet = get().wallet;
-      const requestCreditKey = wallet.creditKey;
-      if (!hasUsableCredits(wallet) || !requestCreditKey) {
-        // Automatic Notes never leave a silent "waiting" item at $0; a manual tap does.
-        if (options?.isAutoCapture) {
-          set({ lastDepletedAt: Date.now() });
-        } else {
-          const savedStub = await NotesStorage.upsertNote({
-            ...baseNote,
-            status: 'pending_backfill',
-          });
-          set((s) => ({
-            ...notesSlice(upsertInList(s.notes, savedStub)),
-            lastDepletedAt: Date.now(),
-          }));
+        if (captureBlock === 'private_feed') {
+          throw new NotesApiError(
+            'INVALID_INPUT',
+            'Private, password-protected, or local media episodes are skipped by default to protect your feed credentials.'
+          );
         }
-        throw new NotesApiError(
-          'INSUFFICIENT_CREDITS',
-          'Add Notes & Transcripts credits to generate transcripts & notes for new episodes.'
-        );
-      }
 
-      // A stored note's fresh link that changes the key `/queue` sends is tried only after a
-      // definite `/lookup` miss under its current key (`runCaptureServerStep`): the link Retry
-      // and backfill found (`captureInputForStoredNote`), else this capture's own.
-      const fallbackMediaUrl =
-        kept && fallbackNoteMediaUrl(kept, { ...input, mediaUrl: input.fallbackMediaUrl ?? input.mediaUrl });
-      // The note as sent, so a failure after a switch is saved with the new link.
-      let sentNote = baseNote;
-      const sent = walletRequest(requestCreditKey);
+        const startDeleteGen = noteDeleteGenByKey.get(episodeKey) ?? 0;
 
-      try {
-        // `/lookup` sends only the episode key; `/queue` starts a paid job on a miss.
-        const result = await runCaptureServerStep(
-          { note: baseNote, fallbackMediaUrl },
-          {
-            lookup: (episodeKey) => lookupEpisodeNoteApi({ episodeKey, creditKey: requestCreditKey }),
-            queue: (payload) => queueEpisodeNoteApi({ creditKey: requestCreditKey, payload }),
-            // A show saved with a login is private even when its feed URL looks public.
-            keys: (note) => queueNoteKeys(note, input),
-            isAborted: isAutoCaptureAborted,
-            onSwitch: (note) => {
-              sentNote = note;
-            },
-          }
-        );
-        if (result.via === 'aborted') return existing ?? baseNote;
-        const { answer, note } = result;
-        if (answer.status === 'ready') {
-          await persistBalanceUpdate(sent, answer.balanceMicros, answer.balanceUsd);
+        const resolvedAudioHash = isValidAudioHash(input.audioHash)
+          ? input.audioHash
+          : input.localFilePath
+            ? await computeLocalFileAudioHash(input.localFilePath)
+            : undefined;
+
+        if (resolvedAudioHash) {
+          recordResolvedAudioHash(episodeKey, input.episodeId, resolvedAudioHash);
         }
-        // Re-check mid-flight exclusion / auto-capture toggle; a `/queue` job is paid, so kept.
-        if (result.via === 'lookup' && isAutoCaptureAborted()) return existing ?? baseNote;
-        return answer.status === 'ready'
-          ? await saveServerReadyNote(note, answer.note)
-          : await saveInFlightNote(note, answer);
-      } catch (err) {
-        if (err instanceof NotesApiError && err.code === 'INSUFFICIENT_CREDITS') {
-          await persistBalanceUpdate(sent, err.balanceMicros ?? 0, 0);
-          if (!options?.isAutoCapture) {
-            await persistNoteUnlessDeleted(
-              { ...sentNote, status: 'pending_backfill', errorMessage: undefined, updatedAt: Date.now() },
-              startDeleteGen
+
+        // The private record and first private source are kept on the note, so a Retry keeps the
+        // feed private and under the same key after its show's login changes or the show is gone.
+        // A note this capture turns private takes its feed and audio link, and the IDs come only
+        // from the note's own subscription (`recapturedNote`).
+        const kept = existing && recapturedNote(existing, input);
+        const baseNote: EpisodeNote = kept
+          ? {
+              ...kept,
+              audioHash: resolvedAudioHash ?? kept.audioHash,
+              listenedAt: input.listenedAt ?? kept.listenedAt ?? Date.now(),
+              updatedAt: Date.now(),
+            }
+          : withPrivateSource(
+              {
+                ...createLocalEpisodeNoteStub({
+                  ...input,
+                  status: 'pending_backfill',
+                }),
+                // Recorded now, the key is pinned: a listing that comes or goes later never re-keys it (ADR-047).
+                isPrivateFeed: isPrivateEpisodeCapture(input),
+                privateSourceHash: input.privateSourceHash,
+                audioHash: resolvedAudioHash,
+              },
+              input
             );
+
+        const isAutoCaptureAborted = (): boolean => {
+          if (!options?.isAutoCapture) return false;
+          const livePrefs = get().preferences;
+          if (!livePrefs.autoCaptureListened) return true;
+          if (isPodcastExcludedFromNotes(baseNote.feedUrl, livePrefs.excludedFeedUrls)) {
+            return true;
           }
-          set({ lastDepletedAt: Date.now() });
+          return false;
+        };
+
+        if (isAutoCaptureAborted()) {
+          return existing ?? baseNote;
+        }
+
+        const wallet = get().wallet;
+        const requestCreditKey = wallet.creditKey;
+        if (!hasUsableCredits(wallet) || !requestCreditKey) {
+          // Automatic Notes never leave a silent "waiting" item at $0; a manual tap does.
+          if (options?.isAutoCapture) {
+            set({ lastDepletedAt: Date.now() });
+          } else {
+            const savedStub = await NotesStorage.upsertNote({
+              ...baseNote,
+              status: 'pending_backfill',
+            });
+            set((s) => ({
+              ...notesSlice(upsertInList(s.notes, savedStub)),
+              lastDepletedAt: Date.now(),
+            }));
+          }
+          throw new NotesApiError(
+            'INSUFFICIENT_CREDITS',
+            'Add Notes & Transcripts credits to generate transcripts & notes for new episodes.'
+          );
+        }
+
+        // A stored note's fresh link that changes the key `/queue` sends is tried only after a
+        // definite `/lookup` miss under its current key (`runCaptureServerStep`): the link Retry
+        // and backfill found (`captureInputForStoredNote`), else this capture's own.
+        const fallbackMediaUrl =
+          kept && fallbackNoteMediaUrl(kept, { ...input, mediaUrl: input.fallbackMediaUrl ?? input.mediaUrl });
+        // The note as sent, so a failure after a switch is saved with the new link.
+        let sentNote = baseNote;
+        const sent = walletRequest(requestCreditKey);
+
+        try {
+          // `/lookup` sends only the episode key; `/queue` starts a paid job on a miss.
+          const result = await runCaptureServerStep(
+            { note: baseNote, fallbackMediaUrl },
+            {
+              lookup: (key) => lookupEpisodeNoteApi({ episodeKey: key, creditKey: requestCreditKey }),
+              queue: (payload) => queueEpisodeNoteApi({ creditKey: requestCreditKey, payload }),
+              // A show saved with a login is private even when its feed URL looks public.
+              keys: (note) => queueNoteKeys(note, input),
+              isAborted: isAutoCaptureAborted,
+              onSwitch: (note) => {
+                sentNote = note;
+              },
+            }
+          );
+          if (result.via === 'aborted') return existing ?? baseNote;
+          const { answer, note } = result;
+          if (answer.status === 'ready') {
+            await persistBalanceUpdate(sent, answer.balanceMicros, answer.balanceUsd);
+          }
+          // Re-check mid-flight exclusion / auto-capture toggle; a `/queue` job is paid, so kept.
+          if (result.via === 'lookup' && isAutoCaptureAborted()) return existing ?? baseNote;
+          return answer.status === 'ready'
+            ? await saveServerReadyNote(note, answer.note)
+            : await saveInFlightNote(note, answer);
+        } catch (err) {
+          if (err instanceof NotesApiError && err.code === 'INSUFFICIENT_CREDITS') {
+            await persistBalanceUpdate(sent, err.balanceMicros ?? 0, 0);
+            if (!options?.isAutoCapture) {
+              await persistNoteUnlessDeleted(
+                { ...sentNote, status: 'pending_backfill', errorMessage: undefined, updatedAt: Date.now() },
+                startDeleteGen
+              );
+            }
+            set({ lastDepletedAt: Date.now() });
+            throw err;
+          }
+
+          const msg = err instanceof Error ? err.message : String(err);
+          await persistNoteUnlessDeleted(
+            { ...sentNote, status: 'failed', errorMessage: msg, updatedAt: Date.now() },
+            startDeleteGen
+          );
+          set({ lastError: msg });
           throw err;
         }
+      })();
 
-        const msg = err instanceof Error ? err.message : String(err);
-        await persistNoteUnlessDeleted(
-          { ...sentNote, status: 'failed', errorMessage: msg, updatedAt: Date.now() },
-          startDeleteGen
-        );
-        set({ lastError: msg });
-        throw err;
+      captureInFlightByKey.set(episodeKey, run);
+      try {
+        return await run;
+      } finally {
+        if (captureInFlightByKey.get(episodeKey) === run) {
+          captureInFlightByKey.delete(episodeKey);
+        }
       }
     },
 

@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import { Alert, Share } from 'react-native';
 import { router } from 'expo-router';
 import {
@@ -38,6 +38,7 @@ export function useNoteActions(onNeedCredits: (suggestedUsd?: number) => void) {
 
   const [exportingAll, setExportingAll] = useState(false);
   const [exportingClipKey, setExportingClipKey] = useState<string | null>(null);
+  const retryingKeysRef = useRef<Set<string>>(new Set());
 
   const openNote = useCallback((note: EpisodeNote) => {
     router.push(`/note/${encodeURIComponent(note.id)}`);
@@ -143,9 +144,15 @@ export function useNoteActions(onNeedCredits: (suggestedUsd?: number) => void) {
 
   const retryFailedNote = useCallback(
     (note: EpisodeNote) => {
+      if (retryingKeysRef.current.has(note.episodeKey)) return;
+      retryingKeysRef.current.add(note.episodeKey);
       const run = async () => {
-        if (!(await confirmNotesCaptureCost(note))) return;
-        await retryNote(note.episodeKey);
+        try {
+          if (!(await confirmNotesCaptureCost(note))) return;
+          await retryNote(note.episodeKey);
+        } finally {
+          retryingKeysRef.current.delete(note.episodeKey);
+        }
       };
       run().catch((err) => {
         if (err instanceof NotesApiError && err.code === 'INSUFFICIENT_CREDITS') {
