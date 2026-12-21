@@ -141,10 +141,9 @@ import {
   getMediaDirectoryUri,
   localFileExists,
   pauseEpisodeDownload,
+  reconcileMediaDirectoryOnStartup,
   setMaxConcurrentDownloads,
   subscribeToNetworkState,
-  sweepOrphanArchiveTransfers,
-  sweepStalePartFiles,
 } from '../engine/downloads/downloadManager';
 import {
   planRefreshedDownload,
@@ -5365,16 +5364,11 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
         // Defer non-blocking startup maintenance after first paint!
         setTimeout(() => {
-          // Reconcile missing local files & persist corrections to SQLite
-          const missingIds: string[] = [];
-          for (const ep of get().episodes) {
-            if (
-              ep.downloadStatus === 'downloaded' &&
-              !localFileExists(ep.localFileUri)
-            ) {
-              missingIds.push(ep.id);
-            }
-          }
+          // Single Directory.list() pass: reconcile missing local files, sweep stale .part files,
+          // and sweep orphan Archive restore files while preserving external URIs & live transfers.
+          const { missingEpisodeIds: missingIds } = reconcileMediaDirectoryOnStartup(
+            get().episodes
+          );
           if (missingIds.length > 0) {
             const missingSet = new Set(missingIds);
             set((s) => ({
@@ -5432,14 +5426,6 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
           // Startup retention cleanup + queued download drain + cold-launch due refresh
           get().runRetentionCleanupAll().catch(() => {});
-          // Partial files of killed transfers: keep queued ones so they resume, delete the rest.
-          sweepStalePartFiles(
-            get()
-              .episodes.filter((e) => e.downloadStatus === 'queued')
-              .map((e) => e.id)
-          );
-          // Archive restore files a killed restore left; a file any episode uses always stays.
-          sweepOrphanArchiveTransfers(get().episodes.map((e) => e.localFileUri));
           get().drainQueuedDownloads().catch(() => {});
           if (get().settings.autoRefreshIntervalMinutes > 0) {
             get().refreshDuePodcasts().catch(() => {});

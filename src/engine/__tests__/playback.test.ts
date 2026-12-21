@@ -11,7 +11,9 @@ import {
 } from '../../models/types';
 import {
   canonicalMediaUrl,
+  mediaDirFileName,
   planRefreshedDownload,
+  planStartupMediaReconciliation,
   rebaseMediaUri,
   refreshedDownloadFields,
   selectOrphanArchiveTransfers,
@@ -394,7 +396,60 @@ describe('transfers: partial files, container moves, payload checks (E29, E33, E
       'archive-transfer_k_2.mp3',
     ]);
     const storeSrc = fs.readFileSync(path.resolve(__dirname, '../../../src/store/usePineStore.ts'), 'utf8');
-    assert.ok(storeSrc.includes('sweepOrphanArchiveTransfers(get().episodes.map((e) => e.localFileUri));'));
+    assert.ok(storeSrc.includes('reconcileMediaDirectoryOnStartup('));
+    const dmSrc = fs.readFileSync(path.resolve(__dirname, '../../../src/engine/downloads/downloadManager.ts'), 'utf8');
+    assert.ok(dmSrc.includes('planStartupMediaReconciliation('));
+  });
+
+  it('reconciles pine_media files in one listing while preserving external URIs, live transfers, and active imports', () => {
+    const mediaDir = 'file:///var/mobile/Documents/pine_media/';
+    assert.equal(mediaDirFileName(`${mediaDir}ep_ok.mp3`, mediaDir), 'ep_ok.mp3');
+    assert.equal(mediaDirFileName(`${mediaDir}sub/ep.mp3`, mediaDir), null);
+    assert.equal(mediaDirFileName(`${mediaDir}my%20file.mp3`, mediaDir), null);
+    assert.equal(mediaDirFileName('file:///external/imported.mp3', mediaDir), null);
+
+    const externalChecked: string[] = [];
+    const plan = planStartupMediaReconciliation({
+      mediaDirUri: mediaDir,
+      mediaFileNames: [
+        'ep_ok.mp3',
+        'ep_queued.part',
+        'ep_queued.resume.json',
+        'ep_live.part',
+        'ep_abandoned.part',
+        'ep_abandoned.resume.json',
+        'url_import_1.part',
+        'archive-transfer_keep_1.mp3',
+        'archive-transfer_orphan_2.mp3',
+        'archive-transfer_live_3.mp3',
+      ],
+      activeTransferEpisodeIds: ['ep_live', 'archive-transfer:live:3'],
+      activeImportPartNames: new Set(['url_import_1.part']),
+      episodes: [
+        { id: 'ep_ok', downloadStatus: 'downloaded', localFileUri: `${mediaDir}ep_ok.mp3` },
+        { id: 'ep_missing', downloadStatus: 'downloaded', localFileUri: `${mediaDir}ep_missing.mp3` },
+        { id: 'ep_no_uri', downloadStatus: 'downloaded', localFileUri: undefined },
+        { id: 'ep_ext_ok', downloadStatus: 'downloaded', localFileUri: 'file:///external/ok.mp3' },
+        { id: 'ep_ext_missing', downloadStatus: 'downloaded', localFileUri: 'file:///external/gone.mp3' },
+        { id: 'ep_pct_ok', downloadStatus: 'downloaded', localFileUri: `${mediaDir}my%20file.mp3` },
+        { id: 'ep_queued', downloadStatus: 'queued', localFileUri: undefined },
+        { id: 'ep_arch_kept', downloadStatus: 'downloaded', localFileUri: `${mediaDir}archive-transfer_keep_1.mp3` },
+      ],
+      checkExternalFileExists: (uri) => {
+        externalChecked.push(uri);
+        return uri === 'file:///external/ok.mp3' || uri === `${mediaDir}my%20file.mp3`;
+      },
+    });
+
+    // Only external and percent-encoded URIs hit checkExternalFileExists; pine_media ASCII files use O(1) Set
+    assert.deepEqual(externalChecked, [
+      'file:///external/ok.mp3',
+      'file:///external/gone.mp3',
+      `${mediaDir}my%20file.mp3`,
+    ]);
+    assert.deepEqual(plan.missingEpisodeIds, ['ep_missing', 'ep_no_uri', 'ep_ext_missing']);
+    assert.deepEqual(plan.stalePartFileNames, ['ep_abandoned.part', 'ep_abandoned.resume.json']);
+    assert.deepEqual(plan.orphanArchiveFileNames, ['archive-transfer_orphan_2.mp3']);
   });
 
   it('rebases a stored media path onto the current app container', () => {
