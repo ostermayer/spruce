@@ -1,18 +1,17 @@
 import * as Crypto from 'expo-crypto';
 import { Directory, File, Paths } from 'expo-file-system';
-import type { Chapter } from '../../models/types';
+import type { Chapter, Episode } from '../../models/types';
 import type { ChapterPicture, Id3Chapter } from '../parser/id3Chapters';
 import { CHAPTER_IMAGE_MARKER } from '../parser/chapterSource';
+import { markedChapterImageName, referencedChapterImageNames, selectStaleChapterImageFiles } from './chapterImageCleanup';
 
 const CACHE_FOLDER = 'chapter-images';
-// Saved instead of a path: iOS can move the app's container, and with it the cache.
-const MARKED_NAME = new RegExp('^' + CHAPTER_IMAGE_MARKER + '([0-9a-f]{64}\\.(?:jpg|png))$');
 const writes = new Map<string, Promise<void>>();
 
 const cacheFolder = () => new Directory(Paths.cache, CACHE_FOLDER);
 
 function markedFile(uri?: string): File | undefined {
-  const name = uri ? MARKED_NAME.exec(uri)?.[1] : undefined;
+  const name = markedChapterImageName(uri);
   return name ? new File(cacheFolder(), name) : undefined;
 }
 
@@ -81,4 +80,33 @@ export async function cacheChapterImages(parsed: Id3Chapter[]): Promise<Chapter[
     chapters.push(chapter);
   }
   return chapters;
+}
+
+/**
+ * Startup maintenance: deletes saved pictures no episode's chapters name anymore (their import,
+ * download or show was deleted) and `.part` files a killed write left. A picture an episode names
+ * always stays, and a failure never breaks the startup path that runs this.
+ */
+export async function sweepUnusedChapterImages(
+  episodes: readonly Pick<Episode, 'chapters'>[]
+): Promise<void> {
+  try {
+    const directory = cacheFolder();
+    if (!directory.exists) return;
+    const entries = directory.list().filter((entry): entry is File => entry instanceof File);
+    const stale = selectStaleChapterImageFiles(
+      entries.map((file) => file.name),
+      referencedChapterImageNames(episodes),
+      new Set(writes.keys())
+    );
+    for (const name of stale) {
+      try {
+        new File(directory, name).delete();
+      } catch {
+        // A read may have saved the picture again this moment; the next sweep takes it.
+      }
+    }
+  } catch {
+    // Maintenance must never break startup.
+  }
 }

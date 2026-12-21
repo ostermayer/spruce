@@ -11,7 +11,7 @@
 import { AppState } from 'react-native';
 import { create } from 'zustand';
 import { File, FileMode } from 'expo-file-system';
-import { cacheChapterImages, isChapterImageMissing } from '../engine/storage/chapterImages';
+import { cacheChapterImages, isChapterImageMissing, sweepUnusedChapterImages } from '../engine/storage/chapterImages';
 import { localFileSize } from '../engine/storage/localFileSize';
 import { ChapterAudio, createChapterLoader } from '../engine/parser/embeddedChapters';
 import { chapterSkipRule, isEmbeddedChapter, PlayingFile } from '../engine/parser/chapterSource';
@@ -5441,6 +5441,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           );
           // Archive restore files a killed restore left; a file any episode uses always stays.
           sweepOrphanArchiveTransfers(get().episodes.map((e) => e.localFileUri));
+          // Chapter pictures of deleted imports, downloads and unsubscribed shows; a picture any
+          // episode's chapters name always stays.
+          sweepUnusedChapterImages(get().episodes).catch(() => {});
           get().drainQueuedDownloads().catch(() => {});
           if (get().settings.autoRefreshIntervalMinutes > 0) {
             get().refreshDuePodcasts().catch(() => {});
