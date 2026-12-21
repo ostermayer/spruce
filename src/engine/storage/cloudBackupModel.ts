@@ -17,6 +17,7 @@ import {
   Podcast,
 } from '../../models/types';
 import { backupPodcastRecord, listedPodcastId, normalizeBackupPodcast } from '../sync/backupValidation';
+import { TEXT_SIZE_KEYS } from '../../theme/textScale';
 import { hasUserEpisodeState } from '../sync/pearSyncModel';
 import { isImportedMediaFeedUrl, normalizeFeedUrl } from '../utils/formatters';
 
@@ -404,12 +405,7 @@ export function shouldScheduleCloudBackupForSettingsChange(
     }
 
     if (key === 'textSizes') {
-      if (
-        prev.textSizes.menus !== next.textSizes.menus ||
-        prev.textSizes.chapters !== next.textSizes.chapters ||
-        prev.textSizes.notes !== next.textSizes.notes ||
-        prev.textSizes.transcripts !== next.textSizes.transcripts
-      ) {
+      if (TEXT_SIZE_KEYS.some((sizeKey) => prev.textSizes[sizeKey] !== next.textSizes[sizeKey])) {
         return true;
       }
       continue;

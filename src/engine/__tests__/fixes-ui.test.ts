@@ -2348,6 +2348,19 @@ describe('Item 12 quick wins: Cloud Backup gating, ArtworkReloadTracker, cached 
       }),
       true
     );
+    const nextAllTextSize = { ...prev, textSizes: { ...prev.textSizes, all: 135 } };
+    assert.equal(
+      shouldScheduleCloudBackupForSettingsChange(prev, nextAllTextSize, {
+        textSizes: nextAllTextSize.textSizes,
+      }),
+      true
+    );
+    assert.equal(
+      shouldScheduleCloudBackupForSettingsChange(prev, { ...prev, textSizes: { ...prev.textSizes } }, {
+        textSizes: { ...prev.textSizes },
+      }),
+      false
+    );
   });
 
   it('ArtworkReloadTracker evicts FIFO without wiping mid-scroll and resets cleanly on epoch bump', () => {
