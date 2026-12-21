@@ -4007,3 +4007,35 @@ describe('The store harness reaches no server and leaves nothing running', () =>
     assert.equal(appTimers.pending(), 0);
   });
 });
+
+describe('Hidden show remote membership', () => {
+  for (const action of ['remove', 'add']) {
+    it('a remote gPodder ' + action + ' treats a hidden show as absent', async () => {
+      const [app, sync, credentials, storage] = loadInOrder([
+        STORE, 'engine/sync/gpodderSync.ts', 'engine/sync/gpodderCredentials.ts', 'engine/storage/database.ts',
+      ]);
+      const store = app.usePineStore as StoreLike;
+      const show = { ...podcastFixture('show'), notSubscribed: true } as unknown as Podcast;
+      const ep = episodeFixture('ep', { downloadStatus: 'downloaded' });
+      const calls: string[] = [];
+      Object.assign(storage.PineDatabase as object, {
+        loadGPodderPendingAdds: async () => [], saveGPodderPendingAdds: async () => {},
+        addLog: async () => {},
+      });
+      credentials.unlockGPodderSecret = () => 'fixture';
+      sync.performGPodderSync = async () => ({
+        addedFeedUrls: action === 'add' ? [show.feedUrl] : [],
+        removedFeedUrls: action === 'remove' ? [show.feedUrl] : [],
+        remoteActions: [], actionsUploaded: [], subscriptionsPushed: false,
+      });
+      store.setState({
+        podcasts: [show], episodes: [ep], updateGlobalSettings: async () => {},
+        unsubscribeFromPodcast: async () => calls.push('remove'),
+        subscribeToFeed: async (feed: string) => calls.push(feed),
+      });
+      await (store.getState().syncWithGPodder as () => Promise<unknown>)();
+      assert.deepEqual(calls, action === 'add' ? [show.feedUrl] : []);
+      assert.deepEqual(store.getState().episodes, [ep]);
+    });
+  }
+});

@@ -12,6 +12,7 @@
  *  - Strict schema validation on backup restore before any mutation occurs
  */
 
+import { shareablePlaylists, syncsAsSubscription } from '../library/hiddenShows';
 import {
   Episode,
   GlobalSettings,
@@ -515,7 +516,7 @@ export function buildPlayedStateActions(
   const actions: SyncEpisodeAction[] = [];
   for (const episode of changed) {
     const podcast = podcastById.get(episode.podcastId);
-    if (!podcast || podcast.isImportedMedia) continue;
+    if (!podcast || !syncsAsSubscription(podcast)) continue;
     const totalSec = Math.round((episode.durationMs || 0) / MS_PER_SECOND);
     actions.push(
       buildGPodderStateAction({
@@ -722,7 +723,7 @@ export function serializePineBackup(
   // As in the cloud backup, imported media stay on this device.
   const feedUrlByPodcastId = new Map<string, string>();
   for (const p of podcasts) {
-    if (p.isImportedMedia || isImportedMediaFeedUrl(p.feedUrl)) continue;
+    if (!syncsAsSubscription(p) || isImportedMediaFeedUrl(p.feedUrl)) continue;
     feedUrlByPodcastId.set(p.id, normalizeFeedUrl(p.feedUrl));
   }
 
@@ -739,7 +740,7 @@ export function serializePineBackup(
     },
   };
 
-  const sanitizedPodcasts = podcasts.filter((p) => !p.isImportedMedia).map(backupPodcastRecord);
+  const sanitizedPodcasts = podcasts.filter(syncsAsSubscription).map(backupPodcastRecord);
 
   // The same filter as the cloud backup, so an explicit Mark Unplayed is kept.
   const episodeStates: PineBackupEpisodeState[] = episodes
@@ -771,7 +772,7 @@ export function serializePineBackup(
     app: 'Spruce',
     settings: sanitizedSettings,
     podcasts: sanitizedPodcasts,
-    playlists,
+    playlists: shareablePlaylists(playlists, podcasts, episodes),
     episodeStates,
   };
 
@@ -868,7 +869,7 @@ export function summarizePineBackup(
   const exportedAtMs = Date.parse(backup.exportedAt);
   return {
     exportedAtMs: Number.isFinite(exportedAtMs) ? exportedAtMs : null,
-    podcastCount: backup.podcasts.filter((p) => !p.isImportedMedia).length,
+    podcastCount: backup.podcasts.filter(syncsAsSubscription).length,
     playlistCount: backup.playlists.length,
     episodeStateCount: backup.episodeStates.length,
   };

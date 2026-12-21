@@ -75,6 +75,7 @@ import {
   shouldReseekLoadedPlayer,
 } from '../sync/pearApply';
 import {
+  planHiddenShowRemoval,
   planUnsubscribe,
   pruneDownloadMaps,
   reorderPlaylistsByIds,
@@ -477,7 +478,7 @@ describe('Pear apply (E03, E04, E05, E11, E13)', () => {
       return storeSrc.slice(start, end);
     };
     const peer = between('const raisePeerSubscribedAt = async', 'const raisePeerMembership');
-    assert.ok(peer.includes('if (pod && (await raisePeerMembership(pod.id, subscribedAt))) raised = true;'));
+    assert.ok(peer.includes('if (pod && syncsAsSubscription(pod) && (await raisePeerMembership(pod.id, subscribedAt))) raised = true;'));
     assert.ok(peer.includes('if (raised) schedulePearSnapshotPush();'));
     const raise = between('const raisePeerMembership = (', 'const applyMergedSubscriptions');
     assert.ok(raise.includes('raiseMembershipRowFirst('));
@@ -1884,6 +1885,21 @@ describe('Unsubscribe (E43, E88)', () => {
     downloadMetricsById: {},
     silentStreamCacheById: {},
   };
+
+  it('hidden show cleanup prunes local references without changing sync history', () => {
+    const pod = makePodcast({ notSubscribed: true });
+    const plan = planHiddenShowRemoval({ ...emptySlice, podcasts: [pod], episodes: [makeEpisode()],
+      queueEpisodeIds: ['ep_1'], playlists: [makePlaylist({ manualEpisodeIds: ['ep_1', 'keep'] })],
+    }, pod.id);
+    assert.deepEqual(plan.next.podcasts, []);
+    assert.deepEqual(plan.next.episodes, []);
+    assert.deepEqual(plan.next.queueEpisodeIds, []);
+    assert.deepEqual(plan.next.playlists[0].manualEpisodeIds, ['keep']);
+    assert.equal(plan.next.tombstones, emptySlice.tombstones);
+    assert.equal(plan.next.subscriptionDeltas, emptySlice.subscriptionDeltas);
+    assert.equal(plan.delta, null);
+    assert.equal(plan.tombstoned, false);
+  });
 
   it('E88: two quick unsubscribes keep both tombstones and deltas', () => {
     const a = makePodcast({ id: 'pod_a', feedUrl: 'https://a.example/feed' });
@@ -4136,4 +4152,31 @@ it('hidden shows and local episode references stay out of cloud backups', () => 
 it('hidden show flags from backup files are discarded', () => {
   const restored = normalizeBackupPodcast({ ...makePodcast(), notSubscribed: true });
   assert.ok(restored && !('notSubscribed' in restored));
+});
+
+describe('Hidden show sync', () => {
+  const hidden = makePodcast({ id: 'hidden', feedUrl: 'https://hidden.example/rss', notSubscribed: true });
+  const podcasts = [makePodcast(), hidden];
+  const episodes = [makeEpisode({ isStarred: true }),
+    makeEpisode({ id: 'local', podcastId: hidden.id, guid: 'local', isPlayed: true })];
+  const playlists = [makePlaylist({ manualEpisodeIds: ['ep_1', 'local'] })];
+
+  it('omits the subscription, state and manual episode ID from Pear', () => {
+    const snap = snapshot('here', { podcasts, episodes, playlists });
+    assert.equal(Object.keys(snap.subscriptions).length, 1);
+    assert.deepEqual(Object.values(snap.episodes).map(s => s.guid), ['g1']);
+    assert.deepEqual(snap.playlists.pl_1.playlist?.manualEpisodeIds, ['ep_1']);
+  });
+
+  it('queues played actions only for subscriptions', () => {
+    const actions = buildPlayedStateActions(episodes, new Map(podcasts.map(p => [p.id, p])), true, T0);
+    assert.deepEqual(actions.map(a => a.guid), ['g1']);
+  });
+
+  it('omits hidden shows, their episodes and manual membership from JSON', () => {
+    const data = parsePineBackup(serializePineBackup(DEFAULT_GLOBAL_SETTINGS, podcasts, episodes, playlists));
+    assert.deepEqual(data.podcasts.map(p => p.id), ['pod_1']);
+    assert.deepEqual(data.episodeStates.map(e => e.guid), ['g1']);
+    assert.deepEqual(data.playlists[0].manualEpisodeIds, ['ep_1']);
+  });
 });

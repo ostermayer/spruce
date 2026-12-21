@@ -8,6 +8,7 @@
  *  - Bounded Wi-Fi-aware download queue, retention cleanup, Downcast smart playlists & bookmarks
  */
 
+import { isSubscribedShow, syncsAsSubscription } from '../engine/library/hiddenShows';
 import { AppState } from 'react-native';
 import { create } from 'zustand';
 import { File, FileMode } from 'expo-file-system';
@@ -1791,7 +1792,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     totalSec?: number
   ): SyncEpisodeAction | null => {
     const { settings } = get();
-    if (!settings.gpodder.enabled || !podcast || podcast.isImportedMedia) return null;
+    if (!settings.gpodder.enabled || !podcast || !syncsAsSubscription(podcast)) return null;
     // A total that falls short of the position grows to it, as in a position flush.
     const total =
       totalSec !== undefined && positionSec !== undefined
@@ -1850,7 +1851,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
   const syncedStateContext = (nowMs: number): RemoteActionContext => {
     const s = get();
     return {
-      feedUrlByPodcastId: new Map(s.podcasts.map((p) => [p.id, normalizeFeedUrl(p.feedUrl)])),
+      feedUrlByPodcastId: new Map(s.podcasts.filter(syncsAsSubscription).map((p) => [p.id, normalizeFeedUrl(p.feedUrl)])),
       markPlayedThresholdPercent: s.settings.markPlayedThresholdPercent,
       playingEpisodeId: wantsPlayback(s.playback) ? s.playback.currentEpisodeId : null,
       nowMs,
@@ -2022,7 +2023,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
   ): Promise<number> => {
     const now = Date.now();
     const s = get();
-    const feedUrlByPodcastId = new Map(s.podcasts.map((p) => [p.id, normalizeFeedUrl(p.feedUrl)]));
+    const feedUrlByPodcastId = new Map(s.podcasts.filter(syncsAsSubscription).map((p) => [p.id, normalizeFeedUrl(p.feedUrl)]));
     const { apply, pending } = partitionEpisodeStates(
       statesOfSkippedShows(normalizeRestoredStates(rawStates), skippedShows),
       s.episodes,
@@ -2074,7 +2075,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     let added = 0;
     let refused = 0;
     for (const { feedUrl, backlogAnchor } of adds) {
-      if (get().podcasts.some((p) => normalizeFeedUrl(p.feedUrl) === feedUrl)) continue;
+      if (get().podcasts.some((p) => syncsAsSubscription(p) && normalizeFeedUrl(p.feedUrl) === feedUrl)) continue;
       try {
         await get().subscribeToFeed(feedUrl, undefined, { suppressSyncDelta: true, backlogAnchor });
         added++;
@@ -2101,7 +2102,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     for (const url of feedUrls) {
       const norm = normalizeFeedUrl(url);
       const target = get().podcasts.find(
-        (p) => normalizeFeedUrl(p.feedUrl) === norm && !p.isImportedMedia
+        (p) => normalizeFeedUrl(p.feedUrl) === norm && syncsAsSubscription(p)
       );
       if (!target) continue;
       await get().unsubscribeFromPodcast(target.id, { suppressSyncDelta: true });
@@ -2164,13 +2165,16 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     allowManual: boolean
   ): Promise<GPodderSyncSummary> => {
     const state = get();
-    const deltasSnapshot = [...state.subscriptionDeltas];
+    // Old remove deltas still belong to the prior subscription. A preview
+    // must never publish its own add or send episode actions for that feed.
+    const hidden = new Set(state.podcasts.filter(p => !isSubscribedShow(p)).map(p => normalizeFeedUrl(p.feedUrl)));
+    const deltasSnapshot = state.subscriptionDeltas.filter(d => d.op === 'remove' || !hidden.has(normalizeFeedUrl(d.feedUrl)));
     const res = await performGPodderSync(
       credential.config,
       credential.password,
       deltasSnapshot.filter((d) => d.op === 'add').map((d) => d.feedUrl),
       deltasSnapshot.filter((d) => d.op === 'remove').map((d) => d.feedUrl),
-      state.syncActions.filter((a) => !a.synced),
+      state.syncActions.filter((a) => !a.synced && !hidden.has(normalizeFeedUrl(a.podcastUrl))),
       { allowWhenDisabled: allowManual }
     );
     // Results of the old account are never merged into a library that switched accounts.
@@ -2941,7 +2945,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     local: PearSyncSnapshot
   ) => {
     const pod = findPodcastByFeedUrl(patch.feedUrl);
-    if (!pod) return;
+    if (!pod || !syncsAsSubscription(pod)) return;
     const atMerge = local.subscriptions[normalizeFeedUrl(patch.feedUrl)]?.settingsUpdatedAt;
     if (!isMergeWinnerApplicable(pod.updatedAt ?? 0, atMerge, patch.updatedAt)) return;
     // Stored even when the values are equal: the newer revision must survive a later merge.
@@ -2960,7 +2964,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     try {
       for (const { feedUrl, subscribedAt } of raises) {
         const pod = findPodcastByFeedUrl(feedUrl);
-        if (pod && (await raisePeerMembership(pod.id, subscribedAt))) raised = true;
+        if (pod && syncsAsSubscription(pod) && (await raisePeerMembership(pod.id, subscribedAt))) raised = true;
       }
     } finally {
       // A failed write stops the loop; the raises saved before it are still sent.
@@ -2997,7 +3001,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     }
     for (const gone of merged.feedsToUnsubscribe) {
       const pod = findPodcastByFeedUrl(gone.feedUrl);
-      if (!pod || pod.isImportedMedia) continue;
+      if (!pod || !syncsAsSubscription(pod)) continue;
       // unsubscribeFromPodcast skips a show subscribed to again while the merge ran.
       await get().unsubscribeFromPodcast(pod.id, {
         suppressSyncDelta: true,
@@ -3012,7 +3016,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     if (merged.episodeStatesToApply.length === 0) return;
     const s = get();
     const { changed } = applyPearEpisodeStates(s.episodes, {
-      feedUrlByPodcastId: new Map(s.podcasts.map((p) => [p.id, normalizeFeedUrl(p.feedUrl)])),
+      feedUrlByPodcastId: new Map(s.podcasts.filter(syncsAsSubscription).map((p) => [p.id, normalizeFeedUrl(p.feedUrl)])),
       statesByKey: new Map(
         merged.episodeStatesToApply.map((st) => [
           `${normalizeFeedUrl(st.podcastFeedUrl)}::${st.guid}`,
