@@ -3243,7 +3243,7 @@ describe('Schema v6–v10: queue touch, peer subscribe time, content links, cold
     }
   });
 
-  for (const id of ['psc_0_0', 'note_0_0', 'p20_0_0']) {
+  for (const id of ['psc_0_0', 'note_0_0']) {
     it('clears dropped publisher chapters in SQLite and memory for ' + id, async () => {
       const sqlite = new DatabaseSync(':memory:');
       try {
@@ -3261,7 +3261,31 @@ describe('Schema v6–v10: queue touch, peer subscribe time, content links, cold
     });
   }
 
-  it('keeps untagged JSON chapters only while the feed advertises the same URL', async () => {
+  it('chapter review uses the retained duration for unchanged show-notes timestamps', async () => {
+    const parse = (seconds: number) => parsePodcastFeedXml(
+      '<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"><channel><title>Show</title>' +
+      '<item><guid>one</guid><title>One</title><description>00:00 Intro\n10:00 Interview</description>' +
+      '<itunes:duration>' + seconds + '</itunes:duration><enclosure url="https://example.org/x.mp3" type="audio/mpeg"/>' +
+      '</item></channel></rss>', FEED);
+    const old = parse(3600);
+    const saved = old.episodes[0];
+    const incoming = parse(300).episodes[0];
+    assert.equal(saved.chapters.length, 2);
+    assert.equal(incoming.chapters.length, 0);
+    const sqlite = new DatabaseSync(':memory:');
+    try {
+      const db = openPineDatabase(sqlite);
+      await db.upsertPodcast(old.podcast);
+      await db.upsertEpisode(saved);
+      await db.upsertRefreshedEpisodesBatch([incoming]);
+      assert.deepEqual((await db.loadAll()).episodes[0].chapters, saved.chapters);
+      assert.deepEqual(refreshedFeedFields(saved, incoming).chapters, saved.chapters);
+      await db.upsertRefreshedEpisodesBatch([{ ...incoming, description: 'No times now' }]);
+      assert.deepEqual((await db.loadAll()).episodes[0].chapters, []);
+    } finally { sqlite.close(); }
+  });
+
+  it('chapter review keeps and tags untagged JSON chapters across URL rotations', async () => {
     const sqlite = new DatabaseSync(':memory:');
     try {
       const db = openPineDatabase(sqlite);
@@ -3271,12 +3295,14 @@ describe('Schema v6–v10: queue touch, peer subscribe time, content links, cold
         chapters: [{ id: 'p20_1_0', title: 'Legacy', startMs: 0 }],
       });
       await db.upsertEpisode(saved);
-      for (const chaptersUrl of [saved.chaptersUrl, 'https://example.org/replacement.json']) {
+      for (const chaptersUrl of ['https://example.org/chapters.json?token=new', 'https://cdn.example/other', undefined]) {
         const fresh = makeEpisode({ chaptersUrl });
-        const expected = chaptersUrl === saved.chaptersUrl ? saved.chapters : [];
+        const expected = saved.chapters;
         await db.upsertRefreshedEpisodesBatch([fresh]);
         assert.deepEqual((await db.loadAll()).episodes[0].chapters, expected);
         assert.deepEqual(refreshedFeedFields(saved, fresh).chapters, expected);
+        assert.equal((await db.loadAll()).episodes[0].chaptersSource?.kind, 'json');
+        assert.equal(refreshedFeedFields(saved, fresh).chaptersSource?.kind, 'json');
       }
     } finally { sqlite.close(); }
   });
@@ -3684,14 +3710,14 @@ describe('Battery audit: PearSyncClient suspend/resume/terminate & shared Downlo
     const repoRoot = path.resolve(__dirname, '../../..');
     const storeSrc = fs.readFileSync(path.join(repoRoot, 'src/store/usePineStore.ts'), 'utf8');
 
-    // GLM L-3: setSleepTimer resets both chapterSleepArmed and lastChapterIdxForSleep
+    // GLM L-3: setSleepTimer resets both chapterSleepArmed and chapterSleepBoundaryMs
     const sleepTimerStart = storeSrc.indexOf('setSleepTimer: (mode) => {');
     assert.ok(sleepTimerStart !== -1, 'setSleepTimer must exist in usePineStore.ts');
     const sleepTimerSlice = storeSrc.slice(sleepTimerStart, sleepTimerStart + 700);
     assert.ok(sleepTimerSlice.includes('chapterSleepArmed = false;'), 'setSleepTimer resets chapterSleepArmed');
     assert.ok(
-      sleepTimerSlice.includes('lastChapterIdxForSleep = -1;'),
-      'setSleepTimer resets lastChapterIdxForSleep'
+      sleepTimerSlice.includes('chapterSleepBoundaryMs = undefined;'),
+      'setSleepTimer resets chapterSleepBoundaryMs'
     );
 
     // DeepSeek L2: trySwitchCurrentToLocalFile guards re-entrant loadAndPlay calls with localSwitchInFlight

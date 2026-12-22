@@ -197,6 +197,7 @@ function playbackRuntime(packages: Record<string, unknown> = {}) {
     'engine/storage/database.ts',
     'engine/notes/archivePlayback.ts',
     'engine/parser/id3Readers.ts',
+    'engine/parser/feedParser.ts',
   ], packages);
   const [notesModule, storeModule, playerModule, epochModule, downloadsModule, databaseModule, archivePlayback, readers] =
     loaded;
@@ -218,6 +219,7 @@ function playbackRuntime(packages: Record<string, unknown> = {}) {
     database: databaseModule.PineDatabase as Record<string, unknown>,
     downloads: downloadsModule,
     readers,
+    parser: loaded[8],
     /** The key the notes store files an episode's ad times under. */
     noteKey: archivePlayback.noteKeyForEpisode as (episode: unknown, podcast: unknown) => string,
     intentMark: storeModule.getPlayIntentMark as () => unknown,
@@ -3035,9 +3037,12 @@ function chapterCacheFixture() {
   class Directory {
     uri: string;
     constructor(parent: { uri: string }, name: string) { this.uri = parent.uri + '/' + name; }
+    get exists() { return true; }
+    list() { return [...files.keys()].filter(uri => uri.startsWith(this.uri + '/')).map(uri => new File(uri)); }
     create() {}
   }
   class File {
+    get name() { return this.uri.split('/').pop()!; }
     uri: string;
     constructor(dir: Directory | string, name?: string) {
       this.uri = typeof dir === 'string' ? dir : dir.uri + '/' + name;
@@ -3077,7 +3082,8 @@ function chapterImageStore() {
   const list = () => (store.getState().episodes as { chapters: Chapter[] }[])[0].chapters;
   const missing = cache.isChapterImageMissing as (uri: string) => boolean;
   const resolve = cache.resolveChapterImageUri as (uri: string) => string;
-  return { ...disk, saved, store, readers, load, list, missing, resolve };
+  const sweep = () => (cache.sweepUnusedChapterImages as (episodes: unknown) => Promise<void>)(store.getState().episodes);
+  return { ...disk, saved, store, readers, load, list, missing, resolve, sweep };
 }
 
 const whole = <T>(chapters: T[]) => ({ chapters, complete: true });
@@ -3128,6 +3134,31 @@ it('Archive keeps chapters read while replacing the temporary import in SQLite',
 });
 
 describe('bulk edits during feed refresh', () => {
+  it('chapter review persists the live duration only for the bulk-unmarked playing row', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    try {
+      const [app, storage] = loadInOrder([STORE, 'engine/storage/database.ts'], {
+        'expo-sqlite': { openDatabaseAsync: async () => expoSqliteOver(sqlite) },
+      });
+      const store = app.usePineStore as StoreLike;
+      const db = storage.PineDatabase as { upsertPodcast(p: object): Promise<void>; upsertEpisode(e: object): Promise<void> };
+      const show = podcastFixture('show');
+      const playing = episodeFixture('live', { isPlayed: true, durationMs: 60000 });
+      const other = episodeFixture('other', { isPlayed: true, durationMs: 60000 });
+      await db.upsertPodcast(show);
+      await db.upsertEpisode(playing);
+      await db.upsertEpisode({ ...other, durationMs: 125000 });
+      store.setState({ podcasts: [show], episodes: [playing, other],
+        playback: { ...store.getState().playback as object, currentEpisodeId: 'live' },
+        liveUnmark: () => ({ id: 'live', kept: { durationMs: 120000, positionMs: 80000 } }) });
+      await (store.getState().batchMarkEpisodesPlayed as (ids: string[], played: boolean) => Promise<void>)(['live', 'other'], false);
+      const row = sqlite.prepare('SELECT duration_ms, position_ms FROM episodes WHERE id = ?');
+      assert.equal(row.get('live')?.position_ms, 80000);
+      assert.equal(row.get('live')?.duration_ms, 120000);
+      assert.equal(row.get('other')?.duration_ms, 125000);
+    } finally { sqlite.close(); }
+  });
+
   for (const [action, column] of [
     ['batchMarkEpisodesPlayed', 'is_played'],
     ['batchSetEpisodesLocked', 'is_starred'],
@@ -3165,6 +3196,29 @@ describe('bulk edits during feed refresh', () => {
 });
 
 describe('embedded chapters in the playback store', () => {
+  it('chapter review protects completed pictures until publication and releases them later', async () => {
+    const f = chapterImageStore();
+    const frame = (value: number) => illustratedChapters('jpg', Uint8Array.of(255, 216, 255, value, 217));
+    const first = frame(1)[0];
+    const second = frame(2)[1];
+    const uri = 'file:///cache/chapter-images/' +
+      createHash('sha256').update(first.picture.bytes).digest('hex') + '.jpg';
+    let swept = false;
+    const bytes = second.picture.bytes;
+    Object.defineProperty(second.picture, 'bytes', { get() {
+      swept = true;
+      void f.sweep();
+      return bytes;
+    } });
+    f.readers.readLocalId3Chapters = async () => whole([first, second]);
+    await Promise.all([f.load('a'), f.load('b')]);
+    assert.ok(swept);
+    assert.ok(f.files.has(uri));
+    f.store.setState({ episodes: [] });
+    await f.sweep();
+    assert.ok(!f.files.has(uri));
+  });
+
   it('stores one copy by SHA-256 across chapters and episodes under a cache marker, then restores one purged file', async () => {
     const f = chapterImageStore();
     const jpeg = Uint8Array.of(0, 255, 216, 255, 224, 255, 217, 0).subarray(1, 7);
@@ -3351,6 +3405,48 @@ describe('1.0.3 review: Smart Skip trusts only the measured length of the file p
     return streaming(() => ({}), over, { packages: { 'expo-file-system': fsFake } });
   };
   const ownFile = { kind: 'file', uri: fileUri, sizeBytes: 5000, downloadedAt: 7 };
+
+  async function withdrawingChapters() {
+    const chapters = [{ id: 'psc_0', title: 'Sponsor', startMs: 0 }, { id: 'psc_1', title: 'Show', startMs: 60000 }];
+    const r = await streaming(() => ({}), { chapters });
+    const podcast = { ...podcastFixture('show'), artworkUrl: 'https://example.org/art',
+      settings: { ...DEFAULT_PODCAST_SETTINGS, hasPassword: true, username: 'user' } };
+    r.store.setState({ podcasts: [podcast], settings: { ...r.store.getState().settings as object, smartSkipMode: 'manual' } });
+    r.parser.fetchAndParseFeed = async () => ({ parsed: { podcast, episodes: [episodeFixture(EP)] } });
+    r.database.upsertPodcast = async () => {};
+    r.database.upsertRefreshedEpisodesBatch = async () => {};
+    r.player.restoreBaseVolume = () => {};
+    const refresh = async () => {
+      await (r.store.getState().refreshPodcast as (id: string, force: boolean) => Promise<unknown>)('show', true);
+      assert.deepEqual((r.store.getState().episodes as Episode[])[0].chapters, []);
+    };
+    return { ...r, refresh };
+  }
+
+  it('chapter review retains the armed sleep boundary after chapter withdrawal', async () => {
+    const r = await withdrawingChapters();
+    r.tick(55000, 3600000);
+    (r.store.getState().setSleepTimer as (mode: object) => void)({ type: 'end_of_chapter' });
+    await r.refresh();
+    r.tick(59000, 3600000);
+    assert.equal((r.store.getState().playback as { sleepTimer: { type: string } }).sleepTimer.type, 'end_of_chapter');
+    r.tick(60100, 3600000);
+    assert.equal((r.store.getState().playback as { sleepTimer: { type: string } }).sleepTimer.type, 'off');
+    assert.ok(r.calls.includes('pause'));
+  });
+
+  it('chapter review clears a paused sponsor button and rejects a stale press', async () => {
+    const r = await withdrawingChapters();
+    const pb = () => r.store.getState().playback as { activeAdSegment: unknown };
+    r.tick(8000, 3600000, false);
+    const old = pb().activeAdSegment;
+    assert.ok(old);
+    await r.refresh();
+    assert.equal(pb().activeAdSegment, null);
+    r.store.setState({ playback: { ...pb(), activeAdSegment: old } });
+    await (r.store.getState().skipActiveAdSegment as () => Promise<void>)();
+    assert.deepEqual(r.seeks, []);
+  });
 
   it('recomputes Smart Skip when downloaded chapter times move without changing the count', async () => {
     const { store, tick, seeks } = await playingDownload(ownFile);

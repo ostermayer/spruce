@@ -61,7 +61,9 @@ export function parseChapterSource(json: string | null | undefined): ChapterSour
   if (!json) return;
   try {
     const value = JSON.parse(json) as Record<string, unknown>;
-    if (value?.kind === 'json') return { kind: 'json' };
+    if (value?.kind === 'json') {
+      return value.needsRefresh === true ? { kind: 'json', needsRefresh: true } : { kind: 'json' };
+    }
     if (value?.kind !== 'file' || typeof value.uri !== 'string' || !isCount(value.sizeBytes)) return;
     const source: ChapterSource = { kind: 'file', uri: value.uri, sizeBytes: value.sizeBytes as number };
     if (isCount(value.downloadedAt)) source.downloadedAt = value.downloadedAt as number;

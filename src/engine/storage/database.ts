@@ -28,7 +28,7 @@ import {
 } from '../../models/types';
 import { normalizeSmartSpeedLevel } from '../playback/smartSpeedProfiles';
 import { parseChapterSource } from '../parser/chapterSource';
-import { keepLegacyChapters } from '../parser/refreshedEpisode';
+import { inlineChaptersForRefresh, retainedChapters } from '../parser/refreshedEpisode';
 import { parseStoredArchiveProgress, StoredArchiveProgress } from '../notes/archiveProgress';
 import type { DirectoryShowIdentity } from '../discovery/showIdentity';
 import { readSavedIdentitiesJson } from '../discovery/savedShowIdentities';
@@ -1378,17 +1378,20 @@ export const PineDatabase = {
         // Reads and writes run on the same serialized queue. Compare exactly what we
         // will write, even when the only change is removal of the last inline chapter.
         const existing = existingById.get(ep.id);
-        let chaptersJson = JSON.stringify(ep.chapters);
+        const duration = existing && existing.media_url === ep.mediaUrl && existing.media_type === ep.mediaType
+          ? existing.duration_ms : ep.durationMs;
+        const inline = inlineChaptersForRefresh(ep, duration);
+        let chaptersJson = JSON.stringify(inline);
         let sourceJson: string | null = null;
-        if (existing && !ep.chapters.length && existing.chapters_json !== '[]') {
-          // Reuse the stored bytes. Only untagged legacy lists need decoding.
+        if (existing && !inline.length && existing.chapters_json !== '[]') {
           const source = parseChapterSource(existing.chapters_source_json);
-          if (source || keepLegacyChapters(
-            safeJsonParse<Chapter[]>(existing.chapters_json, [])?.[0]?.id,
+          const keep = retainedChapters(
+            source, source ? undefined : safeJsonParse<Chapter[]>(existing.chapters_json, [])?.[0]?.id,
             existing.chapters_url ?? undefined, ep.chaptersUrl
-          )) {
+          );
+          if (keep) {
             chaptersJson = existing.chapters_json;
-            sourceJson = source ? existing.chapters_source_json : null;
+            if (keep.chaptersSource) sourceJson = JSON.stringify(keep.chaptersSource);
           }
         }
         const valueJson = ep.valueBlock ? JSON.stringify(ep.valueBlock) : null;
@@ -2051,7 +2054,7 @@ export const PineDatabase = {
    * Narrow write of the user-owned episode fields that sync and restore change, so a
    * concurrent download or refresh write to the same row is never overwritten.
    */
-  async updateEpisodeUserStatesBatch(episodes: Episode[]): Promise<void> {
+  async updateEpisodeUserStatesBatch(episodes: Episode[], measuredId?: string): Promise<void> {
     if (episodes.length === 0) return;
     await runSerialized(async () => {
       const db = await getDb();
@@ -2060,7 +2063,7 @@ export const PineDatabase = {
           await txn.runAsync(
             `UPDATE episodes
              SET position_ms = ?, is_played = ?, played_at = ?, is_starred = ?,
-                 bookmarks_json = ?, updated_at = ?
+                 bookmarks_json = ?, updated_at = ?, duration_ms = COALESCE(?, duration_ms)
              WHERE id = ?`,
             [
               Math.max(0, Math.round(ep.positionMs)),
@@ -2069,6 +2072,7 @@ export const PineDatabase = {
               ep.isStarred ? 1 : 0,
               JSON.stringify(ep.bookmarks),
               ep.updatedAt ?? 0,
+              ep.id === measuredId && ep.durationMs > 0 ? Math.round(ep.durationMs) : null,
               ep.id,
             ]
           );

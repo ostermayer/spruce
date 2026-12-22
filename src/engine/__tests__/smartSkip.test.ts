@@ -15,6 +15,7 @@ import {
   applyServerNoteToLocal,
   EpisodeNote,
   lookupAdTimestampsApi,
+  normalizeAdSegments,
   normalizeServerNotePayload,
   NotesFetchLike,
 } from '../notes/notesModel';
@@ -727,6 +728,57 @@ describe('smartSkip chapter gaps (roadmap: chapters inside the audio file, F16)'
     { id: 'show', startMs: 12_000, endMs: 12_450, title: 'Show content' },
     { id: 'ad-2', startMs: 12_450, endMs: 24_950, title: 'Ad Break' },
   ];
+
+  for (const label of ['After the ad break', '']) {
+    it('chapter review keeps a positive gap with ' + (label || 'no marker'), () => {
+      const chapters = label ? [GAPPED[0], { ...GAPPED[1], title: label }, GAPPED[2]] : [GAPPED[0], GAPPED[2]];
+      const skips = resolveEpisodeAdSegments({ chapters, durationSec: 60 }).autoSkip;
+      assert.deepEqual(skips.map(s => [s.startSec, s.endSec]), [[0, 12], [12.45, 24.95]]);
+      const buttons = resolveFallbackEpisodeAdSegments({
+        chapters, playingDurationSec: 60, clampDurationSec: 60, chaptersButtonsOnly: true,
+      }).possible;
+      assert.deepEqual(buttons.map(s => [s.startSec, s.endSec]), [[0, 12], [12.45, 24.95]]);
+    });
+  }
+
+  it('chapter review restores a show gap inside an already normalized ad break', () => {
+    const cachedAdSegments = normalizeAdSegments([
+      { startSec: 0, endSec: 12 }, { startSec: 12.45, endSec: 24.95 },
+    ], 1800, 'ai');
+    const result = resolveFallbackEpisodeAdSegments({
+      chapters: GAPPED, cachedAdSegments, cachedDurationSec: 1800,
+      playingDurationSec: 1800, clampDurationSec: 1800,
+    });
+    assert.deepEqual(result.autoSkip.map(s => [s.startSec, s.endSec]), [[0, 12], [12.45, 24.95]]);
+  });
+
+  it('chapter review keeps the exact chapter end in a mixed-source manual button', () => {
+    const result = resolveEpisodeAdSegments({
+      durationSec: 60, possibleAiSegments: [
+        { startSec: 0, endSec: 10 }, { startSec: 10, endSec: 22.056, source: 'chapter' },
+      ],
+    });
+    assert.equal(result.possible[0].endSec, 22.056);
+  });
+
+  it('chapter review charges a split sponsor break only once against the limit', () => {
+    const chapters = [...GAPPED, ...Array.from({ length: 11 }, (_, i) => ({
+      id: 'ad' + i, title: 'Sponsor', startMs: 60000 * (i + 1), endMs: 60000 * (i + 1) + 12000,
+    }))];
+    const result = resolveEpisodeAdSegments({ chapters, durationSec: 1800 });
+    assert.equal(result.autoSkip.at(-1)?.endSec, 672);
+    assert.equal(result.autoSkip.length, 13);
+  });
+
+  it('chapter review indexes protected intervals instead of rescanning them for every gap', () => {
+    let visits = 0;
+    const protectedShowRuns = Array.from({ length: 500 }, (_, i) => ({
+      get startSec() { visits++; return i * 10.25 + 10; }, endSec: i * 10.25 + 10.25,
+    })).reverse();
+    const aiSegments = protectedShowRuns.map((_, i) => ({ startSec: i * 10.25, endSec: i * 10.25 + 10 }));
+    resolveEpisodeAdSegments({ aiSegments, protectedShowRuns, durationSec: 0 });
+    assert.ok(visits < 500 * 30, 'protected run reads: ' + visits);
+  });
 
   it('two sponsor chapters around a 450 ms show chapter give two skips, not one', () => {
     const resolved = resolveEpisodeAdSegments({ chapters: GAPPED, durationSec: 1800 });

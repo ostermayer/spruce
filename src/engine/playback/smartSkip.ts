@@ -384,7 +384,7 @@ function chapterShowRuns(chapters: Chapter[] | undefined, openEndSec: number): S
   const runs: SmartSkipShowRun[] = [];
   for (let i = 0; i < sorted.length; i++) {
     const ch = sorted[i];
-    if (classifySponsorChapterTitle((ch.title || '').trim()) !== null) continue;
+    if (classifySponsorChapterTitle((ch.title || '').trim()) === STRONG_CHAPTER_CONFIDENCE) continue;
     const nextStartSec = i + 1 < sorted.length ? sorted[i + 1].startMs / 1000 : undefined;
     runs.push({
       startSec: ch.startMs / 1000,
@@ -394,20 +394,77 @@ function chapterShowRuns(chapters: Chapter[] | undefined, openEndSec: number): S
   return runs;
 }
 
-/** True when a positive gap between adjacent segments contains verified show content that must not be bridged. */
-function gapCrossesProtectedShow(
-  prevEndSec: number,
-  nextStartSec: number,
-  protectedShowRuns: readonly SmartSkipShowRun[] | undefined
+// Sort and coalesce once so a long chapter list never rescans every earlier show run per gap.
+function indexShowRuns(runs: SmartSkipShowRun[]): SmartSkipShowRun[] {
+  const index: SmartSkipShowRun[] = [];
+  for (const run of runs.sort((a, b) => a.startSec - b.startSec)) {
+    if (!(run.endSec > run.startSec)) continue;
+    const last = index[index.length - 1];
+    if (last && run.startSec <= last.endSec) last.endSec = Math.max(last.endSec, run.endSec);
+    else index.push({ ...run });
+  }
+  return index;
+}
+
+function keepGap(
+  prev: SmartSkipSegment, next: SmartSkipSegment, runs: readonly SmartSkipShowRun[]
 ): boolean {
-  if (!protectedShowRuns || protectedShowRuns.length === 0 || nextStartSec <= prevEndSec) return false;
-  return protectedShowRuns.some((run) => run.startSec < nextStartSec && run.endSec > prevEndSec);
+  if (next.startSec <= prev.endSec) return false;
+  // An explicit chapter end can leave show audio without a marker of its own.
+  if (prev.source === 'chapter' && next.source === 'chapter') return true;
+  let lo = 0, hi = runs.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (runs[mid].endSec <= prev.endSec) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo < runs.length && runs[lo].startSec < next.startSec;
+}
+
+// Older Notes answers round to whole seconds and join spots up to two seconds apart.
+// When both outer bounds match a chain of strong sponsors, use its exact pieces instead.
+// Each step spans at least MIN_AD_SEC and a candidate spans at most MAX_AD_SEC.
+function joinedChapterBreaks(sponsors: SmartSkipSegment[]) {
+  const starts = new Map<number, number>();
+  sponsors.forEach((s, i) => starts.set(Math.round(s.startSec), i));
+  return (span: SmartSkipShowRun) => {
+    const first = starts.get(span.startSec);
+    if (first === undefined) return false;
+    let gap = false;
+    for (let i = first; i < sponsors.length; i++) {
+      const spot = sponsors[i];
+      if (spot.confidence < MIN_AUTO_SKIP_CONFIDENCE || Math.round(spot.endSec) > span.endSec) break;
+      if (i > first) {
+        const prev = sponsors[i - 1];
+        if (Math.round(spot.startSec) > Math.round(prev.endSec) + 2) break;
+        gap ||= spot.startSec > prev.endSec;
+        if (gap && Math.round(spot.endSec) === span.endSec) return true;
+      }
+    }
+    return false;
+  };
+}
+
+// The cap counts breaks. Protecting a sliver of show within one break must not evict a later ad.
+function limitBreaks(spans: SmartSkipSegment[], limit: number, mergeGapSec: number) {
+  let count = 0;
+  let start = 0;
+  for (let i = 0; i < spans.length; i++) {
+    const prev = spans[i - 1], next = spans[i];
+    if (!prev || prev.source !== 'chapter' || next.source !== 'chapter' ||
+      next.startSec > prev.endSec + mergeGapSec || next.endSec - start > MAX_AD_SEC ||
+      splitsAutoSkipRange(prev, next)) {
+      if (++count > limit) return spans.slice(0, i);
+      start = next.startSec;
+    }
+  }
+  return spans;
 }
 
 function normalizePossibleSegments(
   possibleAiSegments: SmartSkipRawSegment[] | undefined,
   durationSec: number,
-  protectedShowRuns?: readonly SmartSkipShowRun[],
+  protectedShowRuns: readonly SmartSkipShowRun[],
   mergeGapSec = AD_MERGE_GAP_SEC
 ): SmartSkipSegment[] {
   if (!Array.isArray(possibleAiSegments) || possibleAiSegments.length === 0) return [];
@@ -444,7 +501,7 @@ function normalizePossibleSegments(
     if (
       !prev ||
       seg.startSec > prev.endSec + mergeGapSec ||
-      gapCrossesProtectedShow(prev.endSec, seg.startSec, protectedShowRuns)
+      keepGap(prev, seg, protectedShowRuns)
     ) {
       merged.push({ ...seg });
       continue;
@@ -489,8 +546,8 @@ function subtractConfirmedSegments(
   }
 
   const out: SmartSkipSegment[] = [];
-  // A chapter span keeps its millisecond bounds through the carving; other sources stay on the 0.1 s grid.
-  const quantum = Math.round(1 / boundsQuantumSec(span.source));
+  // Already normalized. Either endpoint of a mixed span can come from a chapter.
+  const quantum = 1000;
   for (const piece of pieces) {
     const startSec = Math.round(piece.startSec * quantum) / quantum;
     const endSec = Math.round(piece.endSec * quantum) / quantum;
@@ -524,7 +581,7 @@ export function resolveEpisodeAdSegments(params: {
   durationSec: number;
   /** Where an open last sponsor chapter ends; defaults to `durationSec`. */
   chapterEndSec?: number;
-  /** Maximum segments kept per bucket (`autoSkip` and `possible`); defaults to `MAX_SEGMENTS` (12). */
+  /** Maximum breaks kept per bucket (`autoSkip` and `possible`); defaults to `MAX_SEGMENTS` (12). */
   maxSegments?: number;
   /** Verified continuous show spans that adjacent-ad merges must never bridge across. */
   protectedShowRuns?: readonly SmartSkipShowRun[];
@@ -537,10 +594,12 @@ export function resolveEpisodeAdSegments(params: {
   const chapterEndSec = params.chapterEndSec ?? durationSec;
   // Verified show runs (DAI v2) plus the feed's own non-ad chapters: a merge gap that holds either
   // is show audio, never one break.
-  const protectedRuns: readonly SmartSkipShowRun[] = [
+  const protectedRuns = indexShowRuns([
     ...(protectedShowRuns ?? []),
     ...chapterShowRuns(chapters, chapterEndSec),
-  ];
+  ]);
+  const sponsors = detectSponsorChapters(chapters ?? [], chapterEndSec);
+  const joined = joinedChapterBreaks(sponsors);
   const rawPossible = normalizePossibleSegments(possibleAiSegments, durationSec, protectedRuns, mergeGapSec);
   const candidates: SmartSkipSegment[] = [];
 
@@ -549,7 +608,7 @@ export function resolveEpisodeAdSegments(params: {
       const conf = typeof seg.confidence === 'number' ? seg.confidence : 0.9;
       if (!Number.isFinite(conf) || conf < MIN_AI_CONFIDENCE) continue;
       const bounds = clampSegmentBounds(seg.startSec, seg.endSec, durationSec);
-      if (!bounds) continue;
+      if (!bounds || joined(bounds)) continue;
       const source: SmartSkipSource = seg.source ?? 'ai';
       candidates.push({
         key: makeSmartSkipSegmentKey(bounds.startSec, bounds.endSec),
@@ -562,9 +621,7 @@ export function resolveEpisodeAdSegments(params: {
     }
   }
 
-  if (Array.isArray(chapters) && chapters.length > 0) {
-    candidates.push(...detectSponsorChapters(chapters, chapterEndSec));
-  }
+  candidates.push(...sponsors);
 
   // Run on-device transcript scanner as fallback (or to catch segments missed when no AI segments exist)
   if (Array.isArray(transcript) && transcript.length > 0 && candidates.length === 0) {
@@ -591,14 +648,14 @@ export function resolveEpisodeAdSegments(params: {
         !prev ||
         seg.startSec > prev.endSec + mergeGapSec ||
         splitsAutoSkipRange(prev, seg) ||
-        gapCrossesProtectedShow(prev.endSec, seg.startSec, protectedRuns)
+        keepGap(prev, seg, protectedRuns)
       ) {
         merged.push({ ...seg });
         continue;
       }
       mergeOverlappingSegment(prev, seg);
     }
-    autoSkip = merged.slice(0, maxSegments);
+    autoSkip = limitBreaks(merged, maxSegments, mergeGapSec);
   }
 
   if (rawPossible.length === 0) {
@@ -613,7 +670,7 @@ export function resolveEpisodeAdSegments(params: {
 
   return {
     autoSkip,
-    possible: possible.slice(0, maxSegments),
+    possible: limitBreaks(possible, maxSegments, mergeGapSec),
   };
 }
 

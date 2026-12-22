@@ -19,7 +19,8 @@ type Dependencies = {
   fileSize: (uri: string) => number | undefined;
   json: (url: string) => Promise<Chapter[]>;
   file: (uri: string) => Promise<Id3Tag | undefined>;
-  cacheImages: (chapters: Id3Chapter[]) => Promise<Chapter[]>;
+  cacheImages: (chapters: Id3Chapter[], held: Set<string>) => Promise<Chapter[]>;
+  releaseImages?: (held: Set<string>) => void;
   missingImage: (uri?: string) => boolean;
   save: (id: string, chapters: Chapter[], source: ChapterSource | undefined, previous: Chapter[]) => Promise<void>;
 };
@@ -27,7 +28,7 @@ type Job =
   | { kind: 'json'; url: string; key: string }
   | { kind: 'file'; source: FileChapterSource; key: string };
 /** `done`: read in this pass. `picturesMissing`: checked once a pass, before a read restores them. */
-type Pass = { tried: Set<string>; done: Set<string>; picturesMissing?: boolean };
+type Pass = { held: Set<string>; tried: Set<string>; done: Set<string>; picturesMissing?: boolean };
 /** `final`: the source answered, so it is not read again this session. */
 type Outcome = { chapters?: Chapter[]; source?: ChapterSource; final: boolean };
 
@@ -43,10 +44,13 @@ function currentFile(ep: ChapterEpisode, deps: Dependencies): FileChapterSource 
 
 /** In order of trust. Feed chapters are never replaced; saved ones only by another file. */
 function* candidates(ep: ChapterEpisode | undefined, deps: Dependencies, pass: Pass): Generator<Job> {
-  if (!ep || !ep.chapters.every(isEmbeddedChapter)) return;
+  if (!ep) return;
+  const replacingJson = ep.chaptersSource?.kind === 'json' && ep.chaptersSource.needsRefresh;
+  if (!replacingJson && !ep.chapters.every(isEmbeddedChapter)) return;
   if (ep.chaptersUrl) {
     yield { kind: 'json', url: ep.chaptersUrl, key: JSON.stringify([ep.id, ep.guid, 'json', ep.chaptersUrl]) };
   }
+  if (replacingJson) return;
   const source = currentFile(ep, deps);
   if (!source) return;
   const key = JSON.stringify([ep.id, ep.guid, source]);
@@ -65,7 +69,7 @@ function nextJob(id: string, deps: Dependencies, pass: Pass): Job | undefined {
   }
 }
 
-async function read(deps: Dependencies, job: Job, current: () => boolean): Promise<Outcome> {
+async function read(deps: Dependencies, job: Job, current: () => boolean, held: Set<string>): Promise<Outcome> {
   if (job.kind === 'json') {
     // As before 1.0.6: a failure or an empty answer is asked for again on the next trigger.
     const chapters = await deps.json(job.url).catch(() => []);
@@ -76,7 +80,7 @@ async function read(deps: Dependencies, job: Job, current: () => boolean): Promi
   if (!tag) return { final: true };
   if (!current()) return { final: false };
   const source: ChapterSource = tag.complete ? job.source : { ...job.source, partial: true };
-  return { chapters: await deps.cacheImages(tag.chapters), source, final: true };
+  return { chapters: await deps.cacheImages(tag.chapters, held), source, final: true };
 }
 
 async function apply(deps: Dependencies, id: string, job: Job, outcome: Outcome) {
@@ -95,12 +99,13 @@ async function run(id: string, deps: Dependencies, pass: Pass) {
   for (let job = nextJob(id, deps, pass); job; job = nextJob(id, deps, pass)) {
     const chosen = job;
     const current = () => nextJob(id, deps, pass)?.key === chosen.key;
-    const outcome = await read(deps, job, current);
+    const outcome = await read(deps, job, current, pass.held);
     // Checked after the pictures are cached too: an answer the episode moved past is read again.
     const matches = current();
     pass.done.add(job.key);
     if (!matches) continue;
-    if (outcome.final) pass.tried.add(job.key);
+    // The saved list suppresses duplicate successful reads until an inline takeover ends.
+    if (outcome.final && (!outcome.chapters?.length || job.key.startsWith('pictures:'))) pass.tried.add(job.key);
     await apply(deps, id, job, outcome);
   }
 }
@@ -115,13 +120,15 @@ export function createChapterLoader(deps: Dependencies) {
   const again = new Set<string>();
 
   async function drain(id: string) {
+    const held = new Set<string>();
     try {
       do {
         again.delete(id);
-        await run(id, deps, { tried, done: new Set() }).catch(() => {});
+        await run(id, deps, { held, tried, done: new Set() }).catch(() => {});
       } while (again.has(id));
     } finally {
       pending.delete(id);
+      deps.releaseImages?.(held);
     }
   }
 
@@ -143,6 +150,7 @@ export type ChapterScreenState = {
   visible: boolean;
   /** The episode's audio and chapters URL: a new one may carry other chapters. */
   source?: string;
+  inline?: boolean;
   chaptersOpen: boolean;
   missingImage?: string;
 };
@@ -155,6 +163,7 @@ export type ChapterScreenState = {
 export function shouldLoadChapters(previous: ChapterScreenState | undefined, next: ChapterScreenState): boolean {
   if (!next.visible || !next.id) return false;
   if (!previous?.visible || previous.id !== next.id || previous.source !== next.source) return true;
+  if (previous.inline && !next.inline) return true;
   if (next.chaptersOpen && !previous.chaptersOpen) return true;
   return Boolean(next.missingImage) && next.missingImage !== previous.missingImage;
 }

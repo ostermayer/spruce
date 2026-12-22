@@ -4,7 +4,8 @@
  * store's (`refreshedDownloadFields`). Pure, so node:test covers it.
  */
 
-import { Episode } from '../../models/types';
+import type { ChapterSource, Episode } from '../../models/types';
+import { extractChaptersFromShowNotes } from './chapterTimes';
 
 export type RefreshedFeedFields = Pick<
   Episode,
@@ -20,22 +21,35 @@ export type RefreshedFeedFields = Pick<
 
 type ChapterFields = Pick<Episode, 'chapters' | 'chaptersSource' | 'chaptersUrl'>;
 
-/** A listed episode with no inline chapters withdraws only the feed's own list.
- * Older rows have no source tag. Their generated ids identify ID3 and JSON.
- * Keep a legacy JSON answer while the feed still names the same chapters URL.
- */
-export function keepLegacyChapters(id?: string, savedUrl?: string, incomingUrl?: string): boolean {
-  return typeof id === 'string' && (
-    id.startsWith('id3:') || (id.startsWith('p20_') && !!savedUrl && savedUrl === incomingUrl)
-  );
+// The parser filtered note timestamps using the feed duration. Use the same duration we keep.
+export function inlineChaptersForRefresh(ep: Episode, durationMs: number) {
+  if (durationMs > 0 && durationMs !== ep.durationMs &&
+    (!ep.chapters.length || ep.chapters[0].id.startsWith('note_')) && ep.description?.includes(':')) {
+    return extractChaptersFromShowNotes(ep.description, durationMs);
+  }
+  return ep.chapters;
+}
+
+/** Only inline chapters can be withdrawn by an empty inline list. A rotated JSON URL
+ * triggers another fetch while the previous answer remains available offline. */
+export function retainedChapters(
+  source: ChapterSource | undefined, firstId: string | undefined, savedUrl?: string, incomingUrl?: string
+): { chaptersSource?: ChapterSource } | undefined {
+  if (source?.kind === 'file') return { chaptersSource: source };
+  const id = typeof firstId === 'string' ? firstId : '';
+  if (source?.kind === 'json' || id.startsWith('p20_')) {
+    const retry = incomingUrl && (source?.needsRefresh || savedUrl !== incomingUrl);
+    return { chaptersSource: retry ? { kind: 'json', needsRefresh: true } : { kind: 'json' } };
+  }
+  if (id.startsWith('id3:')) return { chaptersSource: undefined };
 }
 
 export function refreshedChapters(saved: ChapterFields, incoming: ChapterFields) {
-  const keep = !incoming.chapters.length && (
-    saved.chaptersSource || keepLegacyChapters(saved.chapters?.[0]?.id, saved.chaptersUrl, incoming.chaptersUrl)
+  const keep = !incoming.chapters.length && retainedChapters(
+    saved.chaptersSource, saved.chapters?.[0]?.id, saved.chaptersUrl, incoming.chaptersUrl
   );
   return keep
-    ? { chapters: saved.chapters, chaptersSource: saved.chaptersSource }
+    ? { chapters: saved.chapters, ...keep }
     : { chapters: incoming.chapters, chaptersSource: undefined };
 }
 
@@ -45,16 +59,19 @@ export function refreshedChapters(saved: ChapterFields, incoming: ChapterFields)
  * old stream never outranks the feed's current video. A missing date or artwork
  * keeps the stored one, and a known duration stays unless the media source changed.
  */
-export function refreshedFeedFields(existing: Episode, incoming: Episode): RefreshedFeedFields {
+export function refreshedFeedFields(existing: Episode, incoming: Episode, inlineOnly = false): RefreshedFeedFields {
   const sourceChanged =
     existing.mediaUrl !== incoming.mediaUrl || existing.mediaType !== incoming.mediaType;
+  const durationMs = sourceChanged || existing.durationMs <= 0 ? incoming.durationMs : existing.durationMs;
+  const chapters = inlineChaptersForRefresh(incoming, durationMs);
   return {
     pubDate: incoming.pubDate > 0 ? incoming.pubDate : existing.pubDate,
-    durationMs: sourceChanged || existing.durationMs <= 0 ? incoming.durationMs : existing.durationMs,
+    durationMs,
     alternateMediaUrl: incoming.alternateMediaUrl,
     alternateMediaType: incoming.alternateMediaType,
     alternateMimeType: incoming.alternateMimeType,
     artworkUrl: incoming.artworkUrl || existing.artworkUrl,
-    ...refreshedChapters(existing, incoming),
+    ...(inlineOnly ? { chapters, chaptersSource: undefined }
+      : refreshedChapters(existing, { chapters, chaptersUrl: incoming.chaptersUrl })),
   };
 }

@@ -138,7 +138,7 @@ export type FileChapterSource = {
   partial?: true;
 };
 
-export type ChapterSource = FileChapterSource | { kind: 'json' };
+export type ChapterSource = FileChapterSource | { kind: 'json'; needsRefresh?: true };
 
 export interface TranscriptCue {
   startMs: number;
