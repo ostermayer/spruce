@@ -125,6 +125,7 @@
     "src/components/layoutMath.ts",
     "src/components/sheetPresentation.ts",
     "src/engine/__tests__/engine.test.ts",
+    "src/engine/__tests__/hiddenShows.test.ts",
     "src/engine/__tests__/id3Chapters.test.ts",
     "src/engine/__tests__/id3Readers.test.ts",
     "src/engine/__tests__/chapterImages.test.ts",

@@ -8,6 +8,12 @@
  *  - Bounded Wi-Fi-aware download queue, retention cleanup, Downcast smart playlists & bookmarks
  */
 
+import { fetchPreviewFeed } from '../engine/discovery/previewModel';
+import { normalizeBackupPodcast } from '../engine/sync/backupValidation';
+import {
+  deferSubscription, type DeferredSubscription, hiddenShowIdsToRemove, hiddenShowRows, includeNewEpisodes, isSubscribedShow, keepLocalPlaylistEntries,
+  promotionPlaylistRevisions, savedFeedParseOptions, syncsAsSubscription, visibleEpisodeIds,
+} from '../engine/library/hiddenShows';
 import { AppState } from 'react-native';
 import { create } from 'zustand';
 import { File, FileMode } from 'expo-file-system';
@@ -103,6 +109,7 @@ import {
   MAX_STORED_IDENTITIES,
   mergeDirectoryIdentities,
   parseStoredDirectoryIdentities,
+  retainShowIdentity,
   identitiesAfterFeedMove,
 } from '../engine/discovery/savedShowIdentities';
 import {
@@ -381,6 +388,7 @@ import {
 import {
   LibrarySlice,
   mergeSyncTombstones,
+  planHiddenShowRemoval,
   planUnsubscribe,
   reorderPlaylistsByIds,
   UnsubscribePlan,
@@ -499,6 +507,12 @@ export interface PineStoreState {
   clearLogs: () => Promise<void>;
 
   // Subscriptions & Adaptive Feed Refresh
+  saveHiddenEpisode: (
+    parsed: { podcast: Podcast; episodes: Episode[] },
+    episodeId: string,
+    directoryIdentity?: DirectoryShowIdentity
+  ) => Promise<string | null>;
+  sweepHiddenShows: () => Promise<void>;
   subscribeToFeed: (
     feedUrl: string,
     credentials?: { username?: string; password?: string },
@@ -526,6 +540,7 @@ export interface PineStoreState {
       restoredLogin?: { username?: string; hasPassword?: boolean };
       /** The directory row the show was added from: evidence its exact address is listed (ADR-047). */
       directoryIdentity?: DirectoryShowIdentity;
+      directoryFeedUrl?: string;
       /** A bulk add: its listing questions are asked once for the batch, by the caller (ADR-047). */
       deferListing?: boolean;
     }
@@ -803,12 +818,14 @@ export interface PineStoreState {
     podcastsRestored: number;
     /** Shows refused because a moved show in the library holds their id. */
     podcastsSkipped: number;
+    podcastsDeferred: number;
     playlistsRestored: number;
     episodeStatesApplied: number;
   }>;
   restoreFromOsCloudBackup: () => Promise<{
     podcastsRestored: number;
     podcastsSkipped: number;
+    podcastsDeferred: number;
     playlistsRestored: number;
     episodeStatesApplied: number;
   }>;
@@ -830,7 +847,7 @@ export interface PineStoreState {
   exportFullBackupJson: () => string;
   importFullBackupJson: (
     jsonText: string
-  ) => Promise<{ podcastsRestored: number; podcastsSkipped: number; playlistsRestored: number }>;
+  ) => Promise<{ podcastsRestored: number; podcastsSkipped: number; podcastsDeferred: number; playlistsRestored: number }>;
   syncWithGPodder: (
     options?: { allowManual?: boolean }
   ) => Promise<{ added: number; removed: number; actionsApplied: number }>;
@@ -840,6 +857,14 @@ export interface PineStoreState {
 let initInFlightPromise: Promise<void> | null = null;
 let uiStartupMaintenanceRan = false;
 const isAppForegroundActive = () => (AppState?.currentState ?? 'active') === 'active';
+const hiddenSaves = new Map<string, Promise<string | null>>();
+// A cellular prompt or network check can outlive the save. Each tap holds its own slot.
+const previewActions = new Set<{ id: string }>();
+export function holdPreviewAction(id: string) {
+  const slot = { id };
+  previewActions.add(slot);
+  return () => previewActions.delete(slot);
+}
 const inFlightSubscribeByUrl = new Map<string, Promise<Podcast>>();
 const inFlightRefreshByPodcast = new Map<string, Promise<{ newCount: number }>>();
 const refreshGenByPodcast = new Map<string, number>();
@@ -1029,6 +1054,8 @@ let lastKnownNetworkState: SimpleNetworkState | null = null;
 let pearMergeChain: Promise<void> = Promise.resolve();
 // Episode states waiting for their episode to appear; mirrors `pending_episode_states`.
 let pendingEpisodeStates: PendingEpisodeState[] = [];
+// Only the original records from a restore, never the hidden rows on this device.
+const deferredSubscriptions = new Map<string, DeferredSubscription>();
 type GPodderSyncSummary = { added: number; removed: number; actionsApplied: number };
 type GPodderCredential = { config: GlobalSettings['gpodder']; password: string };
 const gpodderSyncFlight = createSingleFlight<GPodderSyncSummary>();
@@ -1608,6 +1635,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         episodes: episodesWithLivePosition(),
         playlists: s.playlists,
         pendingEpisodeStates: pendingRestoreStates(pendingEpisodeStates),
+        deferredSubscriptions: [...deferredSubscriptions.values()],
         notesCreditKey: backupCreditKey(notesState),
       });
 
@@ -1795,7 +1823,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     totalSec?: number
   ): SyncEpisodeAction | null => {
     const { settings } = get();
-    if (!settings.gpodder.enabled || !podcast || podcast.isImportedMedia) return null;
+    if (!settings.gpodder.enabled || !podcast || !syncsAsSubscription(podcast)) return null;
     // A total that falls short of the position grows to it, as in a position flush.
     const total =
       totalSec !== undefined && positionSec !== undefined
@@ -1854,7 +1882,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
   const syncedStateContext = (nowMs: number): RemoteActionContext => {
     const s = get();
     return {
-      feedUrlByPodcastId: new Map(s.podcasts.map((p) => [p.id, normalizeFeedUrl(p.feedUrl)])),
+      feedUrlByPodcastId: new Map(s.podcasts.filter(syncsAsSubscription).map((p) => [p.id, normalizeFeedUrl(p.feedUrl)])),
       markPlayedThresholdPercent: s.settings.markPlayedThresholdPercent,
       playingEpisodeId: wantsPlayback(s.playback) ? s.playback.currentEpisodeId : null,
       nowMs,
@@ -1991,6 +2019,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     const { pod, cleanUrl, existingPod, mergedSettings, remoteUpdatedAt, claimedFallbackIds, claimedFallbackFeeds } = params;
     const currentExisting =
       get().podcasts.find((p) => normalizeFeedUrl(p.feedUrl) === cleanUrl) ?? existingPod;
+    if (currentExisting && !isSubscribedShow(currentExisting)) return { kind: 'skip_duplicate' };
     if (currentExisting) {
       await get().updatePodcastSettings(currentExisting.id, mergedSettings, undefined, {
         fromRemote: true,
@@ -2026,7 +2055,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
   ): Promise<number> => {
     const now = Date.now();
     const s = get();
-    const feedUrlByPodcastId = new Map(s.podcasts.map((p) => [p.id, normalizeFeedUrl(p.feedUrl)]));
+    const feedUrlByPodcastId = new Map(s.podcasts.filter(syncsAsSubscription).map((p) => [p.id, normalizeFeedUrl(p.feedUrl)]));
     const { apply, pending } = partitionEpisodeStates(
       statesOfSkippedShows(normalizeRestoredStates(rawStates), skippedShows),
       s.episodes,
@@ -2045,7 +2074,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
   const startInitialSubscribeDownloads = (podcastId: string) => {
     const s = get();
     const podcast = s.podcasts.find((p) => p.id === podcastId);
-    if (!podcast) return;
+    if (!podcast || !syncsAsSubscription(podcast)) return;
     const liveEpisodes = s.episodes.filter((e) => e.podcastId === podcastId);
     for (const epId of selectInitialSubscribeDownloads(podcast, liveEpisodes, s.settings)) {
       get()
@@ -2078,7 +2107,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     let added = 0;
     let refused = 0;
     for (const { feedUrl, backlogAnchor } of adds) {
-      if (get().podcasts.some((p) => normalizeFeedUrl(p.feedUrl) === feedUrl)) continue;
+      if (get().podcasts.some((p) => syncsAsSubscription(p) && normalizeFeedUrl(p.feedUrl) === feedUrl)) continue;
       try {
         await get().subscribeToFeed(feedUrl, undefined, { suppressSyncDelta: true, backlogAnchor });
         added++;
@@ -2100,14 +2129,18 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     return added;
   };
 
-  const applyGPodderRemoteRemoves = async (feedUrls: string[]): Promise<number> => {
+  const applyGPodderRemoteRemoves = async (
+    feedUrls: string[], atStart: ReadonlyMap<string, Podcast>
+  ): Promise<number> => {
     let removed = 0;
     for (const url of feedUrls) {
       const norm = normalizeFeedUrl(url);
       const target = get().podcasts.find(
-        (p) => normalizeFeedUrl(p.feedUrl) === norm && !p.isImportedMedia
+        (p) => normalizeFeedUrl(p.feedUrl) === norm && syncsAsSubscription(p)
       );
-      if (!target) continue;
+      const prior = atStart.get(norm);
+      if (!target || !prior || target.id !== prior.id || target.subscribedAt !== prior.subscribedAt ||
+          membershipSubscribedAt(target) !== membershipSubscribedAt(prior)) continue;
       await get().unsubscribeFromPodcast(target.id, { suppressSyncDelta: true });
       removed++;
     }
@@ -2168,19 +2201,24 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     allowManual: boolean
   ): Promise<GPodderSyncSummary> => {
     const state = get();
-    const deltasSnapshot = [...state.subscriptionDeltas];
+    // Old remove deltas still belong to the prior subscription. A preview
+    // must never publish its own add or send episode actions for that feed.
+    const hidden = new Set(state.podcasts.filter(p => !isSubscribedShow(p)).map(p => normalizeFeedUrl(p.feedUrl)));
+    const deltasSnapshot = state.subscriptionDeltas.filter(d => d.op === 'remove' || !hidden.has(normalizeFeedUrl(d.feedUrl)));
+    // Removals only apply to the same membership that existed when the exchange began.
+    const atStart = new Map(state.podcasts.filter(syncsAsSubscription).map(p => [normalizeFeedUrl(p.feedUrl), p]));
     const res = await performGPodderSync(
       credential.config,
       credential.password,
       deltasSnapshot.filter((d) => d.op === 'add').map((d) => d.feedUrl),
       deltasSnapshot.filter((d) => d.op === 'remove').map((d) => d.feedUrl),
-      state.syncActions.filter((a) => !a.synced),
+      state.syncActions.filter((a) => !a.synced && !hidden.has(normalizeFeedUrl(a.podcastUrl))),
       { allowWhenDisabled: allowManual }
     );
     // Results of the old account are never merged into a library that switched accounts.
     assertGPodderAccountUnchanged(credential.config);
     const added = await applyGPodderRemoteAdds(res, credential.config);
-    const removed = await applyGPodderRemoteRemoves(res.removedFeedUrls);
+    const removed = await applyGPodderRemoteRemoves(res.removedFeedUrls, atStart);
     const actionsApplied = await applyGPodderRemoteActions(res.remoteActions);
     await acknowledgeGPodderUploads(res.actionsUploaded);
     await clearPushedSubscriptionDeltas(res.subscriptionsPushed, deltasSnapshot);
@@ -2226,6 +2264,10 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     }
   };
 
+  // A preview has no listening history. Once swept, it would look like an unsubscribe.
+  const recordsStats = (podcastId: string) =>
+    !isArchivePlaybackEpisode({ podcastId }) && get().podcasts.some(p => p.id === podcastId && isSubscribedShow(p));
+
   const flushListeningStats = (podcastId: string, forceDb = false) => {
     const now = Date.now();
     if (!forceDb && lastStatDbWriteAt === 0) {
@@ -2235,8 +2277,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     const wholeSec = Math.floor(accumulatedStatMs / 1000);
     if (wholeSec <= 0) return;
     accumulatedStatMs -= wholeSec * 1000;
-    // Archive streams have no show row; their time would pile up under one unnamed show.
-    if (isArchivePlaybackEpisode({ podcastId })) return;
+    if (!recordsStats(podcastId)) return;
     lastStatDbWriteAt = now;
     const prev = get().stats[podcastId] ?? {
       podcastId,
@@ -2488,6 +2529,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     if (get().playback.currentEpisodeId === ep.id) return;
     if (ep.downloadStatus === 'downloaded' || Boolean(ep.localFileUri)) {
       await get().deleteDownload(ep.id);
+    } else {
+      await get().sweepHiddenShows();
     }
   };
 
@@ -2632,7 +2675,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       downloadMetricsById: s.downloadMetricsById,
       silentStreamCacheById: s.silentStreamCacheById,
     };
-    const plan = planUnsubscribe(slice, podcast, params);
+    const plan = isSubscribedShow(podcast)
+      ? planUnsubscribe(slice, podcast, params)
+      : planHiddenShowRemoval(slice, podcast.id);
     const { queueEpisodeIds, ...rest } = plan.next;
     set({ ...rest, playback: { ...s.playback, queueEpisodeIds } });
     return plan;
@@ -2687,7 +2732,12 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     ]);
   /** A directory row's identity for a show just added, in memory at once (saved by `rememberDirectoryIdentity`). */
   const noteDirectoryIdentity = (podcastId: string, identity: DirectoryShowIdentity) => {
-    set((s) => ({ directoryIdentities: { ...s.directoryIdentities, [podcastId]: identity } }));
+    set((s) => ({
+      directoryIdentities: parseStoredDirectoryIdentities({
+        ...s.directoryIdentities,
+        [podcastId]: retainShowIdentity(s.directoryIdentities[podcastId], identity),
+      }, installedPodcastIds()),
+    }));
   };
 
   // False until the saved identities were read. A map saved before that would hold only this
@@ -2884,21 +2934,35 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     const applicable = (live: Playlist | undefined, incoming: Playlist) =>
       !live ||
       isMergeWinnerApplicable(live.updatedAt, local.playlists[incoming.id]?.updatedAt, incoming.updatedAt);
-    for (const pl of merged.playlistsToUpsert) {
+    // A subscribing peer knows this show's members. Its winning edits apply before
+    // promotion bumps the revision, so a removed entry cannot be published back.
+    const shared = new Set(merged.feedsToSubscribe.map(sub => normalizeFeedUrl(sub.feedUrl)));
+    const hidden = new Set(get().podcasts.filter(p =>
+      p.notSubscribed && !shared.has(normalizeFeedUrl(p.feedUrl))).map(p => p.id));
+    const localIds = new Set(get().episodes.filter(e => hidden.has(e.podcastId)).map(e => e.id));
+    const incomingLists = merged.playlistsToUpsert.map(pl => keepLocalPlaylistEntries(
+      pl, get().playlists.find(p => p.id === pl.id), hidden, localIds
+    ));
+    for (const pl of incomingLists) {
       if (applicable(get().playlists.find((p) => p.id === pl.id), pl)) {
         await PineDatabase.upsertPlaylist(pl);
       }
     }
-    for (const delId of merged.playlistIdsToDelete) {
-      if (get().playlists.find((p) => p.id === delId)?.isBuiltIn) continue;
-      await PineDatabase.deletePlaylist(delId);
+    // A withheld playlist has no local snapshot entry. Check its actual revision too.
+    const deleted = merged.mergedTombstones.deletedPlaylists;
+    const shouldDelete = (pl: Playlist) => !pl.isBuiltIn && (
+      (deleted[pl.id] ?? 0) > pl.updatedAt ||
+      (merged.playlistIdsToDelete.includes(pl.id) && local.playlists[pl.id]?.updatedAt === pl.updatedAt)
+    );
+    const delSet = new Set(get().playlists.filter(shouldDelete).map(pl => pl.id));
+    for (const id of delSet) {
+      if (get().playlists.some(p => p.id === id && shouldDelete(p))) await PineDatabase.deletePlaylist(id);
     }
-    if (merged.playlistsToUpsert.length === 0 && merged.playlistIdsToDelete.length === 0) return;
-    const delSet = new Set(merged.playlistIdsToDelete);
-    const upsertMap = new Map(merged.playlistsToUpsert.map((p) => [p.id, p]));
+    if (!incomingLists.length && !delSet.size) return;
+    const upsertMap = new Map(incomingLists.map((p) => [p.id, p]));
     set((s) => {
       const kept = s.playlists
-        .filter((p) => !delSet.has(p.id) || p.isBuiltIn)
+        .filter((p) => !delSet.has(p.id) || !shouldDelete(p))
         .map((p) => {
           const incoming = upsertMap.get(p.id);
           return incoming && applicable(p, incoming) ? incoming : p;
@@ -2927,7 +2991,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         deferListing: true,
       });
       // Revision 0: the peer never edited these, so its defaults must not replace ours.
-      if (sub.settings && sub.updatedAt > 0) {
+      const live = get().podcasts.find(p => p.id === pod.id);
+      if (sub.settings && live && sub.updatedAt > (live.updatedAt ?? 0)) {
         await get().updatePodcastSettings(pod.id, sub.settings, undefined, {
           fromRemote: true,
           remoteUpdatedAt: sub.updatedAt,
@@ -2945,7 +3010,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     local: PearSyncSnapshot
   ) => {
     const pod = findPodcastByFeedUrl(patch.feedUrl);
-    if (!pod) return;
+    if (!pod || !syncsAsSubscription(pod)) return;
     const atMerge = local.subscriptions[normalizeFeedUrl(patch.feedUrl)]?.settingsUpdatedAt;
     if (!isMergeWinnerApplicable(pod.updatedAt ?? 0, atMerge, patch.updatedAt)) return;
     // Stored even when the values are equal: the newer revision must survive a later merge.
@@ -2964,7 +3029,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     try {
       for (const { feedUrl, subscribedAt } of raises) {
         const pod = findPodcastByFeedUrl(feedUrl);
-        if (pod && (await raisePeerMembership(pod.id, subscribedAt))) raised = true;
+        if (pod && syncsAsSubscription(pod) && (await raisePeerMembership(pod.id, subscribedAt))) raised = true;
       }
     } finally {
       // A failed write stops the loop; the raises saved before it are still sent.
@@ -3001,7 +3066,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     }
     for (const gone of merged.feedsToUnsubscribe) {
       const pod = findPodcastByFeedUrl(gone.feedUrl);
-      if (!pod || pod.isImportedMedia) continue;
+      if (!pod || !syncsAsSubscription(pod)) continue;
       // unsubscribeFromPodcast skips a show subscribed to again while the merge ran.
       await get().unsubscribeFromPodcast(pod.id, {
         suppressSyncDelta: true,
@@ -3016,7 +3081,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     if (merged.episodeStatesToApply.length === 0) return;
     const s = get();
     const { changed } = applyPearEpisodeStates(s.episodes, {
-      feedUrlByPodcastId: new Map(s.podcasts.map((p) => [p.id, normalizeFeedUrl(p.feedUrl)])),
+      feedUrlByPodcastId: new Map(s.podcasts.filter(syncsAsSubscription).map((p) => [p.id, normalizeFeedUrl(p.feedUrl)])),
       statesByKey: new Map(
         merged.episodeStatesToApply.map((st) => [
           `${normalizeFeedUrl(st.podcastFeedUrl)}::${st.guid}`,
@@ -3050,6 +3115,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       await applyMergedSubscriptions(merged, local);
       await applyMergedEpisodeStates(merged);
       commitRefreshedQueue();
+      sweepAfterRelease();
 
       await get().updateGlobalSettings({
         pearSync: { ...get().settings.pearSync, lastSyncedAt: Date.now() },
@@ -3899,6 +3965,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     queueEdits = edited.edits;
     queueEditLog = appendQueueEditLog(queueEditLog, action);
     scheduleSessionSave();
+    if (action.kind === 'remove') sweepAfterRelease();
   };
 
   const activePlaylistOf = (curState: PineStoreState) =>
@@ -4000,6 +4067,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       return await run;
     } finally {
       pendingPlay.release(reqId);
+      if (reqId !== null) sweepAfterRelease();
     }
   };
 
@@ -4298,7 +4366,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
   /** Counts one more finished episode for its show (an Archive stream belongs to none). */
   const countEpisodeCompleted = async (episode: Episode) => {
-    if (isArchivePlaybackEpisode(episode)) return;
+    if (!recordsStats(episode.podcastId)) return;
     const existingStat = get().stats[episode.podcastId] ?? {
       podcastId: episode.podcastId,
       totalListenedSeconds: 0,
@@ -4393,6 +4461,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         await cleanupAfterCompletion(episode, 'stop');
       }
     } finally {
+      get().sweepHiddenShows().catch(() => {});
       // The completion is over: a playing status from now on is the listener's resume.
       if (selfPauseGen === atEnd.generation) selfPauseGen = 0;
       setTimeout(() => {
@@ -4691,7 +4760,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     if (status.isPlaying) {
       if (lastStatTickAt > 0) {
         const deltaMs = now - lastStatTickAt;
-        if (deltaMs > 0 && deltaMs < 5000) {
+        if (deltaMs > 0 && deltaMs < 5000 && recordsStats(ep.podcastId)) {
           accumulatedStatMs += deltaMs;
           flushListeningStats(ep.podcastId, false);
         }
@@ -5260,7 +5329,110 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     }
   });
 
+  const consumeDeferredSubscription = async (feedUrl: string) => {
+    if (!deferredSubscriptions.delete(normalizeFeedUrl(feedUrl))) return;
+    await PineDatabase.saveDeferredSubscriptions([...deferredSubscriptions.values()]);
+  };
+
+  const savePreviewRows = async (
+    rows: { podcast: Podcast; episode: Episode }, fresh: boolean, identity?: DirectoryShowIdentity
+  ): Promise<string | null> => {
+    const existing = findPodcastByFeedUrl(rows.podcast.feedUrl);
+    const podcast = existing ?? rows.podcast;
+    if (podcast.id !== rows.episode.podcastId) return null;
+    if (existing && fresh && !isSubscribedShow(existing)) {
+      // A live preview can change or remove the show-level payment recipients.
+      const update = (p: Podcast): Podcast => ({
+        ...p, ...rows.podcast, valueBlock: rows.podcast.valueBlock, settings: p.settings,
+        subscribedAt: p.subscribedAt, peerSubscribedAt: p.peerSubscribedAt, updatedAt: p.updatedAt,
+      });
+      await PineDatabase.upsertPodcast(update(existing));
+      set(s => ({ podcasts: s.podcasts.map(p => p.id === existing.id ? update(p) : p) }));
+    } else if (!existing) {
+      const moved = await movedShowHoldingId(podcast.id, podcast.feedUrl);
+      if (moved) throw reusedFeedAddressError(moved, podcast.id);
+      await PineDatabase.upsertPodcast(podcast);
+      set(s => ({ podcasts: [podcast, ...s.podcasts] }));
+    }
+    const episode = rows.episode;
+    const saved = get().episodes.find(e => e.podcastId === podcast.id && e.guid === episode.guid);
+    if (!saved) {
+      await PineDatabase.upsertEpisode(episode);
+      if (!get().podcasts.some(p => p.id === podcast.id)) return null;
+      set(s => ({ episodes: includeNewEpisodes(s.episodes, [episode]) }));
+    } else if (saved.id === episode.id && saved !== episode && !isSubscribedShow(podcast)) {
+      await PineDatabase.upsertRefreshedEpisodesBatch([episode], { keepDownloadStateIds: new Set([saved.id]) });
+      set(s => ({ episodes: includeNewEpisodes(s.episodes, [episode]) }));
+    }
+    if (identity) get().rememberDirectoryIdentity(podcast.id, identity).catch(() => {});
+    if (!isSubscribedShow(podcast)) await waitForFeedListings([podcast]);
+    return saved?.id ?? episode.id;
+  };
+
+  const saveHiddenEpisode: PineStoreState['saveHiddenEpisode'] = async (parsed, episodeId, identity) => {
+    const rows = hiddenShowRows(parsed, episodeId, Date.now());
+    if (!rows) return null;
+    const url = normalizeFeedUrl(rows.podcast.feedUrl);
+    // Capture both predecessors before yielding. Add and Save never wait on a later tap.
+    const before = [hiddenSaves.get(url), inFlightSubscribeByUrl.get(url)];
+    const save = Promise.allSettled(before).then(() => savePreviewRows(rows, !parsed.podcast.notSubscribed, identity));
+    hiddenSaves.set(url, save);
+    try {
+      return await save;
+    } finally {
+      if (hiddenSaves.get(url) === save) hiddenSaves.delete(url);
+    }
+  };
+
+  const sweepHiddenShows = async () => {
+    const s = get();
+    if (!s.podcasts.some(p => !isSubscribedShow(p))) return;
+    const { currentEpisodeId, queueEpisodeIds } = s.playback;
+    const at = currentEpisodeId ? queueEpisodeIds.indexOf(currentEpisodeId) : -1;
+    const current = currentEpisodeId && s.episodes.find(ep => ep.id === currentEpisodeId);
+    // History is for Previous. A completed, stopped stream is no longer in use.
+    const keepCurrent = current && (!current.isPlayed || wantsPlayback(s.playback) || currentInlineTransport());
+    const upNextIds = new Set(queueEpisodeIds.slice(at + 1));
+    if (currentEpisodeId) upNextIds.delete(currentEpisodeId);
+    for (const id of [...queueEdits.pinnedIds, ...queueEdits.appendedIds]) upNextIds.add(id);
+    for (const action of previewActions) upNextIds.add(action.id);
+    if (pendingPlay.episodeId) upNextIds.add(pendingPlay.episodeId);
+    if (pendingDismissSnapshot) upNextIds.add(pendingDismissSnapshot.episodeId);
+    const ids = hiddenShowIdsToRemove(s.podcasts, s.episodes, {
+      upNextIds,
+      playingId: keepCurrent ? currentEpisodeId : null,
+      playlistEpisodeIds: new Set(s.playlists.filter(pl => !pl.isSmart).flatMap(pl => pl.manualEpisodeIds)),
+      queuedDownloadIds: new Set([...pendingDownloadClaims, ...activeDownloadTokens.keys()]),
+    });
+    // Remove in memory and enqueue the delete together, before a new Save or Add can start.
+    let removed = false;
+    await Promise.all(ids.map(async id => {
+      const pod = get().podcasts.find(p => p.id === id);
+      if (!pod || isSubscribedShow(pod)) return;
+      const url = normalizeFeedUrl(pod.feedUrl);
+      if (hiddenSaves.has(url) || inFlightSubscribeByUrl.has(url)) return;
+      refreshGenByPodcast.set(id, (refreshGenByPodcast.get(id) ?? 0) + 1);
+      inFlightRefreshByPodcast.delete(id);
+      stopPlaybackOfRemovedEpisodes(s.episodes.filter(ep => ep.podcastId === id), false);
+      removePodcastFromLibrary(pod, { deletedAt: Date.now(), recordDelta: false });
+      forgetDirectoryIdentity(id);
+      removed = true;
+      await PineDatabase.deletePodcast(id);
+    }));
+    if (removed) {
+      syncAppIconBadge();
+      scheduleSessionSave();
+      schedulePearSnapshotPush();
+    }
+  };
+
+  const sweepAfterRelease = () => {
+    get().sweepHiddenShows().catch(() => recordLog('warn', 'Cleanup', 'Could not clean up unused shows.'));
+  };
+
   const store: PineStoreState = {
+    saveHiddenEpisode,
+    sweepHiddenShows,
     initialized: false,
     isRefreshingAll: false,
     isRefreshingArtwork: false,
@@ -5392,16 +5564,14 @@ export const usePineStore = create<PineStoreState>((set, get) => {
                   : e
               ),
             }));
-            PineDatabase.clearDownloadsBatch(missingIds).catch(() => {});
+            PineDatabase.clearDownloadsBatch(missingIds).then(() => get().sweepHiddenShows()).catch(() => {});
           }
 
           // Auto-restore from OS-restored iCloud / Google Cloud Backup snapshot on replacement phone!
           readCloudBackupSnapshot()
             .then(async (snap) => {
               const cur = get();
-              const localPodcastCount = cur.podcasts.filter(
-                (p) => !p.isImportedMedia
-              ).length;
+              const localPodcastCount = cur.podcasts.filter(syncsAsSubscription).length;
               const localCustomPlaylistCount = cur.playlists.filter(
                 (pl) => !pl.isBuiltIn
               ).length;
@@ -5475,6 +5645,20 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       initInFlightPromise = (async () => {
         try {
           const data = await PineDatabase.loadAll();
+          if (Array.isArray(data.deferredSubscriptions)) {
+            const subscribed = new Set(data.podcasts.filter(syncsAsSubscription).map(p => normalizeFeedUrl(p.feedUrl)));
+            for (const record of data.deferredSubscriptions) {
+              const pod = normalizeBackupPodcast(record);
+              if (!pod || pod.isImportedMedia) continue;
+              const feed = normalizeFeedUrl(pod.feedUrl);
+              if (subscribed.has(feed)) continue;
+              const refs = record?.restoredPlaylistRefs;
+              const valid = Array.isArray(refs) && refs.every(ref => typeof ref?.id === 'string' &&
+                typeof ref.scope === 'boolean' && Array.isArray(ref.episodeIds) &&
+                ref.episodeIds.every((id: unknown) => typeof id === 'string'));
+              deferredSubscriptions.set(feed, valid ? { ...pod, restoredPlaylistRefs: refs } : pod);
+            }
+          }
           // Before any episode key is made: a listed feed's episodes are keyed as public.
           await feedListings.load();
           await loadPendingEpisodeStates();
@@ -5599,6 +5783,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
               playbackSpeed: effectiveRules.playbackSpeed,
             },
           });
+          await get().sweepHiddenShows().catch(() => recordLog('warn', 'Cleanup', 'Could not clean up unused shows.'));
           // After the library, so identities of shows no longer in it are dropped, none other.
           // Already read (the Add tab can ask first), they are only pruned, never read twice.
           if (directoryIdentitiesLoaded || storedIdentities.loaded) {
@@ -5764,7 +5949,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       const existing = get().podcasts.find(
         (p) => normalizeFeedUrl(p.feedUrl) === cleanUrl
       );
-      if (existing) {
+      if (existing && isSubscribedShow(existing)) {
         if (username !== undefined || password !== undefined) {
           await get().updatePodcastSettings(
             existing.id,
@@ -5803,21 +5988,42 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       if (inFlight) return inFlight;
 
       const work = (async () => {
+        // Wait only on saves already started. Later taps join this Add.
+        await hiddenSaves.get(cleanUrl)?.catch(() => null);
         // Refused before any request: a dead or offline old address would otherwise fail as a
         // network error (and a restore write its fallback over the moved show), and a login
         // would go to it. The id is the one the parse derives (`parsePodcastFeedXml`).
         const expectedId = stableId('pod', normalizeFeedUrl(cleanUrl));
         const heldBeforeFetch = await movedShowHoldingId(expectedId, cleanUrl);
         if (heldBeforeFetch) throw reusedFeedAddressError(heldBeforeFetch, expectedId);
-        const result = await fetchAndParseFeed(cleanUrl, { username, password });
+        const saved = findPodcastByFeedUrl(cleanUrl);
+        const parseOptions = savedFeedParseOptions(saved, get().episodes);
+        const result = options?.directoryFeedUrl
+          ? await fetchPreviewFeed(cleanUrl, options.directoryFeedUrl, parseOptions)
+          : await fetchAndParseFeed(cleanUrl, { username, password, ...parseOptions });
         if (!result.parsed) {
           throw new Error('Could not parse podcast feed.');
         }
 
         const { podcast, episodes } = result.parsed;
+        const promoting = findPodcastByFeedUrl(cleanUrl);
+        if (promoting && !isSubscribedShow(promoting)) {
+          // Invalidate a forced refresh captured before Add, including one awaiting SQLite.
+          refreshGenByPodcast.set(promoting.id, (refreshGenByPodcast.get(promoting.id) ?? 0) + 1);
+          inFlightRefreshByPodcast.delete(promoting.id);
+          podcast.subscribedAt = Date.now();
+          podcast.notSubscribed = undefined;
+        }
         // Again after the fetch: a refresh can move a show while the request runs.
+        const moving = normalizeFeedUrl(podcast.feedUrl) !== cleanUrl;
+        if (moving && (!options?.directoryFeedUrl || !promoting?.notSubscribed || promoting.id !== podcast.id ||
+            findPodcastByFeedUrl(podcast.feedUrl) || inFlightSubscribeByUrl.has(podcast.feedUrl))) {
+          throw new Error('The saved show changed. Please try again.');
+        }
         const movedShowFeedUrl = await movedShowHoldingId(podcast.id, podcast.feedUrl);
-        if (movedShowFeedUrl) throw reusedFeedAddressError(movedShowFeedUrl, podcast.id);
+        if (movedShowFeedUrl && !(moving && normalizeFeedUrl(movedShowFeedUrl) === cleanUrl)) {
+          throw reusedFeedAddressError(movedShowFeedUrl, podcast.id);
+        }
         if (!podcast.valueBlock && options?.fallbackValueBlock) {
           podcast.valueBlock = options.fallbackValueBlock;
         }
@@ -5838,7 +6044,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         podcast.estimatedCadenceMs = schedule.estimatedCadenceMs;
         podcast.consecutiveErrors = 0;
         const learnedAtNow = Date.now();
-        const remoteSubscribedAt = boundedLearnedTime(options?.remoteSubscribedAt, learnedAtNow);
+        const deferred = deferredSubscriptions.get(cleanUrl);
+        const anchors = deferred && restoredShowAnchors(deferred, learnedAtNow);
+        const remoteSubscribedAt = boundedLearnedTime(options?.remoteSubscribedAt ?? anchors?.remoteSubscribedAt, learnedAtNow);
         if (remoteSubscribedAt > 0) podcast.subscribedAt = remoteSubscribedAt;
         // Both times go into the insert below, so no moment holds the backlog line alone.
         Object.assign(
@@ -5846,30 +6054,23 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           anchoredSubscribeTimes(podcast.subscribedAt, options?.backlogAnchor, episodes)
         );
         const restoredMembership = boundedLearnedTime(
-          options?.remotePeerSubscribedAt,
+          options?.remotePeerSubscribedAt ?? anchors?.remotePeerSubscribedAt,
           learnedAtNow
         );
         if (restoredMembership > membershipSubscribedAt(podcast)) {
           podcast.peerSubscribedAt = restoredMembership;
         }
+        if (password) await SecureSecrets.setPodcastPassword(podcast.id, password);
+        const live = promoting && findPodcastByFeedUrl(cleanUrl);
+        const winner = live && (live.updatedAt ?? 0) > (deferred?.updatedAt ?? 0) ? live : deferred ?? live;
+        if (winner) podcast.updatedAt = winner.updatedAt;
         podcast.settings = {
           ...podcast.settings,
           priority: DEFAULT_PRIORITY_VALUE,
-          username: username ?? options?.restoredLogin?.username,
-          hasPassword: Boolean(password) || Boolean(options?.restoredLogin?.hasPassword),
+          ...winner?.settings,
+          username: username ?? options?.restoredLogin?.username ?? deferred?.settings.username ?? live?.settings.username,
+          hasPassword: Boolean(password) || Boolean(options?.restoredLogin?.hasPassword ?? live?.settings.hasPassword),
         };
-
-        if (password) {
-          await SecureSecrets.setPodcastPassword(podcast.id, password);
-        }
-
-        // Marked until its episodes land: a write that fails or a kill leaves it for the refresh.
-        await PineDatabase.upsertPodcast({ ...podcast, awaitingFirstEpisodes: true });
-        if (podcast.peerSubscribedAt) {
-          // A row left by an earlier subscribe that failed keeps its times on upsert.
-          await PineDatabase.patchPodcastPeerSubscribedAt(podcast.id, podcast.peerSubscribedAt);
-        }
-        await PineDatabase.upsertEpisodesBatch(episodes, { firstStoreOf: podcast.id });
 
         let delta: PendingSubscriptionDelta | null = null;
         if (!options?.suppressSyncDelta) {
@@ -5878,31 +6079,79 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             op: 'add',
             timestamp: Date.now(),
           };
-          await PineDatabase.recordSubscriptionDelta(delta);
         }
 
-        // Clear any prior unsubscribe tombstone for this URL
-        const nextTombstones = {
-          ...get().tombstones,
-          unsubscribedFeeds: { ...get().tombstones.unsubscribedFeeds },
+        const targetUrl = normalizeFeedUrl(podcast.feedUrl);
+        const before = get().tombstones;
+        const clearPriorRemoval = (latest: typeof before) => {
+          if (latest.unsubscribedFeeds[targetUrl] !== before.unsubscribedFeeds[targetUrl]) return latest;
+          const unsubscribedFeeds = { ...latest.unsubscribedFeeds };
+          delete unsubscribedFeeds[targetUrl];
+          return { ...latest, unsubscribedFeeds };
         };
-        delete nextTombstones.unsubscribedFeeds[cleanUrl];
-        await PineDatabase.saveSyncTombstones(nextTombstones);
+        const playlistRevisions = promoting ? promotionPlaylistRevisions(
+          get().playlists, get().episodes.filter(ep => ep.podcastId === podcast.id), Date.now()
+        ) : new Map<string, number>();
+        await PineDatabase.commitSubscription({
+          promoting: Boolean(promoting), previousFeedUrl: promoting?.feedUrl, podcast, episodes, delta,
+          tombstones: clearPriorRemoval(before), playlistRevisions,
+        });
 
+        const latestTombstones = get().tombstones;
+        // Only the settings fields actually edited during the transaction supersede Add.
+        if (live) {
+          const current = findPodcastByFeedUrl(cleanUrl);
+          if (current && current.settings !== live.settings) {
+            const patch = Object.fromEntries(Object.entries(current.settings).filter(
+              ([key, value]) => value !== live.settings[key as keyof PodcastOverrideSettings]
+            ));
+            podcast.settings = { ...podcast.settings, ...patch };
+            podcast.updatedAt = current.updatedAt;
+          }
+        }
         set((s) => ({
-          podcasts: s.podcasts.some((p) => p.id === podcast.id)
-            ? s.podcasts
-            : [podcast, ...s.podcasts],
-          episodes: [...episodes, ...s.episodes.filter((e) => e.podcastId !== podcast.id)],
+          playlists: playlistRevisions.size ? s.playlists.map(pl => {
+            const revision = playlistRevisions.get(pl.id);
+            return revision ? { ...pl, updatedAt: Math.max(revision, pl.updatedAt ?? 0) } : pl;
+          }) : s.playlists,
+          podcasts: promoting
+            ? s.podcasts.map(p => p.id === podcast.id ? podcast : p)
+            : s.podcasts.some(p => p.id === podcast.id) ? s.podcasts : [podcast, ...s.podcasts],
+          episodes: promoting
+            ? includeNewEpisodes(s.episodes, episodes)
+            : [...episodes, ...s.episodes.filter(e => e.podcastId !== podcast.id)],
           subscriptionDeltas: delta
             ? [
                 ...s.subscriptionDeltas.filter((d) => d.feedUrl !== podcast.feedUrl),
                 delta,
               ]
             : s.subscriptionDeltas,
-          tombstones: nextTombstones,
+          tombstones: clearPriorRemoval(latestTombstones),
         }));
-        await applyPendingStatesForPodcast(podcast.id);
+        if (latestTombstones !== before) {
+          // Queue behind any concurrent writes of the pre-Add map.
+          await PineDatabase.saveSyncTombstones(get().tombstones).catch(() => {
+            recordLog('warn', 'Subscriptions', 'Could not reconcile concurrent removal history.');
+          });
+        }
+        if (moving) {
+          forgetOldFeedAddress(podcast.id, cleanUrl);
+          await movePendingStates(cleanUrl, targetUrl).catch(() =>
+            recordLog('warn', 'Subscriptions', 'Could not move waiting episode states.'));
+        }
+        if (deferred) {
+          await consumeDeferredSubscription(cleanUrl).catch(() => {
+            recordLog('warn', 'CloudBackup', 'Could not clear a completed restore.');
+          });
+        }
+        // A pending-state retry belongs to refresh. A committed Add already succeeded.
+        let statesApplied = false;
+        try {
+          await applyPendingStatesForPodcast(podcast.id);
+          statesApplied = true;
+        } catch {
+          recordLog('warn', 'Subscriptions', 'Waiting episode updates will retry on refresh.');
+        }
 
         syncAppIconBadge();
         recordLog(
@@ -5913,7 +6162,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
         if (options?.directoryIdentity) noteDirectoryIdentity(podcast.id, options.directoryIdentity);
         if (!options?.deferListing) await waitForFeedListings([podcast]);
-        if (!options?.skipAutoDownload) startInitialSubscribeDownloads(podcast.id);
+        if (statesApplied && !options?.skipAutoDownload) startInitialSubscribeDownloads(podcast.id);
 
         schedulePearSnapshotPush();
         scheduleCloudBackupSnapshot();
@@ -5941,6 +6190,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         return await work;
       } finally {
         inFlightSubscribeByUrl.delete(cleanUrl);
+        if (existing?.notSubscribed && findPodcastByFeedUrl(cleanUrl)?.notSubscribed && !cloudBackupRestoreInFlight) {
+          sweepAfterRelease();
+        }
       }
     },
 
@@ -5977,7 +6229,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         recordDelta: !options?.suppressSyncDelta,
       });
       forgetDirectoryIdentity(podcastId);
-      await persistUnsubscribe(podcast, plan);
+      await Promise.all([persistUnsubscribe(podcast, plan), consumeDeferredSubscription(podcast.feedUrl)]);
 
       syncAppIconBadge();
       scheduleSessionSave();
@@ -5989,12 +6241,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     rememberDirectoryIdentity: async (podcastId, identity) => {
       // Kept by the rule a launch loads with, so this session and the next agree; a show
       // unsubscribed while its subscribe ran keeps nothing.
-      set((s) => ({
-        directoryIdentities: parseStoredDirectoryIdentities(
-          { ...s.directoryIdentities, [podcastId]: identity },
-          installedPodcastIds()
-        ),
-      }));
+      noteDirectoryIdentity(podcastId, identity);
       if (await ensureDirectoryIdentitiesLoaded()) await saveDirectoryIdentities();
     },
 
@@ -6004,13 +6251,14 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
     refreshPodcast: async (podcastId, force = false, options) => {
       const headless = Boolean(options?.headless);
+      const podcastAtStart = get().podcasts.find((p) => p.id === podcastId);
+      if (!podcastAtStart || podcastAtStart.isImportedMedia) return { newCount: 0 };
+      const hidden = !isSubscribedShow(podcastAtStart);
+      if (hidden && (!force || headless || inFlightSubscribeByUrl.has(normalizeFeedUrl(podcastAtStart.feedUrl)))) return { newCount: 0 };
       const existingJob = inFlightRefreshByPodcast.get(podcastId);
       if (existingJob) return existingJob;
       // A show refreshed by hand asks due and failed listing answers again (review: Astra F16).
       if (force && !headless) refreshFeedListings();
-
-      const podcastAtStart = get().podcasts.find((p) => p.id === podcastId);
-      if (!podcastAtStart || podcastAtStart.isImportedMedia) return { newCount: 0 };
 
       const myRefreshGen = refreshGenByPodcast.get(podcastId) ?? 0;
       const isStaleOrRemoved = () =>
@@ -6138,7 +6386,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             if (existing) {
               // A rotated token or tracking prefix keeps the download; a real media change
               // never deletes the current, starred or in-progress file and re-queues the rest.
-              const downloadPlan = planRefreshedDownload(
+              const downloadPlan = hidden ? { action: 'keep' as const, deleteFile: false } : planRefreshedDownload(
                 existing,
                 incoming,
                 get().playback.currentEpisodeId === existing.id
@@ -6160,6 +6408,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
                 playedAt: existing.playedAt,
                 isStarred: existing.isStarred,
                 ...refreshedDownloadFields(existing, downloadPlan),
+                fileSizeBytes: downloadPlan.action === 'keep' && existing.downloadStatus === 'downloaded'
+                  ? existing.fileSizeBytes : incoming.fileSizeBytes,
                 bookmarks: existing.bookmarks,
                 isArchived: existing.isArchived,
                 updatedAt: existing.updatedAt,
@@ -6168,7 +6418,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
               };
               upserts.push(merged);
               latestById.set(existing.id, merged);
-            } else {
+            } else if (!hidden) {
               newEpisodeIds.add(incoming.id);
               upserts.push(incoming);
               latestById.set(incoming.id, incoming);
@@ -6242,6 +6492,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             artworkUrl: resolvedArtwork || commitPodcast.artworkUrl,
             artworkUpdatedAt:
               force || artworkChanged ? now : commitPodcast.artworkUpdatedAt,
+            notSubscribed: commitPodcast.notSubscribed,
             subscribedAt: commitPodcast.subscribedAt,
             peerSubscribedAt: commitPodcast.peerSubscribedAt,
             // A successful fetch and parse ends the wait, also with no episodes; the episode
@@ -6309,6 +6560,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
                 playedAt: live.playedAt,
                 isStarred: live.isStarred,
                 bookmarks: live.bookmarks,
+                fileSizeBytes: !downloadReset && live.downloadStatus === 'downloaded' ? live.fileSizeBytes : ep.fileSizeBytes,
                 downloadStatus: downloadReset ? ep.downloadStatus : live.downloadStatus,
                 downloadProgress: downloadReset ? ep.downloadProgress : live.downloadProgress,
                 downloadedAutomatically: downloadReset
@@ -6354,6 +6606,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             get().drainQueuedDownloads().catch(() => {});
           }
 
+          if (hidden) return { newCount: 0 };
           // Also runs with no new episodes: a kill after the upsert can leave rows waiting.
           await applyPendingStatesForPodcast(podcastId);
 
@@ -6373,7 +6626,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             if (effects.notify) {
               notifyNewEpisodes(mergedPodcast, effects.archive, res.parsed.fallbackGuids, () =>
                 !isStaleOrRemoved() &&
-                get().podcasts.some((p) => p.id === podcastId && p.settings.notificationsEnabled)
+                get().podcasts.some((p) => p.id === podcastId && isSubscribedShow(p) && p.settings.notificationsEnabled)
               ).catch(() => {});
             }
 
@@ -6515,7 +6768,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       refreshFeedListings();
 
       try {
-        const targets = podcasts.filter((p) => !p.isImportedMedia);
+        const targets = podcasts.filter(syncsAsSubscription);
         for (let i = 0; i < targets.length; i += 6) {
           const batch = targets.slice(i, i + 6);
           const results = await Promise.allSettled(
@@ -6567,7 +6820,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
     refreshPodcastArtwork: async (podcastId) => {
       const startPod = get().podcasts.find((p) => p.id === podcastId);
-      if (!startPod || startPod.isImportedMedia) {
+      if (!startPod || !syncsAsSubscription(startPod)) {
         return { updated: false, artworkUrl: '' };
       }
 
@@ -6625,7 +6878,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       let updated = 0;
 
       try {
-        const targets = get().podcasts.filter((p) => !p.isImportedMedia);
+        const targets = get().podcasts.filter(syncsAsSubscription);
         const creds = await get().getPodcastIndexCredentials();
 
         for (let i = 0; i < targets.length; i += 4) {
@@ -6691,7 +6944,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
     updatePodcastSettings: async (podcastId, patch, newPassword, options) => {
       if (!get().podcasts.some((p) => p.id === podcastId)) return;
-      const hasPassword = await savePodcastPassword(podcastId, newPassword);
+      const hasPassword = newPassword === undefined ? undefined : await savePodcastPassword(podcastId, newPassword);
 
       // A refresh or an unsubscribe may have committed during the Keychain write.
       const live = get().podcasts.find((p) => p.id === podcastId);
@@ -6709,7 +6962,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         podcasts: s.podcasts.map((p) => (p.id === podcastId ? updated : p)),
       }));
       try {
-        await PineDatabase.upsertPodcast(updated);
+        const changes = { ...patch, hasPassword };
+        if (hasPassword === undefined) delete changes.hasPassword;
+        await PineDatabase.patchPodcastSettings(podcastId, changes, updated.updatedAt!);
       } catch (err) {
         // Not saved: the record it replaced comes back, unless a newer edit replaced it.
         set((s) => ({ podcasts: s.podcasts.map((p) => (p === updated ? live : p)) }));
@@ -6845,6 +7100,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         get().episodes.filter((e) => changedIds.has(e.id)), kept ? current?.id : undefined
       );
       if (played) {
+        sweepAfterRelease();
         for (const podId of affectedPodcastIds) {
           await get().runRetentionCleanupForPodcast(podId);
         }
@@ -6869,6 +7125,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       if (changed.length === 0) return;
       set({ episodes: nextEpisodes });
       await PineDatabase.updateEpisodeUserStatesBatch(changed);
+      if (!locked) sweepAfterRelease();
       schedulePearSnapshotPush();
       scheduleCloudBackupSnapshot();
     },
@@ -6909,6 +7166,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         ),
       }));
       await PineDatabase.clearDownloadsBatch(Array.from(deletedIds));
+      await get().sweepHiddenShows();
       return targets.length;
     },
 
@@ -7067,6 +7325,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       if (played && !options?.skipRetention) {
         const shield = isCurrent ? currentEpisodeShield(episodeId) : undefined;
         await runRetentionCleanupQuietly(ep.podcastId, shield);
+        if (trigger === 'manual') sweepAfterRelease();
       }
       schedulePearSnapshotPush();
       scheduleCloudBackupSnapshot();
@@ -7174,6 +7433,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       }));
       syncAppIconBadge();
       await PineDatabase.updateEpisodeStarred(episodeId, nextStarred);
+      if (!nextStarred) sweepAfterRelease();
       if (nextStarred) {
         const smartIds = selectSmartPlaylistAutoDownloadIds(
           get().playlists,
@@ -7218,7 +7478,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       if (!ep) return;
       const now = Date.now();
       const nextBookmarks = ep.bookmarks.filter((b) => b.id !== bookmarkId);
-      const nextTombstones = {
+      const local = get().podcasts.some(p => p.id === ep.podcastId && !isSubscribedShow(p));
+      const nextTombstones = local ? get().tombstones : {
         ...get().tombstones,
         deletedBookmarks: {
           ...get().tombstones.deletedBookmarks,
@@ -7234,7 +7495,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         tombstones: nextTombstones,
       }));
       await PineDatabase.updateEpisodeBookmarks(episodeId, nextBookmarks);
-      await PineDatabase.saveSyncTombstones(nextTombstones);
+      if (local) return sweepAfterRelease();
+      await PineDatabase.saveSyncTombstones(get().tombstones);
       schedulePearSnapshotPush();
       scheduleCloudBackupSnapshot();
     },
@@ -7784,6 +8046,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         downloadStatus: 'not_downloaded',
         downloadProgress: 0,
       }).catch(() => {});
+      sweepAfterRelease();
       setTimeout(() => {
         get().drainQueuedDownloads().catch(() => {});
       }, 50);
@@ -7841,6 +8104,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         downloadedAutomatically: false,
       });
       enqueueGPodderAction(podcast, ep, 'delete');
+      await get().sweepHiddenShows();
       setTimeout(() => {
         get().drainQueuedDownloads().catch(() => {});
       }, 50);
@@ -7910,6 +8174,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         ),
       }));
       await PineDatabase.clearDownloadsBatch(targets.map((t) => t.id));
+      await get().sweepHiddenShows();
       return targets.length;
     },
 
@@ -7943,6 +8208,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         ),
       }));
       await PineDatabase.clearDownloadsBatch(targets.map((t) => t.id));
+      await get().sweepHiddenShows();
       return targets.length;
     },
 
@@ -7999,6 +8265,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       });
 
       await PineDatabase.clearDownloadsBatch(targets.map((t) => t.id));
+      await get().sweepHiddenShows();
       setTimeout(() => {
         get().drainQueuedDownloads().catch(() => {});
       }, 50);
@@ -8036,6 +8303,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         ),
       }));
       await PineDatabase.clearDownloadsBatch(idsToDelete);
+      await get().sweepHiddenShows();
       recordLog(
         'info',
         'Retention',
@@ -8236,6 +8504,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         set((s) => ({ playlists: s.playlists.map((p) => (p === updated ? live : p)) }));
         throw err;
       }
+      if (patch.manualEpisodeIds || patch.isSmart) sweepAfterRelease();
       // A new order of the playing playlist, such as Unplayed Order, shows in Up Next now (Q2).
       if (updated.sortOrder !== live.sortOrder && playlistId === get().playback.activePlaylistId) {
         commitRefreshedQueue();
@@ -8269,13 +8538,14 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           [playlistId]: Date.now(),
         },
       };
-      await PineDatabase.saveSyncTombstones(nextTombstones);
       set((s) => ({
         playlists: s.playlists.filter((p) => p.id !== playlistId),
         tombstones: nextTombstones,
       }));
+      await PineDatabase.saveSyncTombstones(get().tombstones);
       schedulePearSnapshotPush();
       scheduleCloudBackupSnapshot(true);
+      sweepAfterRelease();
     },
 
     reorderPlaylists: async (orderedIds) => {
@@ -8296,7 +8566,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       if (pl.manualEpisodeIds.includes(episodeId)) return;
       const episode = get().episodes.find((e) => e.id === episodeId);
       // A session-only archive stream has no saved row, so a playlist could not keep it.
-      if (episode && isArchivePlaybackEpisode(episode)) return;
+      if (!episode || isArchivePlaybackEpisode(episode)) return;
       await get().updatePlaylist(playlistId, {
         manualEpisodeIds: [...pl.manualEpisodeIds, episodeId],
       });
@@ -8315,10 +8585,12 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       if (!pl || pl.isSmart) return;
       const next = [...pl.manualEpisodeIds];
       const fromIndex = next.indexOf(episodeId);
-      const toIndex = fromIndex + direction;
-      if (fromIndex < 0 || toIndex < 0 || toIndex >= next.length) return;
-      const [item] = next.splice(fromIndex, 1);
-      next.splice(toIndex, 0, item);
+      const visible = visibleEpisodeIds(get().podcasts, get().episodes);
+      if (fromIndex < 0 || !visible.has(episodeId)) return;
+      let toIndex = fromIndex + direction;
+      while (toIndex >= 0 && toIndex < next.length && !visible.has(next[toIndex])) toIndex += direction;
+      if (toIndex < 0 || toIndex >= next.length) return;
+      [next[fromIndex], next[toIndex]] = [next[toIndex], next[fromIndex]];
       await get().updatePlaylist(playlistId, {
         manualEpisodeIds: next,
         sortOrder: 'manual',
@@ -9755,7 +10027,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     restoreFromCloudBackupSnapshot: async () => {
       const snap = await readCloudBackupSnapshot();
       if (!snap) {
-        return { podcastsRestored: 0, podcastsSkipped: 0, playlistsRestored: 0, episodeStatesApplied: 0 };
+        return { podcastsRestored: 0, podcastsSkipped: 0, podcastsDeferred: 0, playlistsRestored: 0, episodeStatesApplied: 0 };
       }
 
       // Guard against intermediate debounced backup writes clobbering `pine_cloud_backup.json` mid-restore!
@@ -9770,6 +10042,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         const prevSettings = get().settings;
         let podcastsRestored = 0;
         let podcastsSkipped = 0;
+        let podcastsDeferred = 0;
         // A skipped show's address, to the moved show's that holds its id.
         const skippedShows = new Map<string, string | undefined>();
         let playlistsRestored = 0;
@@ -9894,7 +10167,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
                     restoredLogin: { username: mergedSettings.username, hasPassword: mergedSettings.hasPassword },
                     deferListing: true,
                   });
-                  if (!existingPod) newlySubscribedIds.add(subscribed.id);
+                  if (!existingPod || !isSubscribedShow(existingPod)) newlySubscribedIds.add(subscribed.id);
                   await get().updatePodcastSettings(subscribed.id, mergedSettings, undefined, {
                     fromRemote: true,
                     remoteUpdatedAt: anchors.remoteUpdatedAt,
@@ -9921,8 +10194,16 @@ export const usePineStore = create<PineStoreState>((set, get) => {
                     claimedFallbackIds,
                     claimedFallbackFeeds,
                   });
-                  if (fb.kind === 'updated_existing') { podcastsRestored++; return; }
-                  if (fb.kind === 'skip_duplicate') return;
+                  if (fb.kind === 'updated_existing') { await consumeDeferredSubscription(cleanUrl); podcastsRestored++; return; }
+                  if (fb.kind === 'skip_duplicate') {
+                    const saved = findPodcastByFeedUrl(cleanUrl);
+                    if (saved && !isSubscribedShow(saved)) {
+                      deferredSubscriptions.set(cleanUrl, deferSubscription(pod, saved.id, get().episodes,
+                        snap.categories.playlists?.included ? snap.playlists ?? [] : []));
+                      podcastsDeferred++;
+                    }
+                    return;
+                  }
                   if (fb.kind === 'reused') {
                     podcastsSkipped++;
                     skippedShows.set(cleanUrl, skippedShowStatesTarget(listedId, fb.movedShow, backupFeedUrls));
@@ -9937,6 +10218,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
                     awaitingFirstEpisodes: true,
                   };
                   await PineDatabase.upsertPodcast(fallbackPod);
+                  await consumeDeferredSubscription(cleanUrl);
                   set((s) => ({
                     podcasts: s.podcasts.some(
                       (p) => p.id === fallbackPod.id || normalizeFeedUrl(p.feedUrl) === cleanUrl
@@ -9948,6 +10230,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
                 }
               })
             );
+          }
+          if (podcastsDeferred) {
+            await PineDatabase.saveDeferredSubscriptions([...deferredSubscriptions.values()]);
           }
           restoredFlags.podcasts = podcastsRestored > 0;
         }
@@ -9998,16 +10283,16 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         set({ settings: stampedSettings });
         await PineDatabase.saveSettings(stampedSettings);
 
-        // Safe to rewrite: states still waiting for their episode are part of the snapshot.
-        await persistCloudBackupSnapshotNow({ updateSettingsState: true }).catch(() => {});
+        // Leave the original for retry. Later backups carry the deferred subscription records.
+        if (!podcastsDeferred) await persistCloudBackupSnapshotNow({ updateSettingsState: true }).catch(() => {});
 
         syncAppIconBadge();
         recordLog(
           'info',
           'CloudBackup',
-          `Restored cloud backup (${podcastsRestored} shows, ${podcastsSkipped} skipped, ${playlistsRestored} playlists, ${episodeStatesApplied} episodes).`
+          `Restored cloud backup (${podcastsRestored} shows, ${podcastsSkipped} skipped, ${podcastsDeferred} awaiting retry, ${playlistsRestored} playlists, ${episodeStatesApplied} episodes).`
         );
-        return { podcastsRestored, podcastsSkipped, playlistsRestored, episodeStatesApplied };
+        return { podcastsRestored, podcastsSkipped, podcastsDeferred, playlistsRestored, episodeStatesApplied };
       } finally {
         cloudBackupRestoreInFlight = false;
       }
@@ -10232,7 +10517,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         }
         const updatedPods: Podcast[] = [];
         const nextPods = get().podcasts.map((pod) => {
-          if (pod.isImportedMedia || (pod.consecutiveErrors ?? 0) > 0) return pod;
+          if (!syncsAsSubscription(pod) || (pod.consecutiveErrors ?? 0) > 0) return pod;
           const schedule = computeNextRefreshAtSuccess({
             podcastEpisodes: epsByPod.get(pod.id) ?? [],
             baseIntervalMinutes: next.autoRefreshIntervalMinutes,
@@ -10371,7 +10656,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       let failed = 0;
 
       const existingUrls = new Set(
-        get().podcasts.map((p) => normalizeFeedUrl(p.feedUrl))
+        get().podcasts.filter(syncsAsSubscription).map((p) => normalizeFeedUrl(p.feedUrl))
       );
 
       for (let i = 0; i < entries.length; i++) {
@@ -10416,7 +10701,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         podcasts,
         episodesWithLivePosition(),
         playlists,
-        pendingRestoreStates(pendingEpisodeStates)
+        pendingRestoreStates(pendingEpisodeStates),
+        [...deferredSubscriptions.values()]
       );
     },
 
@@ -10484,6 +10770,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
         let podcastsRestored = 0;
         let podcastsSkipped = 0;
+        let podcastsDeferred = 0;
         // A skipped show's address, to the moved show's that holds its id.
         const skippedShows = new Map<string, string | undefined>();
         const backupFeedUrls = feedUrlsOfRestoredShows(backup.podcasts);
@@ -10536,8 +10823,16 @@ export const usePineStore = create<PineStoreState>((set, get) => {
               mergedSettings,
               remoteUpdatedAt: anchors.remoteUpdatedAt,
             });
-            if (fb.kind === 'updated_existing') { podcastsRestored++; continue; }
-            if (fb.kind === 'skip_duplicate') continue;
+            if (fb.kind === 'updated_existing') { await consumeDeferredSubscription(cleanUrl); podcastsRestored++; continue; }
+            if (fb.kind === 'skip_duplicate') {
+              const saved = findPodcastByFeedUrl(cleanUrl);
+              if (saved?.notSubscribed) {
+                deferredSubscriptions.set(cleanUrl, deferSubscription(pod, saved.id, get().episodes, backup.playlists));
+                await PineDatabase.saveDeferredSubscriptions([...deferredSubscriptions.values()]);
+                podcastsDeferred++;
+              }
+              continue;
+            }
             if (fb.kind === 'reused') {
               podcastsSkipped++;
               const listedId = backup.listedPodcastIds[index];
@@ -10552,6 +10847,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
               awaitingFirstEpisodes: true,
             };
             await PineDatabase.upsertPodcast(fallbackPod);
+            await consumeDeferredSubscription(cleanUrl);
             set((s) => ({
               podcasts: s.podcasts.some(
                 (p) => p.id === fallbackPod.id || normalizeFeedUrl(p.feedUrl) === cleanUrl
@@ -10608,10 +10904,10 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         );
         // One batch of listing questions for the restored shows, their logins already set (ADR-047).
         refreshFeedListings();
-        return { podcastsRestored, podcastsSkipped, playlistsRestored };
+        return { podcastsRestored, podcastsSkipped, podcastsDeferred, playlistsRestored };
       } finally {
         cloudBackupRestoreInFlight = false;
-        scheduleCloudBackupSnapshot(true);
+        if (!deferredSubscriptions.size) scheduleCloudBackupSnapshot(true);
       }
     },
 

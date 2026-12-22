@@ -9,6 +9,12 @@ Second store: `usePineNotesStore` in `src/engine/notes/notesService.ts` (see [no
 
 Rule decisions live in pure modules, and the store only applies them (see "Pure rules the store calls" below). A new rule goes into a pure module with a test, not into the store.
 
+## Show previews and local episodes
+
+`saveHiddenEpisode(parsed, episodeId, directoryIdentity?)` serializes writes per normalized feed URL. It saves only the requested episode and reuses an existing row. `subscribeToFeed` waits for earlier saves and fetches before promotion. Its metadata update keeps live progress and files. A forced refresh can only update saved episodes of a hidden show. Background refresh, new-episode alerts and automatic episode selection skip it.
+
+`sweepHiddenShows` runs on launch, download removal and playback completion. Downloads, transfers, Up Next, playback, unfinished progress, stars, bookmarks and manual playlist entries keep a show. When the last reason goes away, cleanup drops the local rows including played history. Notes and Archive use their own keys. See [ADR-054](../decisions.md#adr-054-keep-a-hidden-show-for-individual-episodes-saved-from-a-preview).
+
 ## Exports
 
 | Export | Purpose |

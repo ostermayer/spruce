@@ -28,6 +28,7 @@ import {
 import { parseValueBlockFromNode } from '../v4v/value4value';
 import { isVideoWatchPageUrl } from '../playback/videoSources';
 import { deriveFallbackGuid, stripQueryAndFragment } from './episodeGuid';
+import { canLoadPreviewFeed } from '../utils/publicHost';
 import { secureImageUrl } from '../utils/artwork';
 
 export { extractChaptersFromShowNotes };
@@ -55,6 +56,7 @@ export interface ParseFeedOptions {
 }
 
 export interface FetchFeedOptions {
+  publicPreview?: boolean;
   username?: string;
   password?: string;
   etag?: string;
@@ -1144,6 +1146,28 @@ export async function readBodyTextWithLimit(response: Response, maxBytes: number
   return text + decoder.decode();
 }
 
+// Expo fetch exposes manual redirects on both platforms. Validate before each GET
+// and share the original abort signal, including when the server changes hosts.
+async function fetchPublicFeed(url: string, init: RequestInit) {
+  let next = url;
+  let allowHttp = new URL(url).protocol === 'http:';
+  for (let hop = 0; hop <= 8; hop++) {
+    if (!canLoadPreviewFeed(next, allowHttp)) break;
+    allowHttp = new URL(next).protocol === 'http:';
+    const res = await fetch(next, { ...init, redirect: 'manual', credentials: 'omit' });
+    if (res.url && !canLoadPreviewFeed(res.url, allowHttp)) {
+      res.body?.cancel().catch(() => {});
+      break;
+    }
+    if (![301, 302, 303, 307, 308].includes(res.status)) return res;
+    res.body?.cancel().catch(() => {});
+    const location = res.headers.get('location');
+    if (!location) break;
+    next = new URL(location, next).href;
+  }
+  throw new Error('Could not load a public feed at this address.');
+}
+
 /**
  * One deadline for headers AND body: fetch resolves on headers, so a timeout that ends
  * there lets a trickling body hang a refresh forever. Only 2xx bodies are read.
@@ -1151,7 +1175,7 @@ export async function readBodyTextWithLimit(response: Response, maxBytes: number
 export async function fetchTextWithDeadline(
   url: string,
   init: RequestInit,
-  options: { timeoutMs: number; maxBytes: number; signal?: AbortSignal }
+  options: { timeoutMs: number; maxBytes: number; signal?: AbortSignal; publicPreview?: boolean }
 ): Promise<{ response: Response; text: string }> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), options.timeoutMs);
@@ -1159,7 +1183,10 @@ export async function fetchTextWithDeadline(
   if (options.signal?.aborted) controller.abort();
   options.signal?.addEventListener('abort', onExternalAbort, { once: true });
   const run = async () => {
-    const response = await fetch(url, { ...init, signal: controller.signal });
+    const request = { ...init, signal: controller.signal };
+    const response = options.publicPreview
+      ? await fetchPublicFeed(url, request)
+      : await fetch(url, request);
     if (!response.ok) {
       // Error and 304 bodies are never read; release the connection.
       response.body?.cancel().catch(() => {});
@@ -1190,6 +1217,9 @@ export async function fetchAndParseFeed(
   feedUrl: string,
   options: FetchFeedOptions = {}
 ): Promise<FetchFeedResult> {
+  if (options.publicPreview && (!canLoadPreviewFeed(feedUrl, true) || options.username || options.password)) {
+    throw new Error('Could not load a public feed at this address.');
+  }
   const extracted = extractCredentialsFromUrl(feedUrl);
   const normalizedUrl = extracted.cleanUrl;
   const username = options.username ?? extracted.username;
@@ -1226,6 +1256,7 @@ export async function fetchAndParseFeed(
     {
       timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
       maxBytes: MAX_FEED_BYTES,
+      publicPreview: options.publicPreview,
       signal: options.signal,
     }
   );

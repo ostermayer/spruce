@@ -1,3 +1,4 @@
+import { subscribedShows, visibleListeningStats } from '../../engine/library/hiddenShows';
 import React, { useMemo } from 'react';
 import { ScrollView, StyleSheet, View } from 'react-native';
 import { Text } from '../../components/ScaledText';
@@ -14,7 +15,8 @@ import { useReadableContentStyle } from '../../components/safeLayout';
  */
 export default function ListeningStatsScreen() {
   const stats = usePineStore((s) => s.stats);
-  const podcasts = usePineStore((s) => s.podcasts);
+  const allPodcasts = usePineStore((s) => s.podcasts);
+  const podcasts = useMemo(() => subscribedShows(allPodcasts), [allPodcasts]);
   const episodes = usePineStore((s) => s.episodes);
   const themePref = usePineStore((s) => s.settings.theme);
   const smartSpeedSavedSeconds = usePineStore((s) => s.smartSpeedSavedSeconds);
@@ -34,23 +36,10 @@ export default function ListeningStatsScreen() {
 
   const podcastsById = useMemo(() => selectPodcastsById(podcasts), [podcasts]);
 
-  const summary = useMemo(() => {
-    const entries = Object.values(stats);
-    const totalSeconds = entries.reduce((sum, e) => sum + e.totalListenedSeconds, 0);
-    const totalCompleted = entries.reduce((sum, e) => sum + e.episodesCompleted, 0);
-    const playedEpisodes = episodes.filter((e) => e.isPlayed).length;
-    const sorted = [...entries]
-      .filter((e) => e.totalListenedSeconds > 0 || e.episodesCompleted > 0)
-      .sort((a, b) => b.totalListenedSeconds - a.totalListenedSeconds);
-    const maxSec = sorted[0]?.totalListenedSeconds || 1;
-
-    return {
-      totalSeconds,
-      totalCompleted: Math.max(totalCompleted, playedEpisodes),
-      sorted,
-      maxSec,
-    };
-  }, [stats, episodes]);
+  const summary = useMemo(
+    () => visibleListeningStats(stats, episodes, allPodcasts),
+    [stats, episodes, allPodcasts]
+  );
 
   return (
     <ScrollView

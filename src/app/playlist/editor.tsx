@@ -1,3 +1,4 @@
+import { subscribedShows } from '../../engine/library/hiddenShows';
 import React, { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
@@ -120,7 +121,8 @@ export default function PlaylistEditorScreen() {
   const existing = usePineStore((s) =>
     existingId ? s.playlists.find((p) => p.id === existingId) : undefined
   );
-  const podcasts = usePineStore((s) => s.podcasts);
+  const allPodcasts = usePineStore((s) => s.podcasts);
+  const podcasts = useMemo(() => subscribedShows(allPodcasts), [allPodcasts]);
   const episodes = usePineStore((s) => s.episodes);
   const settings = usePineStore((s) => s.settings);
   const createPlaylist = usePineStore((s) => s.createPlaylist);
@@ -147,7 +149,7 @@ export default function PlaylistEditorScreen() {
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
 
-  const podcastsById = useMemo(() => selectPodcastsById(podcasts), [podcasts]);
+  const podcastsById = useMemo(() => selectPodcastsById(allPodcasts), [allPodcasts]);
 
   // Live preview count of episodes matching current criteria
   const previewCount = useMemo(() => {

@@ -12,33 +12,36 @@ export const CHAPTER_MARKER_MIN_GAP_PX = 6;
 /** Hard cap on rendered chapter marker views so pathological feeds cannot bloat the scrubber tree. */
 export const CHAPTER_MARKER_MAX_COUNT = 80;
 
-/** Horizontal inset (pt/dp) from each edge of the native slider bounds to the thumb center at 0% and 100%.
- * - iOS < 26: classic UISlider default 31 pt thumb rect (`thumbRectForBounds` inset 15.5 pt).
- * - iOS 26+: Liquid Glass UISlider 38 pt capsule thumb (verified live at 19.0 pt on iOS 27.2).
- * - Android: `Widget.Material.SeekBar` `paddingStart`/`paddingEnd` (`16dip` in AOSP `styles_material.xml`).
+/**
+ * The player scrubber's knob on iOS: a small round dot (Dan, 2026-12-21: "small and round like
+ * Spotify's"), drawn by the native slider's `thumbSize` in the accent color in place of the
+ * iOS 26+ 38 pt Liquid Glass capsule (RNCSlider draws it for every iOS version and touch state).
+ * Android keeps its stock Material thumb, already a small circle: AbsSeekBar treats a touch within
+ * half the thumb's width as a grab, not a seek, so a smaller drawable would turn near-misses into
+ * seeks (review round 1, Astra F1).
  */
-export const IOS_LIQUID_GLASS_MAJOR_VERSION = 26;
-export const IOS_CLASSIC_THUMB_TRAVEL_INSET = 15.5;
-export const IOS_LIQUID_GLASS_THUMB_TRAVEL_INSET = 19;
+export const SCRUBBER_KNOB_SIZE = 12;
+
+/** Gap (pt) between the resting knob's edge and the nearest chapter line left visible beside it. */
+export const SCRUBBER_KNOB_MARK_CLEARANCE = 4;
+
+/** Extra gap (pt) while dragging: the native knob moves before the chapter overlay's next render. */
+export const SCRUBBER_KNOB_DRAG_CLEARANCE = 10;
+
+/** Android `Widget.Material.SeekBar` `paddingStart`/`paddingEnd` (`16dip` in AOSP `styles_material.xml`). */
 export const ANDROID_THUMB_TRAVEL_INSET = 16;
-export const DEFAULT_THUMB_TRAVEL_INSET = 16;
+
+/** Chapter-line clearance (dp) around Android's stock thumb, which grows while pressed. */
+export const ANDROID_THUMB_HIDE_RADIUS = 14;
+export const ANDROID_SCRUB_THUMB_HIDE_RADIUS = 20;
+
+/** iOS major version whose UISlider draws the Liquid Glass track. */
+export const IOS_LIQUID_GLASS_MAJOR_VERSION = 26;
 
 /** Visual track height (pt/dp) matching each platform's native slider track. */
 export const IOS_LIQUID_GLASS_TRACK_HEIGHT = 6;
 export const ANDROID_TRACK_HEIGHT = 2;
 export const DEFAULT_TRACK_HEIGHT = 4;
-
-/**
- * Horizontal clearance radius (pt/dp) around the native thumb center within which overlaid chapter
- * lines hide so no line ever paints on top of the thumb (includes half cutout width + margin).
- * iOS 26+ Liquid Glass expands its capsule thumb while scrubbing, so dragging uses a wider radius.
- */
-export const IOS_LIQUID_GLASS_THUMB_HIDE_RADIUS = 23;
-export const IOS_LIQUID_GLASS_SCRUB_THUMB_HIDE_RADIUS = 32;
-export const IOS_CLASSIC_THUMB_HIDE_RADIUS = 20;
-export const ANDROID_THUMB_HIDE_RADIUS = 14;
-export const ANDROID_SCRUB_THUMB_HIDE_RADIUS = 20;
-export const DEFAULT_THUMB_HIDE_RADIUS = 20;
 
 /**
  * Android `@react-native-community/slider` (`ReactSlider.java`) defaults to `DEFAULT_TOTAL_STEPS = 128`
@@ -88,18 +91,21 @@ function parseIosMajorVersion(platformVersion?: string | number): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
-/** Returns the native slider's horizontal thumb-center travel inset (pt/dp) for the given platform. */
-export function sliderThumbTravelInset(
-  platformOs: string,
-  platformVersion?: string | number
-): number {
-  if (platformOs === 'ios') {
-    return parseIosMajorVersion(platformVersion) >= IOS_LIQUID_GLASS_MAJOR_VERSION
-      ? IOS_LIQUID_GLASS_THUMB_TRAVEL_INSET
-      : IOS_CLASSIC_THUMB_TRAVEL_INSET;
-  }
-  if (platformOs === 'android') return ANDROID_THUMB_TRAVEL_INSET;
-  return DEFAULT_THUMB_TRAVEL_INSET;
+/** The `thumbSize` the player slider passes: the iOS dot, or none for Android's stock thumb. */
+export function scrubberKnobSize(platformOs: string): number | undefined {
+  return platformOs === 'android' ? undefined : SCRUBBER_KNOB_SIZE;
+}
+
+/**
+ * Returns the horizontal inset (pt/dp) from each edge of the native slider bounds to the knob's
+ * center at 0% and 100%.
+ * - iOS: UISlider lays a thumb image flush with the track ends, so the dot's center travels half
+ *   its width from each edge (the stock 31 pt and 38 pt thumbs measured 15.5 and 19 the same way;
+ *   6 pt measured on iOS 27.2).
+ * - Android: the SeekBar padding; `AbsSeekBar` centers its thumb on the padded track.
+ */
+export function knobTravelInset(platformOs: string): number {
+  return platformOs === 'android' ? ANDROID_THUMB_TRAVEL_INSET : SCRUBBER_KNOB_SIZE / 2;
 }
 
 /** Returns the visual track height (pt/dp) matching the platform's native slider track. */
@@ -115,26 +121,15 @@ export function sliderTrackHeight(
 }
 
 /**
- * Returns the horizontal clearance radius (pt/dp) from the native thumb center within which
- * overlaid chapter lines hide so they never draw on top of the thumb.
+ * Returns the horizontal clearance radius (pt/dp) from the knob center within which overlaid
+ * chapter lines hide so no line paints on top of the knob, at rest and (wider) while dragging.
  */
-export function sliderThumbHideRadius(
-  platformOs: string,
-  platformVersion?: string | number,
-  isScrubbing = false
-): number {
-  if (platformOs === 'ios') {
-    if (parseIosMajorVersion(platformVersion) >= IOS_LIQUID_GLASS_MAJOR_VERSION) {
-      return isScrubbing
-        ? IOS_LIQUID_GLASS_SCRUB_THUMB_HIDE_RADIUS
-        : IOS_LIQUID_GLASS_THUMB_HIDE_RADIUS;
-    }
-    return IOS_CLASSIC_THUMB_HIDE_RADIUS;
-  }
+export function knobHideRadius(platformOs: string, isScrubbing = false): number {
   if (platformOs === 'android') {
     return isScrubbing ? ANDROID_SCRUB_THUMB_HIDE_RADIUS : ANDROID_THUMB_HIDE_RADIUS;
   }
-  return DEFAULT_THUMB_HIDE_RADIUS;
+  const clearance = isScrubbing ? SCRUBBER_KNOB_DRAG_CLEARANCE : SCRUBBER_KNOB_MARK_CLEARANCE;
+  return SCRUBBER_KNOB_SIZE / 2 + clearance;
 }
 
 /**

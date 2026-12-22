@@ -949,3 +949,33 @@ Date: 2026-12-18. Owner request: "some people will want bigger menu text, vs cha
 - `textSizes` is a `GlobalSettings` field, normalized to steps on load, restore and update. It is backed up with the theme. Device Sync never carries global settings, so other devices keep their own sizes. A backup without sizes (before 1.0.6) keeps this device's; cloud and file restores normalize a broken value the same way (`patchedTextSizes`).
 
 **Consequences.** New screens must import `Text` from `ScaledText` (the test enforces it) and mark reading text with `TextArea`. A container that holds text uses `minHeight`, not `height`. Native-drawn text (alerts, back titles) does not follow Text Size. A global `Text.defaultProps` patch was rejected: React Native 0.88 function components ignore `defaultProps`, and a patch would scale icons too.
+
+## ADR-054: Keep a hidden show for individual episodes saved from a preview
+
+Date: 2026-12-21. See the [show preview design](specs/2026-12-20-show-preview-design.md).
+
+**Context.** Playing and downloading need a local episode and its parent podcast. The listener can now do either before adding a show. Browsing must leave the library untouched.
+
+**Decision.** The preview parses a feed in memory. The first Play or Download saves one episode under its real show and sets `Podcast.notSubscribed`. This keeps the feed identity, artwork and episode ids used by playback, Downloads and a later Add. SQLite schema 11 defaults `podcasts.not_subscribed` to zero. Ordinary upserts set it only on insert. Only an explicit promotion through `subscribeToFeed` clears it and sets the new subscription time after a successful fetch. A late refresh cannot reverse the promotion.
+
+**Consequences.** Membership checks go through `isSubscribedShow` or `syncsAsSubscription`. Hidden episodes stay on this device. Local cleanup removes an unused show without a sync event. Enabled automatic Notes and Archive still apply and can use credits. Adding later keeps any surviving local progress and downloads.
+
+**Review update, 2026-12-21.** First Add or promotion commits membership, feed metadata, episode merges, sync records and affected playlist revisions in one SQLite transaction. It preserves playback settings and downloads. An offline cloud or JSON restore keeps the original subscription pending for Restore or Add without exporting hidden episode state. Remote removals apply only to unchanged memberships from the start of the exchange.
+
+Hidden episodes stay out of all CarPlay payloads, playlist results, Unplayed, the badge and named listening and storage breakdowns, including after a download. Retry and swipe Undo keep the local row alive. Preview actions check feed ownership, keep fresh enclosures and wait for the bounded listing check. Only the selected feed can supply payment recipients. A live preview replaces stale show recipients, including when the publisher removes them.
+
+Pear exchanges complete playlist records. A manual list or smart scope with hidden references waits until those references are removed or released by Add. This delays other local edits to that playlist, preventing a partial replacement from deleting a subscribed peer’s entries. Incoming edits retain local hidden references. Stats totals exclude hidden shows and include listening history for former subscriptions.
+
+**Final check, 2026-12-22.** Cloud and JSON backups keep deferred subscriptions, pending restore
+states and the playlist references that arrived with them. Add restores the subscription dates
+and honors the newer settings revision. A newer Pear deletion also applies to a withheld playlist.
+When the same peer supplies the subscription, its winning playlist edit can remove that member.
+
+The preview is an internal route. Directory requests omit cookies and require public hosts at
+each hop. If a saved address fails, a matching directory result can supply its new address.
+Only a successful Add commits that move, preserving the local show id and file sizes.
+
+Preview playback writes no listening stats. Queue history cannot keep a completed stream alive.
+An unfinished current episode, inline playback, explicit placements, Undo and pending actions
+remain protected. Releasing the last use removes the show, saves the queue and lets Pear
+publish any playlists that were waiting.

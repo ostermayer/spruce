@@ -198,6 +198,8 @@ export interface Podcast {
   language?: string;
   categories: string[];
   explicit: boolean;
+  /** A local show for individual episodes saved without subscribing (ADR-054). */
+  notSubscribed?: boolean;
   isImportedMedia?: boolean; // Downcast local audio/video import container
   lastRefreshedAt: number;
   artworkUpdatedAt?: number;

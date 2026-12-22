@@ -1,3 +1,4 @@
+import { subscribedShows } from '../../engine/library/hiddenShows';
 import { useEffect, useMemo, useState } from 'react';
 import {
   Alert,
@@ -212,7 +213,8 @@ export default function GlobalSettingsScreen() {
       (s as { smartSpeedSavedSeconds?: number }).smartSpeedSavedSeconds ??
       s.settings.smartSpeedSavedSeconds
   );
-  const podcasts = usePineStore((s) => s.podcasts);
+  const allPodcasts = usePineStore((s) => s.podcasts);
+  const podcasts = useMemo(() => subscribedShows(allPodcasts), [allPodcasts]);
   const playlists = usePineStore((s) => s.playlists);
   const updateGlobalSettings = usePineStore((s) => s.updateGlobalSettings);
   const updatePlaylist = usePineStore((s) => s.updatePlaylist);

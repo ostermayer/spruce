@@ -21,6 +21,7 @@ const EXPECTED_PLACEMENT: Record<string, DetailMiniPlayerPlacement> = {
   'playlist/[id]': 'screen',
   'podcast/[id]': 'screen',
   'podcast/[id]/settings': 'wrapper',
+  'show/preview': 'wrapper',
   'episode/[id]': 'wrapper',
   'note/[id]': 'wrapper',
   storage: 'wrapper',

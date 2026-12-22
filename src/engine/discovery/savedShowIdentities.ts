@@ -8,6 +8,7 @@
 
 import { itunesIdOf, podcastGuidOf } from './podcastIndexClient';
 import {
+  appleIdsConflict,
   DirectoryShowIdentity,
   IdentifiedDirectoryPodcast,
   ownIdsOf,
@@ -147,7 +148,13 @@ export function mergeDirectoryIdentities(
   const kept = Object.entries(isPlainObject(saved) ? saved : {}).filter(
     ([podcastId]) => !options.forgotten?.has(podcastId)
   );
-  return parseStoredDirectoryIdentities({ ...Object.fromEntries(kept), ...session }, options.podcastIds);
+  const combined = parseStoredDirectoryIdentities(Object.fromEntries(kept), options.podcastIds);
+  const edits = Object.entries(session).map(([id, identity]) => {
+    const before = combined[id];
+    // A conflicting session id names a replacement. Never attach old aliases to it.
+    return [id, before && !appleIdsConflict(before, identity) ? retainShowIdentity(before, identity) : identity];
+  });
+  return parseStoredDirectoryIdentities({ ...combined, ...Object.fromEntries(edits) }, options.podcastIds);
 }
 
 /**
@@ -171,4 +178,15 @@ export function identitiesAfterFeedMove(
   if (kept.length === 0) delete next.alternateFeedUrls;
   if (derivedGuid) delete next.podcastGuid;
   return { ...identities, [podcastId]: next };
+}
+
+/** Later directory results can be sparse. Never join identities across conflicting Apple ids. */
+export function retainShowIdentity(previous: DirectoryShowIdentity | undefined, incoming: DirectoryShowIdentity) {
+  const next = storedIdentity(incoming);
+  if (!previous) return next ?? {};
+  if (!next || appleIdsConflict(previous, next)) return previous;
+  return storedIdentity({
+    ...previous, ...next,
+    alternateFeedUrls: [...new Set([...(previous.alternateFeedUrls ?? []), ...(next.alternateFeedUrls ?? [])])],
+  }) ?? previous;
 }

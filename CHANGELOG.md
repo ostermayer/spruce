@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Show previews** let you see the episodes in a search result or chart, then play or download one without subscribing. Tap Add later to keep up with the show. Your saved downloads and progress carry over.
 - **Text Size**: in Settings > Appearance > Text Size you can make text bigger or smaller, from 80% to 200%. Set it for all text at once, or on its own for menus and lists, chapters, notes and transcripts. For example, keep menus as they are and read transcripts larger. Sample lines below the controls show each size as you change it. Reading text grows to twice its size at most, and buttons and small labels only a little, so words and controls keep fitting the screen. Your phone's own text size still applies. Your backups keep it, but it is not synced to your other devices.
 - **Chapter marks on the progress bar**: a thin line marks where each chapter starts, and dragging the scrubber shows the chapter title.
 - **Chapters inside the audio file**: Spruce now shows chapters, and their pictures, that a show keeps inside a downloaded or imported MP3 file, as Accidental Tech Podcast does. A chapter's picture shows while that chapter plays. Smart Skip skips their sponsor chapters by itself only while that downloaded file plays.
