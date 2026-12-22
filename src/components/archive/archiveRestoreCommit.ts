@@ -9,6 +9,7 @@ import { restoredEpisodeGuid } from '../../engine/notes/archiveIdentity';
 import { ArchiveShow } from '../../engine/notes/archiveShows';
 import {
   buildRestoredEpisode,
+  carryLiveChapters,
   importedRestoreDescription,
   RESTORED_IN_SHOW_DESCRIPTION,
   RestoredFile,
@@ -291,7 +292,10 @@ async function commitImported(
   try {
     // The upsert's update leaves guid alone, so the plain import row is replaced, not updated.
     await PineDatabase.deleteEpisode(imported.id);
-    await PineDatabase.upsertEpisode(restored);
+    // Read after deletion. A chapter patch queued behind it may have found no row,
+    // but the loader always publishes to the store before queuing that patch.
+    const liveImport = usePineStore.getState().episodes.find((e) => e.id === imported.id);
+    await PineDatabase.upsertEpisode({ ...restored, ...carryLiveChapters(restored, liveImport) });
   } catch (err) {
     // Without its archive identity the import would be a stray copy; a retry makes a clean one.
     await usePineStore.getState().deleteImportedEpisode(imported.id).catch(() => {});
@@ -301,8 +305,11 @@ async function commitImported(
     await usePineStore.getState().deleteImportedEpisode(imported.id).catch(() => {});
     throw new ArchiveKeyChangedError();
   }
+  // Same rule at the swap-in: a read that landed after the upsert is already on `e`.
   usePineStore.setState((s) => ({
-    episodes: s.episodes.map((e) => (e.id === restored.id ? restored : e)),
+    episodes: s.episodes.map((e) =>
+      e.id === restored.id ? { ...restored, ...carryLiveChapters(restored, e) } : e
+    ),
   }));
 }
 

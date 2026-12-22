@@ -786,8 +786,9 @@ function serviceHarness(options: {
   answers?: (AdTimesRequestAnswer | Error)[];
   lookups?: (AdTimestampsLookupResult | Error)[];
   holdsFinal?: boolean;
+  startMs?: number;
 } = {}) {
-  const clock = fakeClock();
+  const clock = fakeClock(options.startMs);
   const requests: AdTimesRequestPayload[] = [];
   const lookups: number[] = [];
   const applied: AdTimesUpdate[] = [];
@@ -1282,6 +1283,116 @@ describe('the ad times service', () => {
     h.service.resume();
     assert.equal(h.service.isPolling(KEY), false);
   });
+
+  it('ready answer routes anchor lookup through fetchAnchorsOnce so follow-up lookup does not repeat (A3)', async () => {
+    const anchors = parseDaiAnchors(wireAnchors({ frames: randomFrames(5000, rng(7)), blocks: [{ startSec: 30, endSec: 300 }] }))!;
+    const final = { hit: true, matchType: 'episodeKey', adSegments: [ad(0, 30)], possibleAdSegments: [], durationSec: 320, daiAnchors: anchors } as AdTimestampsLookupResult;
+    const h = serviceHarness({
+      answers: [{ status: 'ready', adSegments: [ad(0, 30)], possibleAdSegments: [], durationSec: 320 }],
+      lookups: [final, final],
+    });
+    await h.service.ask(publicEpisode());
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(h.lookups.length, 1);
+    h.service.fetchAnchorsOnce(KEY);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(h.lookups.length, 1, 'anchorsFetched prevents a second lookup');
+  });
+  it('Round 2 Astra F15 + DeepSeek F3: pending or miss anchor lookup does not block later final anchor retrieval (including overlapping in-flight race)', async () => {
+    const anchors = parseDaiAnchors(wireAnchors({ frames: randomFrames(5000, rng(9)), blocks: [{ startSec: 30, endSec: 300 }] }))!;
+    const pending: AdTimestampsLookupResult = { hit: false, adSegments: [], pending: true };
+    const miss: AdTimestampsLookupResult = { hit: false, adSegments: [] };
+    const finalWithAnchors = {
+      hit: true,
+      matchType: 'episodeKey',
+      adSegments: [ad(0, 30)],
+      possibleAdSegments: [],
+      durationSec: 320,
+      daiAnchors: anchors,
+    } as AdTimestampsLookupResult;
+
+    // 1. Sequential: pending lookup, then miss lookup, then ready answer brings final with anchors; 4th call is skipped.
+    const h = serviceHarness({
+      answers: [{ status: 'ready', adSegments: [ad(0, 30)], possibleAdSegments: [], durationSec: 320 }],
+      lookups: [pending, miss, finalWithAnchors, finalWithAnchors],
+    });
+    h.service.fetchAnchorsOnce(KEY);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(h.lookups.length, 1);
+    assert.equal(h.applied.some((u) => Boolean(u.daiAnchors)), false);
+
+    h.service.fetchAnchorsOnce(KEY);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(h.lookups.length, 2, 'pending lookup must not mark anchorsFetched');
+
+    await h.service.ask(publicEpisode());
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(h.lookups.length, 3, 'ready answer triggers follow-up anchor lookup after earlier pending/miss');
+    assert.equal(h.applied.some((u) => Boolean(u.daiAnchors)), true, 'final anchors applied');
+
+    h.service.fetchAnchorsOnce(KEY);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(h.lookups.length, 3, 'settled final prevents subsequent duplicate lookups');
+
+    // 2. Overlapping in-flight race: call 2 arrives while call 1 is in flight (deduped), call 1 returns pending -> triggers 1 follow-up -> gets final.
+    let releaseFirst: ((res: { result: AdTimestampsLookupResult }) => void) | null = null;
+    let calls = 0;
+    const appliedRace: AdTimesUpdate[] = [];
+    const clock = fakeClock();
+    const svc = createAdTimesService({
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+      request: async () => ({ status: 'ready', adSegments: [ad(0, 30)], possibleAdSegments: [], durationSec: 320 }),
+      lookup: async () => {
+        calls += 1;
+        if (calls === 1) {
+          return await new Promise<{ result: AdTimestampsLookupResult }>((resolve) => {
+            releaseFirst = resolve;
+          });
+        }
+        return { result: finalWithAnchors };
+      },
+      resolve: () => publicEpisode(),
+      holdsFinal: () => false,
+      apply: (u) => {
+        appliedRace.push(u);
+      },
+      isAudience: () => true,
+    });
+    svc.fetchAnchorsOnce(KEY);
+    svc.fetchAnchorsOnce(KEY);
+    assert.equal(calls, 1, 'overlapping calls share one in-flight anchor lookup');
+    releaseFirst!({ result: pending });
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(calls, 2, 'overlapping trigger retries once after in-flight lookup returns pending');
+    assert.equal(appliedRace.some((u) => Boolean(u.daiAnchors)), true);
+  });
+
+  it('Round 2 Astra F14: silent stream cache asks through adTimesService so active holds dedupe while expired midnight capped hold retries', async () => {
+    // Start 20 seconds before UTC midnight (2026-12-21T23:59:40Z).
+    const beforeMidnight = Date.UTC(2026, 11, 21, 23, 59, 40);
+    const h = serviceHarness({
+      startMs: beforeMidnight,
+      answers: [
+        { status: 'unavailable', reason: 'capped' },
+        { status: 'pending', partial: false, adSegments: [], possibleAdSegments: [] },
+      ],
+    });
+    await h.service.ask(publicEpisode());
+    assert.equal(h.requests.length, 1);
+
+    // 10s later (23:59:50Z, hold unexpired): silent cache trigger does NOT duplicate request.
+    h.clock.skip(10_000);
+    await h.service.ask(publicEpisode());
+    assert.equal(h.requests.length, 1, 'unexpired capped hold suppresses duplicate ask');
+
+    // 45s into playback (00:00:25Z, hold expired at UTC midnight): silent cache trigger asks cleanly!
+    h.clock.skip(35_000);
+    await h.service.ask(publicEpisode());
+    assert.equal(h.requests.length, 2, 'expired midnight capped hold allows download-start ask');
+  });
 });
 
 describe('store wiring: ask as the download starts, not when it ends', () => {
@@ -1382,5 +1493,194 @@ describe('store wiring: ask as the download starts, not when it ends', () => {
     assert.ok(background.includes('pauseAdTimesPolling()'));
     const foreground = between(layoutSrc, 'const returnedFromBackground', 'pollPendingJobs');
     assert.ok(foreground.includes('resumeAdTimesPolling()'));
+  });
+
+  it('Round 2 Astra F14: routes silentStreamCache download-start directly through askForEpisodeAdTimes without adTimesAskedOnPlayEpisodeId skip', () => {
+    assert.equal(storeSrc.includes('adTimesAskedOnPlayEpisodeId'), false, 'no adTimesAskedOnPlayEpisodeId bypass in usePineStore');
+    const download = between(storeSrc, 'downloadEpisode: async (episodeId, options = {}) => {', 'drainQueuedDownloads: async () => {');
+    assert.ok(download.includes('askForEpisodeAdTimes(episodeId);'));
+  });
+});
+
+describe('ad times audience short-circuit and lazy nextEpisodeIdToPlay (perf Item 5)', () => {
+  it('computes lazy nextEpisodeId at most once and skips it when backgrounded, playing, downloading, or ineligible', () => {
+    let nextCalls = 0;
+    const nextThunk = () => {
+      nextCalls += 1;
+      return 'ep-next';
+    };
+
+    // Backgrounded: never evaluates nextEpisodeId
+    assert.equal(
+      anyAdPollAudience(new Set(['ep-next']), {
+        currentEpisodeId: 'ep-other',
+        isPlaying: true,
+        nextEpisodeId: nextThunk,
+        appInBackground: true,
+        episode: () => ({ eligible: true, downloading: false }),
+      }),
+      false
+    );
+    assert.equal(nextCalls, 0);
+
+    // Currently playing episode: returns true without evaluating nextEpisodeId
+    assert.equal(
+      anyAdPollAudience(new Set(['ep-cur']), {
+        currentEpisodeId: 'ep-cur',
+        isPlaying: true,
+        nextEpisodeId: nextThunk,
+        appInBackground: false,
+        episode: () => ({ eligible: true, downloading: false }),
+      }),
+      true
+    );
+    assert.equal(nextCalls, 0);
+
+    // Actively downloading episode: returns true without evaluating nextEpisodeId
+    assert.equal(
+      anyAdPollAudience(new Set(['ep-dl']), {
+        currentEpisodeId: 'ep-cur',
+        isPlaying: false,
+        nextEpisodeId: nextThunk,
+        appInBackground: false,
+        episode: () => ({ eligible: true, downloading: true }),
+      }),
+      true
+    );
+    assert.equal(nextCalls, 0);
+
+    // Ineligible episode: returns false without evaluating nextEpisodeId
+    assert.equal(
+      anyAdPollAudience(new Set(['ep-off']), {
+        currentEpisodeId: 'ep-cur',
+        isPlaying: false,
+        nextEpisodeId: nextThunk,
+        appInBackground: false,
+        episode: () => ({ eligible: false, downloading: false }),
+      }),
+      false
+    );
+    assert.equal(nextCalls, 0);
+
+    // Multiple foreground paused non-downloading eligible candidates: evaluates thunk ONCE and matches ep-next
+    assert.equal(
+      anyAdPollAudience(new Set(['ep-a', 'ep-b', 'ep-next']), {
+        currentEpisodeId: 'ep-cur',
+        isPlaying: false,
+        nextEpisodeId: nextThunk,
+        appInBackground: false,
+        episode: () => ({ eligible: true, downloading: false }),
+      }),
+      true
+    );
+    assert.equal(nextCalls, 1);
+  });
+
+  it('short-circuits refresh() with zero isAudience calls when idle or settled, while starting/stopping polls identically', async () => {
+    const clock = fakeClock();
+    let audienceCalls = 0;
+    let isHeard = false;
+    let lookupAnswer: AdTimestampsLookupResult = {
+      hit: false,
+      adSegments: [],
+      pending: true,
+      retryAfterSec: 5,
+    };
+
+    const service = createAdTimesService({
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+      request: async () => ({
+        status: 'pending',
+        partial: false,
+        adSegments: [],
+        possibleAdSegments: [],
+        retryAfterSec: 5,
+      }),
+      lookup: async () => ({ result: lookupAnswer }),
+      resolve: (episodeId) => publicEpisode({ episodeId }),
+      holdsFinal: () => false,
+      apply: () => {},
+      isAudience: () => {
+        audienceCalls += 1;
+        return isHeard;
+      },
+    });
+
+    // Completely idle: refresh() never invokes isAudience
+    service.refresh();
+    service.refresh();
+    assert.equal(audienceCalls, 0);
+
+    // Ask produces a pending job while unheard -> not polling yet
+    await service.ask(publicEpisode({ episodeId: 'ep-201' }));
+    assert.equal(service.isPending(KEY), true);
+    assert.equal(service.isPolling(KEY), false);
+
+    // Audience becomes true -> refresh() starts polling identically
+    isHeard = true;
+    service.refresh();
+    assert.equal(service.isPolling(KEY), true);
+
+    // Audience leaves -> refresh() stops polling identically
+    isHeard = false;
+    service.refresh();
+    assert.equal(service.isPolling(KEY), false);
+
+    // Audience returns -> refresh() restarts polling, poll returns final -> settles & prunes askers
+    isHeard = true;
+    service.refresh();
+    assert.equal(service.isPolling(KEY), true);
+    lookupAnswer = { hit: true, matchType: 'episodeKey', adSegments: [ad(10, 40)], partial: false };
+    await clock.advance(6_000);
+    assert.equal(service.isPolling(KEY), false);
+    assert.equal(service.isPending(KEY), false);
+
+    // After settling to ready, refresh() short-circuits with ZERO isAudience calls
+    audienceCalls = 0;
+    service.refresh();
+    service.refresh();
+    assert.equal(audienceCalls, 0);
+  });
+
+  it('adAudienceChanged compares store slices directly without allocating intermediate snapshot objects', () => {
+    const episodes = ['e1'];
+    const podcasts = ['p1'];
+    const settings = { smartSkip: true };
+    const playlists = ['pl1'];
+    const queue = ['e1', 'e2'];
+    const base = {
+      playback: { currentEpisodeId: 'e1', isPlaying: true, queueEpisodeIds: queue },
+      episodes,
+      podcasts,
+      settings,
+      playlists,
+    };
+    // Position-only playback tick (same currentEpisodeId, isPlaying, queueEpisodeIds) does not trigger
+    assert.equal(
+      adAudienceChanged(base, {
+        ...base,
+        playback: { currentEpisodeId: 'e1', isPlaying: true, queueEpisodeIds: queue },
+      }),
+      false
+    );
+    // Changing any of the 7 watched fields triggers
+    assert.equal(
+      adAudienceChanged(base, {
+        ...base,
+        playback: { currentEpisodeId: 'e2', isPlaying: true, queueEpisodeIds: queue },
+      }),
+      true
+    );
+    assert.equal(
+      adAudienceChanged(base, {
+        ...base,
+        playback: { currentEpisodeId: 'e1', isPlaying: false, queueEpisodeIds: queue },
+      }),
+      true
+    );
+    assert.equal(adAudienceChanged(base, { ...base, episodes: [...episodes] }), true);
+    assert.equal(adAudienceChanged(base, { ...base, playlists: [...playlists] }), true);
   });
 });

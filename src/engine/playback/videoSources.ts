@@ -301,13 +301,32 @@ const mayName = (text: string, id: string): boolean => text.includes(id) || ESCA
 /** The id a source key names (`yt:<id>` or `sp:<id>`). */
 const keyId = (key: string): string => key.slice(key.indexOf(':') + 1);
 
+/** Per-episode WeakMap cache so scanning 500+ sibling episodes never thrashes the 32-entry LRU. */
+const episodeShowNotesCache = new WeakMap<
+  EpisodeVideoSourceInput,
+  { html: string; plain: string; sources: EpisodeVideoSource[] }
+>();
+
+function extractVideoLinksForEpisode(episode: EpisodeVideoSourceInput): EpisodeVideoSource[] {
+  const html = episode.descriptionHtml ?? '';
+  const plain = episode.description ?? '';
+  if (!html && !plain) return [];
+  const cached = episodeShowNotesCache.get(episode);
+  if (cached && cached.html === html && cached.plain === plain) {
+    return cached.sources;
+  }
+  const sources = extractVideoLinksFromShowNotes(html, plain);
+  episodeShowNotesCache.set(episode, { html, plain, sources });
+  return sources;
+}
+
 /** Whether the episode's show notes link the source `key` names (its id alone is no link). */
 function notesNameSource(episode: EpisodeVideoSourceInput, key: string): boolean {
   const html = episode.descriptionHtml ?? '';
   const plain = episode.description ?? '';
   const id = keyId(key);
   if (!mayName(html, id) && !mayName(plain, id)) return false;
-  return extractVideoLinksFromShowNotes(html, plain).some((source) => videoSourceKey(source) === key);
+  return extractVideoLinksForEpisode(episode).some((source) => videoSourceKey(source) === key);
 }
 
 /** Counts per sibling list: the player asks again on each render, never reading the notes twice. */
@@ -341,7 +360,9 @@ export function showNotesVideosSharedInFeed(
   siblings: readonly EpisodeVideoSourceInput[]
 ): Set<string> {
   const shared = new Set<string>();
-  for (const source of extractVideoLinksFromShowNotes(episode.descriptionHtml, episode.description)) {
+  const sources = extractVideoLinksForEpisode(episode);
+  if (sources.length === 0 || siblings.length === 0) return shared;
+  for (const source of sources) {
     const key = videoSourceKey(source);
     if (source.kind !== 'rss_video' && siblingsNaming(siblings, key) > 0) shared.add(key);
   }
@@ -407,7 +428,7 @@ export function findEpisodeVideoSources(
 ): EpisodeVideoSource[] {
   const out = declaredVideoSources(episode);
   const shared = options.sharedNotesSources;
-  const notes = extractVideoLinksFromShowNotes(episode.descriptionHtml, episode.description);
+  const notes = extractVideoLinksForEpisode(episode);
   out.push(...notes.filter((source) => !shared?.has(videoSourceKey(source))));
   return dedupeSources(out);
 }

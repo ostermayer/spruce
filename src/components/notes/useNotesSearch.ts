@@ -1,12 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { usePineStore } from '../../store/usePineStore';
+import { useFocusGatedNotesStore, useFocusGatedStore } from '../focusGatedStore';
 import {
   collectEpisodeBookmarksMap,
   EpisodeNote,
   hasUsableCredits,
   HybridSearchResult,
   NoteSearchHit,
-  searchNotesLocally,
   usePineNotesStore,
 } from '../../engine/notes/notesService';
 import { HybridSearchScheduler } from '../../engine/notes/hybridSearchScheduler';
@@ -16,7 +15,8 @@ import {
   searchPersonalNotes,
 } from '../../engine/notes/personalNotes';
 import { appendRelated } from '../../engine/search/localSearch';
-import { superSearchNoteHits } from '../../engine/search/superSearchNotes';
+import { canSuperSearchAddMatches } from '../../engine/search/superSearch';
+import { selectLocalNoteHits, superSearchNoteHits } from '../../engine/search/superSearchNotes';
 import { useSuperSearchTerms } from '../useSuperSearch';
 
 /** Merges local `My Notes` matches alongside Spruce/AI hits without duplicating episode keys. */
@@ -41,13 +41,13 @@ export function mergePersonalSearchHits(
 }
 
 /** Encapsulates instant local search, Super Search, and paid AI hybrid search for Notes. */
-export function useNotesSearch(notes: EpisodeNote[]) {
-  const episodes = usePineStore((s) => s.episodes);
-  const podcasts = usePineStore((s) => s.podcasts);
+export function useNotesSearch(notes: EpisodeNote[], isFocused = true) {
+  const episodes = useFocusGatedStore(isFocused, (s) => s.episodes);
+  const podcasts = useFocusGatedStore(isFocused, (s) => s.podcasts);
   const wallet = usePineNotesStore((s) => s.wallet);
   const preferences = usePineNotesStore((s) => s.preferences);
-  const personalNotes = usePineNotesStore((s) => s.personalNotes);
-  const notesByKey = usePineNotesStore((s) => s.notesByKey);
+  const personalNotes = useFocusGatedNotesStore(isFocused, (s) => s.personalNotes);
+  const notesByKey = useFocusGatedNotesStore(isFocused, (s) => s.notesByKey);
   const searchNotes = usePineNotesStore((s) => s.searchNotes);
 
   const [query, setQuery] = useState('');
@@ -92,19 +92,24 @@ export function useNotesSearch(notes: EpisodeNote[]) {
     });
   }, [personalNotes, notesByKey, query]);
 
-  const instantLocalHits = useMemo<NoteSearchHit[]>(() => {
-    const trimmed = query.trim();
-    if (!trimmed) return [];
-    const spruceHits = searchNotesLocally(readyNotes, trimmed, {
-      limit: 30,
-      bookmarksByEpisodeKey: bookmarksMap,
-    });
-    return mergePersonalSearchHits(spruceHits, personalLocalHits, 30);
-  }, [readyNotes, personalLocalHits, query, bookmarksMap]);
+  const { displayHits: spruceLocalHits, totalDirectMatches: directSpruceMatchCount } = useMemo(
+    () =>
+      selectLocalNoteHits(readyNotes, query, {
+        limit: 30,
+        bookmarksByEpisodeKey: bookmarksMap,
+      }),
+    [readyNotes, query, bookmarksMap]
+  );
+
+  const instantLocalHits = useMemo<NoteSearchHit[]>(
+    () => mergePersonalSearchHits(spruceLocalHits, personalLocalHits, 30),
+    [spruceLocalHits, personalLocalHits]
+  );
 
   const superSearchTerms = useSuperSearchTerms(
     query,
-    !(preferences.aiSearchEnabled && hasCredits)
+    !(preferences.aiSearchEnabled && hasCredits) &&
+      canSuperSearchAddMatches(readyNotes.length, directSpruceMatchCount)
   );
   const superSearchHits = useMemo(
     () =>

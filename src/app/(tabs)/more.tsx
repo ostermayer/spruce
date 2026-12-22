@@ -10,8 +10,9 @@ import {
 } from 'react-native';
 import { Text } from '../../components/ScaledText';
 import { useContentAppFactor } from '../../theme/textSizeContext';
-import { router } from 'expo-router';
+import { router, useIsFocused } from 'expo-router';
 import { IMPORTED_MEDIA_PODCAST_ID, usePineStore } from '../../store/usePineStore';
+import { useFocusGatedStore } from '../../components/focusGatedStore';
 import { DownloadStatus } from '../../models/types';
 import { getActiveStyleLabel, usePineTheme } from '../../theme/theme';
 import { GroupedSection, SettingsRow } from '../../components/DowncastUI';
@@ -40,8 +41,9 @@ const UNFINISHED_DOWNLOAD_STATUSES: ReadonlySet<DownloadStatus> = new Set([
  *  - Centered Storage Summary footer: Podcasts, Episodes, Media & Data, Imported files, Available, Version
  */
 export default function MoreTabScreen() {
-  const episodes = usePineStore((s) => s.episodes);
-  const allPodcasts = usePineStore((s) => s.podcasts);
+  const isFocused = useIsFocused();
+  const episodes = useFocusGatedStore(isFocused, (s) => s.episodes);
+  const allPodcasts = useFocusGatedStore(isFocused, (s) => s.podcasts);
   const podcasts = useMemo(() => subscribedShows(allPodcasts), [allPodcasts]);
   const themePref = usePineStore((s) => s.settings.theme);
   const accentTint = usePineStore((s) => s.settings.accentTint);

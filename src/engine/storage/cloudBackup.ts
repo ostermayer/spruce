@@ -22,6 +22,7 @@ import {
   pickFirstValidSnapshot,
   serializeCloudBackupSnapshot,
   shouldAutoRestoreCloudBackup,
+  shouldScheduleCloudBackupForSettingsChange,
 } from './cloudBackupModel';
 import { Episode, GlobalSettings, Playlist, Podcast } from '../../models/types';
 import { loadPersistedCreditKey } from '../notes/notesStorage';
@@ -33,6 +34,7 @@ export {
   parseCloudBackupSnapshot,
   serializeCloudBackupSnapshot,
   shouldAutoRestoreCloudBackup,
+  shouldScheduleCloudBackupForSettingsChange,
 };
 export type { CloudBackupSnapshot };
 
@@ -135,11 +137,18 @@ async function readTextIfPresent(name: string): Promise<string | null> {
 }
 
 export async function readCloudBackupSnapshot(): Promise<CloudBackupSnapshot | null> {
-  const candidates: (string | null)[] = [];
+  // Stop after the first valid snapshot in CLOUD_BACKUP_READ_ORDER instead of eagerly reading
+  // `.bak` and `.tmp` when the primary snapshot already parses cleanly.
   for (const name of CLOUD_BACKUP_READ_ORDER) {
-    candidates.push(await readTextIfPresent(name));
+    const raw = await readTextIfPresent(name);
+    if (!raw) continue;
+    try {
+      return parseCloudBackupSnapshot(raw);
+    } catch {
+      // Fall through to .bak / .tmp if this file was truncated or damaged.
+    }
   }
-  return pickFirstValidSnapshot(candidates);
+  return null;
 }
 
 export function getCloudBackupSnapshotInfo(): {

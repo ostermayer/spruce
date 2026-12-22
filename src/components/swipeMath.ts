@@ -47,6 +47,26 @@ export interface SwipeDragLimits {
 }
 
 /**
+ * Computes the next stored `rowWidth` state after an `onLayout` event.
+ * Keeps `prevRowWidth` unchanged (eliminating post-mount second renders and native interpolation
+ * rebuilds on full-width phone rows) whenever `measuredWidth` matches the effective width
+ * (`prevRowWidth || windowWidth`) within subpixel rounding (`< 0.5`). Resets to `0` when the
+ * row matches `windowWidth` again so subsequent window resizes continue tracking `windowWidth`.
+ */
+export function nextMeasuredRowWidth(
+  prevRowWidth: number,
+  measuredWidth: number,
+  windowWidth: number
+): number {
+  if (!Number.isFinite(measuredWidth) || measuredWidth <= 0) return prevRowWidth;
+  const effectivePrev = prevRowWidth > 0 ? prevRowWidth : windowWidth;
+  if (Math.abs(effectivePrev - measuredWidth) < 0.5) {
+    return prevRowWidth;
+  }
+  return Math.abs(measuredWidth - windowWidth) < 0.5 ? 0 : measuredWidth;
+}
+
+/**
  * Swipe distances for a row of the given width. The width is the row's own measured width,
  * which changes when the window resizes, so callers recompute on every layout. Only the drag
  * range follows the width: the full-swipe threshold is a fixed distance, as it always was, so

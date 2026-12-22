@@ -508,7 +508,6 @@ export default function EpisodeDetailScreen() {
   const userDraggingScrollRef = useRef(false);
   const scrollPausedUntilRef = useRef(0);
 
-  const notesList = usePineNotesStore((s) => s.notes);
   const captureEpisodeNow = usePineNotesStore((s) => s.captureEpisodeNow);
 
   // Note capture awaits the server; pushing after the user left would stack a stray screen.
@@ -533,12 +532,10 @@ export default function EpisodeDetailScreen() {
     [episode, podcast]
   );
 
-  const existingEpisodeNote = useMemo(
-    () =>
-      episodeNoteKey
-        ? notesList.find((n) => n.episodeKey === episodeNoteKey)
-        : undefined,
-    [episodeNoteKey, notesList]
+  const existingEpisodeNote = usePineNotesStore((s) =>
+    episodeNoteKey
+      ? (s.notesByKey[episodeNoteKey] ?? s.notes.find((n) => n.episodeKey === episodeNoteKey))
+      : undefined
   );
 
   const handleOpenOrCaptureNote = async () => {

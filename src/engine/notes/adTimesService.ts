@@ -91,6 +91,8 @@ function pollResult(reading: LookupReading): AdPollOutcome['result'] {
 
 export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
   const records = new Map<string, AdAskRecord>();
+  /** Keys currently in `kind === 'pending'` so `refresh()`/`resume()` skip idle/settled keys in O(1). */
+  const pendingKeys = new Set<string>();
   /** The episodes that asked for each key: polls and retries read them as they are now. */
   const askers = new Map<string, Set<string>>();
   const lastAskAt = new Map<string, number>();
@@ -102,8 +104,12 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
   const notBeforeMs = new Map<string, number>();
   /** Keys looked at once after their poll window passed (a resume does it once). */
   const rechecked = new Set<string>();
-  /** Keys whose anchors were fetched this session for an exact match (`fetchAnchorsOnce`). */
+  /** Keys whose final anchors/track lookup settled this session (`fetchAnchorsOnce`). */
   const anchorsFetched = new Set<string>();
+  /** Keys with an in-flight `fetchAnchorsOnce` lookup (dedupes overlapping calls without marking fetched). */
+  const anchorsInFlight = new Set<string>();
+  /** Keys that received another `fetchAnchorsOnce` trigger while a non-final lookup was in flight. */
+  const anchorsRefetchQueued = new Set<string>();
   let holdAllUntilMs = 0;
 
   const waitFor = (episodeKey: string, retryAfterSec?: number): number | undefined => {
@@ -116,8 +122,25 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
     if (retryAfterSec && retryAfterSec > 0) notBeforeMs.set(episodeKey, deps.now() + retryAfterSec * MS_PER_SECOND);
   };
 
+  const setRecord = (episodeKey: string, record: AdAskRecord) => {
+    records.set(episodeKey, record);
+    if (record.kind === 'pending') {
+      pendingKeys.add(episodeKey);
+    } else {
+      pendingKeys.delete(episodeKey);
+      if (record.kind === 'ready' && !retries.isScheduled(episodeKey)) {
+        askers.delete(episodeKey);
+      }
+    }
+  };
+
+  const deleteRecord = (episodeKey: string) => {
+    records.delete(episodeKey);
+    pendingKeys.delete(episodeKey);
+  };
+
   const holdRecord = (episodeKey: string, reason: AdTimesUnavailableReason, retryAfterSec?: number) => {
-    records.set(episodeKey, { kind: 'held', untilMs: unavailableUntilMs(reason, deps.now(), retryAfterSec) });
+    setRecord(episodeKey, { kind: 'held', untilMs: unavailableUntilMs(reason, deps.now(), retryAfterSec) });
   };
 
   const pollOnce = async (episodeKey: string): Promise<AdPollOutcome> => {
@@ -134,11 +157,11 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
   const takeReading = (episodeKey: string, reading: LookupReading) => {
     if (reading.update) deps.apply(reading.update);
     noteWait(episodeKey, reading.retryAfterSec);
-    if (reading.job === 'final') records.set(episodeKey, { kind: 'ready' });
+    if (reading.job === 'final') setRecord(episodeKey, { kind: 'ready' });
     if (reading.job === 'unavailable') holdRecord(episodeKey, reading.reason ?? 'unknown', reading.retryAfterSec);
     if (reading.job === 'none') {
       // The job is gone: free to ask again, a minute after the last ask at most.
-      records.delete(episodeKey);
+      deleteRecord(episodeKey);
       retries.schedule(episodeKey, Math.max(deps.now(), (lastAskAt.get(episodeKey) ?? 0) + AD_ASK_ERROR_RETRY_MS));
     }
   };
@@ -170,7 +193,7 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
     if (outcome.result.kind === 'error') rechecked.delete(episodeKey);
     outcome.apply?.();
     if (outcome.result.kind !== 'partial' && outcome.result.kind !== 'none') return;
-    records.set(episodeKey, { kind: 'pending', sinceMs: deps.now() });
+    setRecord(episodeKey, { kind: 'pending', sinceMs: deps.now() });
     rechecked.delete(episodeKey);
     pollPending(episodeKey, episodeId);
   };
@@ -186,7 +209,7 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
   };
 
   const takeAnswer = (episodeKey: string, episodeId: string, answer: AdTimesRequestAnswer) => {
-    records.set(episodeKey, recordForAdTimesAnswer(answer, deps.now()));
+    setRecord(episodeKey, recordForAdTimesAnswer(answer, deps.now()));
     rechecked.delete(episodeKey);
     const update = requestUpdate(episodeKey, answer);
     if (update) deps.apply(update);
@@ -196,29 +219,43 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
     }
     // A final that came between the lookup and this ask has anchors the ask's answer leaves out:
     // one lookup brings them, for a download's alignment (review round 2, Astra F14).
-    if (answer.status === 'ready') void fetchAnchors(episodeKey);
+    if (answer.status === 'ready') fetchAnchorsOnce(episodeKey);
   };
 
-  /** The episode final's anchors / full-track descriptor, from one lookup; nothing else is taken. False when it failed. */
-  const fetchAnchors = async (episodeKey: string): Promise<boolean> => {
+  /** The episode final's anchors / full-track descriptor, from one lookup; nothing else is taken. */
+  const fetchAnchors = async (episodeKey: string): Promise<'final' | 'not_final' | 'error'> => {
     try {
       const reading = classifyLookup(episodeKey, (await deps.lookup(episodeKey)).result);
-      if (reading.job === 'final' && (reading.update?.daiAnchors || reading.update?.daiTrack)) {
+      if (reading.job !== 'final') return 'not_final';
+      if (reading.update?.daiAnchors || reading.update?.daiTrack) {
         deps.apply(reading.update);
       }
-      return true;
+      return 'final';
     } catch {
       // The download keeps the 1.0.3 rule until its next lookup.
-      return false;
+      return 'error';
     }
   };
 
   const fetchAnchorsOnce = (episodeKey: string) => {
     if (anchorsFetched.has(episodeKey)) return;
-    anchorsFetched.add(episodeKey);
-    void fetchAnchors(episodeKey).then((fetched) => {
-      // A failed lookup is asked again at the next play.
-      if (!fetched) anchorsFetched.delete(episodeKey);
+    if (anchorsInFlight.has(episodeKey)) {
+      anchorsRefetchQueued.add(episodeKey);
+      return;
+    }
+    anchorsInFlight.add(episodeKey);
+    anchorsRefetchQueued.delete(episodeKey);
+    void fetchAnchors(episodeKey).then((outcome) => {
+      anchorsInFlight.delete(episodeKey);
+      // Mark fetched only after a final reading; pending, unavailable, miss, or error stays retryable.
+      if (outcome === 'final') {
+        anchorsFetched.add(episodeKey);
+        anchorsRefetchQueued.delete(episodeKey);
+      } else if (outcome === 'not_final' && anchorsRefetchQueued.delete(episodeKey)) {
+        fetchAnchorsOnce(episodeKey);
+      } else {
+        anchorsRefetchQueued.delete(episodeKey);
+      }
     });
   };
 
@@ -236,8 +273,8 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
 
   const takeError = (episodeKey: string, err: unknown) => {
     const failure = recordForAdTimesError(err, deps.now());
-    if (failure.record) records.set(episodeKey, failure.record);
-    else records.delete(episodeKey);
+    if (failure.record) setRecord(episodeKey, failure.record);
+    else deleteRecord(episodeKey);
     if (failure.holdAllUntilMs) holdAllUntilMs = Math.max(holdAllUntilMs, failure.holdAllUntilMs);
     if (failure.comeBackLater) comeBackLater(episodeKey, (failure.retryAtMs ?? deps.now()) - deps.now());
     else if (failure.retryAtMs !== undefined) retries.schedule(episodeKey, failure.retryAtMs);
@@ -259,7 +296,7 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
     const counted = asksCounted.get(episodeKey) ?? 0;
     if (counted >= AD_ASK_MAX_PER_EPISODE) return;
     asksCounted.set(episodeKey, counted + 1);
-    records.set(episodeKey, { kind: 'asking' });
+    setRecord(episodeKey, { kind: 'asking' });
     lastAskAt.set(episodeKey, deps.now());
     try {
       takeAnswer(episodeKey, episode.episodeId, await deps.request(plan.payload));
@@ -286,8 +323,11 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
   });
 
   const resume = () => {
-    for (const [episodeKey, ids] of askers) resumeKey(episodeKey, ids);
-    retries.wake();
+    for (const episodeKey of [...pendingKeys]) {
+      const ids = askers.get(episodeKey);
+      if (ids && ids.size > 0) resumeKey(episodeKey, ids);
+    }
+    if (retries.hasPending()) retries.wake();
   };
 
   return {
@@ -298,7 +338,7 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
       remember(episodeKey, episodeId);
       noteWait(episodeKey, retryAfterSec);
       if (!isPendingJob(records.get(episodeKey), deps.now())) {
-        records.set(episodeKey, { kind: 'pending', sinceMs: deps.now() });
+        setRecord(episodeKey, { kind: 'pending', sinceMs: deps.now() });
         rechecked.delete(episodeKey);
       }
       pollPending(episodeKey, episodeId);
@@ -321,6 +361,7 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
     },
     resume,
     refresh: () => {
+      if (!pollers.hasActive() && !retries.hasPending() && pendingKeys.size === 0) return;
       pollers.stopUnheard();
       retries.parkUnheard();
       resume();

@@ -46,6 +46,7 @@ import { CoalescedSignal, isKnownByteCount, readFreeDiskBytes } from './diskSpac
 import {
   mediaFileBaseName,
   partFileName,
+  planStartupMediaReconciliation,
   resumeStateFileName,
   selectOrphanArchiveTransfers,
   selectStalePartFiles,
@@ -572,6 +573,70 @@ export function pauseEpisodeDownload(episodeId: string): void {
 
 export function isDownloadActive(episodeId: string): boolean {
   return transfers.has(episodeId);
+}
+
+/**
+ * Reconciles downloaded episode files, stale `.part`/`.resume.json` files, and orphan Archive
+ * transfer files in a single `Directory.list()` pass instead of N synchronous `File.exists`
+ * `stat()` calls plus two separate directory listings. Files present in the listing take the
+ * O(1) fast path; every listing miss and external/percent-encoded URI is confirmed via
+ * `localFileExists` so a transient or empty directory listing never clears download records.
+ */
+export function reconcileMediaDirectoryOnStartup(
+  episodes: readonly Pick<Episode, 'id' | 'downloadStatus' | 'localFileUri'>[]
+): {
+  missingEpisodeIds: string[];
+  deletedPartCount: number;
+  deletedOrphanCount: number;
+} {
+  let mediaDir: Directory;
+  const fileByName = new Map<string, File>();
+  const mediaFileNames: string[] = [];
+  try {
+    mediaDir = getMediaDirectory();
+    const files = mediaDir
+      .list()
+      .filter((entry): entry is File => entry instanceof File);
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i];
+      fileByName.set(file.name, file);
+      mediaFileNames.push(file.name);
+    }
+  } catch {
+    // If listing fails, fall back safely to per-episode existence checks and skip sweeps.
+    const missingEpisodeIds: string[] = [];
+    for (let i = 0; i < episodes.length; i++) {
+      const ep = episodes[i];
+      if (ep.downloadStatus === 'downloaded' && !localFileExists(ep.localFileUri)) {
+        missingEpisodeIds.push(ep.id);
+      }
+    }
+    return { missingEpisodeIds, deletedPartCount: 0, deletedOrphanCount: 0 };
+  }
+
+  const plan = planStartupMediaReconciliation({
+    episodes,
+    mediaDirUri: mediaDir.uri,
+    mediaFileNames,
+    activeTransferEpisodeIds: transfers.keys(),
+    activeImportPartNames,
+    checkFileExists: localFileExists,
+  });
+
+  for (let i = 0; i < plan.stalePartFileNames.length; i++) {
+    const file = fileByName.get(plan.stalePartFileNames[i]);
+    if (file) safeDeleteFile(file);
+  }
+  for (let i = 0; i < plan.orphanArchiveFileNames.length; i++) {
+    const file = fileByName.get(plan.orphanArchiveFileNames[i]);
+    if (file) safeDeleteFile(file);
+  }
+
+  return {
+    missingEpisodeIds: plan.missingEpisodeIds,
+    deletedPartCount: plan.stalePartFileNames.length,
+    deletedOrphanCount: plan.orphanArchiveFileNames.length,
+  };
 }
 
 /**

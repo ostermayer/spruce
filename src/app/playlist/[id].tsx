@@ -14,6 +14,7 @@ import { router, useIsFocused, useLocalSearchParams, useNavigation } from 'expo-
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { selectPodcastsById, usePineStore } from '../../store/usePineStore';
+import { useFocusGatedStore } from '../../components/focusGatedStore';
 import { PineTheme, usePineTheme } from '../../theme/theme';
 import {
   Episode,
@@ -175,9 +176,11 @@ export default function PlaylistDetailScreen() {
   const listSidePadding = useHorizontalSafeArea();
   const isFocused = useIsFocused();
 
-  const playlist = usePineStore((s) => s.playlists.find((p) => p.id === playlistId));
-  const episodes = usePineStore((s) => s.episodes);
-  const podcasts = usePineStore((s) => s.podcasts);
+  const playlist = useFocusGatedStore(isFocused, (s) =>
+    s.playlists.find((p) => p.id === playlistId)
+  );
+  const episodes = useFocusGatedStore(isFocused, (s) => s.episodes);
+  const podcasts = useFocusGatedStore(isFocused, (s) => s.podcasts);
   const currentEpisodeId = usePineStore((s) => s.playback.currentEpisodeId);
   const isPlaying = usePineStore((s) => s.playback.isPlaying);
   const defaultPlaybackSpeed = usePineStore((s) => s.settings.defaultPlaybackSpeed);
@@ -375,6 +378,16 @@ export default function PlaylistDetailScreen() {
     ]
   );
 
+  const hasDownloadable = useMemo(
+    () =>
+      matchedEpisodes.some(
+        (e) =>
+          !podcastsById[e.podcastId]?.isImportedMedia &&
+          (e.downloadStatus === 'not_downloaded' || e.downloadStatus === 'failed')
+      ),
+    [matchedEpisodes, podcastsById]
+  );
+
   if (!playlist) {
     return (
       <View style={[styles.container, { backgroundColor: theme.colors.background }]}>
@@ -385,8 +398,6 @@ export default function PlaylistDetailScreen() {
       </View>
     );
   }
-
-  const matchedIds = matchedEpisodes.map((e) => e.id);
 
   const runDeleteAll = () => {
     const deletableIds = matchedEpisodes
@@ -422,7 +433,8 @@ export default function PlaylistDetailScreen() {
   };
 
   const runMarkAll = (played: boolean) => {
-    if (matchedIds.length === 0) return;
+    if (matchedEpisodes.length === 0) return;
+    const matchedIds = matchedEpisodes.map((e) => e.id);
     const backlog = getBacklogIndex(podcasts, episodes);
     confirmMarkEpisodes(
       matchedEpisodes,
@@ -442,20 +454,21 @@ export default function PlaylistDetailScreen() {
   };
 
   const runLockAll = (locked: boolean) => {
-    if (matchedIds.length === 0) return;
-    batchSetEpisodesLocked(matchedIds, locked).catch(() => {});
+    if (matchedEpisodes.length === 0) return;
+    batchSetEpisodesLocked(
+      matchedEpisodes.map((e) => e.id),
+      locked
+    ).catch(() => {});
   };
 
-  const downloadableIds = matchedEpisodes
-    .filter(
-      (e) =>
-        !podcastsById[e.podcastId]?.isImportedMedia &&
-        (e.downloadStatus === 'not_downloaded' || e.downloadStatus === 'failed')
-    )
-    .map((e) => e.id);
-  const hasDownloadable = downloadableIds.length > 0;
-
   const runDownloadAll = async () => {
+    const downloadableIds = matchedEpisodes
+      .filter(
+        (e) =>
+          !podcastsById[e.podcastId]?.isImportedMedia &&
+          (e.downloadStatus === 'not_downloaded' || e.downloadStatus === 'failed')
+      )
+      .map((e) => e.id);
     const started = await batchDownloadEpisodes(downloadableIds, false);
     if (started === 0) {
       Alert.alert('Nothing to Download', 'All downloadable episodes in this list are already downloaded or queued.');

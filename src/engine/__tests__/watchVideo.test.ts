@@ -23,9 +23,17 @@ import {
 import {
   canRequestVideoAlignment,
   fetchVideoAlignment,
+  DISCOVERED_VIDEO_TTL_MS,
+  FOUND_ALIGN_TTL_MS,
+  MAX_CACHED_ALIGN_ENTRIES,
+  MAX_CACHED_SHOW_MISS_ENTRIES,
   parseStoredShowVideoOffsets,
   parseStoredVideoAlignCache,
+  parseStoredVideoShowMisses,
   pruneVideoAlignCache,
+  pruneVideoShowMisses,
+  VIDEO_SHOW_MISS_COOLDOWN_MS,
+  VIDEO_SHOW_MISS_THRESHOLD,
 } from '../playback/videoAlignClient';
 import { restoredEpisodeGuid } from '../notes/archiveIdentity';
 import { ARCHIVE_PLAYBACK_PODCAST_ID } from '../notes/archivePlayback';
@@ -298,15 +306,71 @@ describe('videoAlignClient privacy gate, fetch fallback, and storage sanitizatio
       parseStoredShowVideoOffsets({ p1: -20, p2: 99999, p3: 0, p4: 'bad' }),
       { p1: -20, p2: 3600 }
     );
+    assert.equal(MAX_CACHED_ALIGN_ENTRIES, 1_000);
+    assert.equal(FOUND_ALIGN_TTL_MS, 7 * 24 * 60 * 60 * 1000);
+    assert.equal(DISCOVERED_VIDEO_TTL_MS, 90 * 24 * 60 * 60 * 1000);
     const huge: Record<string, { available: boolean; offsets: []; youtubeChapters: []; cachedAt: number }> = {};
-    for (let i = 0; i < 250; i += 1) {
+    const total = MAX_CACHED_ALIGN_ENTRIES + 50;
+    for (let i = 0; i < total; i += 1) {
       huge[`k${i}`] = { available: false, offsets: [], youtubeChapters: [], cachedAt: i };
     }
     const pruned = pruneVideoAlignCache(huge);
-    assert.equal(Object.keys(pruned).length, 200);
-    assert.ok(pruned.k249);
+    assert.equal(Object.keys(pruned).length, MAX_CACHED_ALIGN_ENTRIES);
+    assert.ok(pruned[`k${total - 1}`]);
     assert.equal(pruned.k0, undefined);
     assert.deepEqual(parseStoredVideoAlignCache('bad'), {});
+
+    // A7: persisted discoveredOnly survives serialization only on unaligned hits with a valid videoId
+    const parsedDiscovered = parseStoredVideoAlignCache({
+      disc: { available: false, videoId: YT_ID, discoveredOnly: true, offsets: [], youtubeChapters: [], cachedAt: 100 },
+      aligned: {
+        available: true,
+        videoId: YT_ID,
+        discoveredOnly: true,
+        offsets: [
+          { audioStartSec: 0, videoStartSec: 0 },
+          { audioStartSec: 120, videoStartSec: 110 },
+        ],
+        youtubeChapters: [],
+        cachedAt: 200,
+      },
+      miss: { available: false, discoveredOnly: true, offsets: [], youtubeChapters: [], cachedAt: 300 },
+    });
+    assert.equal(parsedDiscovered.disc?.discoveredOnly, true);
+    assert.equal(parsedDiscovered.aligned?.discoveredOnly, undefined);
+    assert.equal(parsedDiscovered.miss?.discoveredOnly, undefined);
+
+    // A7: show-level miss cooldown parsing and pruning
+    assert.equal(VIDEO_SHOW_MISS_THRESHOLD, 3);
+    assert.equal(VIDEO_SHOW_MISS_COOLDOWN_MS, 14 * 24 * 60 * 60 * 1000);
+    assert.deepEqual(parseStoredVideoShowMisses('bad'), {});
+    const now = Date.UTC(2026, 11, 20);
+    const rawShows: Record<string, unknown> = {
+      expired: { missEpisodeKeys: ['a'.repeat(64)], cooledUntilMs: now - 1, updatedAt: now - 1000 },
+      active: {
+        missEpisodeKeys: ['a'.repeat(64), 'b'.repeat(64), 'c'.repeat(64)],
+        cooledUntilMs: now + 60_000,
+        updatedAt: now - 1000,
+      },
+      garbage: { missEpisodeKeys: ['not-a-key'], cooledUntilMs: 0, updatedAt: now },
+    };
+    const parsedShows = pruneVideoShowMisses(parseStoredVideoShowMisses(rawShows), now);
+    assert.equal(parsedShows.expired, undefined);
+    assert.equal(parsedShows.garbage, undefined);
+    assert.equal(parsedShows.active?.missEpisodeKeys.length, 3);
+    const tooManyShows: Record<string, { missEpisodeKeys: string[]; cooledUntilMs: number; updatedAt: number }> = {};
+    for (let i = 0; i < MAX_CACHED_SHOW_MISS_ENTRIES + 20; i += 1) {
+      const updatedAt = now - (MAX_CACHED_SHOW_MISS_ENTRIES + 20 - i);
+      tooManyShows[`show-${i}`] = {
+        missEpisodeKeys: ['a'.repeat(64)],
+        cooledUntilMs: updatedAt + VIDEO_SHOW_MISS_COOLDOWN_MS,
+        updatedAt,
+      };
+    }
+    const boundedShows = pruneVideoShowMisses(tooManyShows, now);
+    assert.equal(Object.keys(boundedShows).length, MAX_CACHED_SHOW_MISS_ENTRIES);
+    assert.equal(boundedShows['show-0'], undefined);
+    assert.ok(boundedShows[`show-${MAX_CACHED_SHOW_MISS_ENTRIES + 19}`]);
   });
 });
 

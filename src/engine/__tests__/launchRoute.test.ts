@@ -3,12 +3,19 @@ import assert from 'node:assert/strict';
 
 import { DEFAULT_OPEN_SCREEN } from '../../models/types';
 import {
+  createActiveGatedSelector,
+  createFocusGatedSelector,
+} from '../utils/activeGatedSelector';
+import {
   isDeepLinkLaunchUrl,
+  isInitialLaunchPushPending,
   isInitialLaunchRouteCompleted,
   isInMiddleOfEpisode,
   markInitialLaunchRouteCompleted,
   resetInitialLaunchRouteCompletedForTests,
   resolveInitialLaunchRoutes,
+  setInitialLaunchPushPending,
+  subscribeInitialLaunchPushPending,
   UNPLAYED_PLAYLIST_ID,
 } from '../navigation/launchRoute';
 
@@ -298,5 +305,131 @@ describe('Cold-launch route resolution: initialLaunchRouteCompleted state', () =
     assert.equal(isInitialLaunchRouteCompleted(), true);
     resetInitialLaunchRouteCompletedForTests();
     assert.equal(isInitialLaunchRouteCompleted(), false);
+  });
+
+  it('tracks initialLaunchPushPending, notifies subscribers, and clears on completion', () => {
+    resetInitialLaunchRouteCompletedForTests();
+    let notifications = 0;
+    const unsub = subscribeInitialLaunchPushPending(() => {
+      notifications += 1;
+    });
+
+    assert.equal(isInitialLaunchPushPending(), false);
+    setInitialLaunchPushPending(true);
+    assert.equal(isInitialLaunchPushPending(), true);
+    assert.equal(notifications, 1);
+
+    // No-op repeat does not notify again
+    setInitialLaunchPushPending(true);
+    assert.equal(notifications, 1);
+
+    // markInitialLaunchRouteCompleted clears any pending push and notifies
+    markInitialLaunchRouteCompleted();
+    assert.equal(isInitialLaunchPushPending(), false);
+    assert.equal(isInitialLaunchRouteCompleted(), true);
+    assert.equal(notifications, 2);
+
+    // F6: a late Linking.getInitialURL() callback after launch routing finished must never re-arm pending
+    setInitialLaunchPushPending(true);
+    assert.equal(isInitialLaunchPushPending(), false);
+    assert.equal(notifications, 2);
+
+    unsub();
+    resetInitialLaunchRouteCompletedForTests();
+  });
+
+  it('warms a launch-deferred covered Playlists screen after launchPushPending clears without blocking cold launch (Neon F1 / Carbon F2)', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const playlistsSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../../src/app/(tabs)/playlists.tsx'),
+      'utf8'
+    );
+    assert.ok(
+      playlistsSrc.includes('schedulePostLaunchWarm('),
+      'PlaylistsTabScreen must schedule post-launch idle warm-up once launchPushPending clears'
+    );
+    const { schedulePostLaunchWarm, shouldEvaluateLaunchDeferredScreen } = await import(
+      '../navigation/launchRoute'
+    );
+    assert.equal(
+      shouldEvaluateLaunchDeferredScreen({ launchPushPending: true, isFocused: true, hasEvaluated: false }),
+      false
+    );
+    assert.equal(
+      shouldEvaluateLaunchDeferredScreen({ launchPushPending: false, isFocused: false, hasEvaluated: false }),
+      false
+    );
+    assert.equal(
+      shouldEvaluateLaunchDeferredScreen({ launchPushPending: false, isFocused: false, hasEvaluated: true }),
+      true
+    );
+
+    let warmed = 0;
+    // Never schedules while cold-launch push is still pending or once already evaluated
+    assert.equal(
+      schedulePostLaunchWarm({ launchPushPending: true, hasEvaluated: false }, () => { warmed++; }, 5),
+      undefined
+    );
+    assert.equal(
+      schedulePostLaunchWarm({ launchPushPending: false, hasEvaluated: true }, () => { warmed++; }, 5),
+      undefined
+    );
+
+    // Schedules once launchPushPending clears while covered (hasEvaluated === false) and supports cancel
+    const cancel = schedulePostLaunchWarm({ launchPushPending: false, hasEvaluated: false }, () => { warmed++; }, 10);
+    assert.equal(typeof cancel, 'function');
+    cancel!();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(warmed, 0);
+
+    // Fires cleanly once delay elapses when not cancelled
+    const cancel2 = schedulePostLaunchWarm({ launchPushPending: false, hasEvaluated: false }, () => { warmed++; }, 10);
+    assert.equal(typeof cancel2, 'function');
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(warmed, 1);
+  });
+});
+
+describe('Focus-gated store selector helpers', () => {
+  it('freezes on last snapshot while blurred and snaps synchronously to live state on focus', () => {
+    const gate = createFocusGatedSelector<{ episodes: string[]; count: number }, string[]>();
+    const initialEps = ['e1'];
+    const updatedEps = ['e1', 'e2'];
+    const latestEps = ['e1', 'e2', 'e3'];
+    let calls = 0;
+    const select = (s: { episodes: string[]; count: number }) => {
+      calls += 1;
+      return s.episodes;
+    };
+
+    // Initial mount always seeds a value (even if blurred)
+    assert.equal(gate({ episodes: initialEps, count: 1 }, false, select), initialEps);
+    assert.equal(calls, 1);
+
+    // While blurred, store updates return the exact cached reference without invoking selector
+    assert.equal(gate({ episodes: updatedEps, count: 2 }, false, select), initialEps);
+    assert.equal(calls, 1);
+
+    // When focused, immediately returns latest live state
+    assert.equal(gate({ episodes: latestEps, count: 3 }, true, select), latestEps);
+    assert.equal(calls, 2);
+
+    // Subsequent blur keeps latestEps frozen
+    assert.equal(gate({ episodes: ['e4'], count: 4 }, false, select), latestEps);
+    assert.equal(calls, 2);
+  });
+
+  it('createActiveGatedSelector mirrors active/inactive gating contract', () => {
+    let calls = 0;
+    const select = createActiveGatedSelector((s: { value: number }) => {
+      calls += 1;
+      return s.value * 2;
+    });
+    assert.equal(select({ value: 5 }, true), 10);
+    assert.equal(select({ value: 9 }, false), 10);
+    assert.equal(calls, 1);
+    assert.equal(select({ value: 9 }, true), 18);
+    assert.equal(calls, 2);
   });
 });

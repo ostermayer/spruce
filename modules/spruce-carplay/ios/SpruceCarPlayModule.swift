@@ -21,6 +21,10 @@ public final class SpruceCarPlayModule: Module {
       return SpruceCarPlayManager.shared.isConnected
     }
 
+    Function("hasEverConnectedCarPlay") { () -> Bool in
+      return SpruceCarPlayManager.shared.hasEverConnected
+    }
+
     Function("updateLibrarySnapshot") { (json: String) -> Bool in
       return SpruceCarPlayManager.shared.updateLibrarySnapshot(json: json)
     }

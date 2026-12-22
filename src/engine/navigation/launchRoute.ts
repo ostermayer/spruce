@@ -16,10 +16,47 @@ import { UNPLAYED_PLAYLIST_ID } from '../playlists/smartPlaylistEngine';
 export { UNPLAYED_PLAYLIST_ID };
 
 let initialLaunchRouteCompleted = false;
+let initialLaunchPushPending = false;
+const launchPushListeners = new Set<() => void>();
+
+function notifyLaunchPushListeners(): void {
+  for (const listener of launchPushListeners) {
+    listener();
+  }
+}
+
+/**
+ * Tracks whether cold-launch routing is about to immediately push a playlist on top of
+ * `/(tabs)/playlists`, so `PlaylistsTabScreen` can skip its first all-playlists scan while
+ * covered behind the splash screen.
+ */
+export function setInitialLaunchPushPending(pending: boolean): void {
+  if (pending && initialLaunchRouteCompleted) return;
+  if (initialLaunchPushPending === pending) return;
+  initialLaunchPushPending = pending;
+  notifyLaunchPushListeners();
+}
+
+/** Returns true while cold-launch routing is pushing a default playlist above `PlaylistsTabScreen`. */
+export function isInitialLaunchPushPending(): boolean {
+  return initialLaunchPushPending;
+}
+
+/** Subscribes to `initialLaunchPushPending` transitions (compatible with `useSyncExternalStore`). */
+export function subscribeInitialLaunchPushPending(listener: () => void): () => void {
+  launchPushListeners.add(listener);
+  return () => {
+    launchPushListeners.delete(listener);
+  };
+}
 
 /** Marks one-time cold-launch routing as finished so `/` fallback never races `RootLayout`. */
 export function markInitialLaunchRouteCompleted(): void {
   initialLaunchRouteCompleted = true;
+  if (initialLaunchPushPending) {
+    initialLaunchPushPending = false;
+    notifyLaunchPushListeners();
+  }
 }
 
 /** Returns true once `RootLayout`'s cold-launch routing effect has settled. */
@@ -27,9 +64,42 @@ export function isInitialLaunchRouteCompleted(): boolean {
   return initialLaunchRouteCompleted;
 }
 
+/** Delay after cold-launch routing settles before warming a covered deferred tab screen. */
+export const POST_LAUNCH_WARM_DELAY_MS = 300;
+
+/**
+ * Returns whether a launch-deferred tab screen (such as `PlaylistsTabScreen`) should evaluate
+ * immediately: never while the cold-launch stack push is still pending, and always once focused
+ * or after its one-time post-launch warm has run.
+ */
+export function shouldEvaluateLaunchDeferredScreen(params: {
+  launchPushPending: boolean;
+  isFocused: boolean;
+  hasEvaluated: boolean;
+}): boolean {
+  return !params.launchPushPending && (params.isFocused || params.hasEvaluated);
+}
+
+/**
+ * Schedules a one-time post-launch warm-up once `launchPushPending` clears and the screen has
+ * not yet evaluated, so a covered tab underneath a cold-launched stack route hydrates before an
+ * interactive swipe-back gesture without blocking cold-launch first paint or splash hiding.
+ */
+export function schedulePostLaunchWarm(
+  params: { launchPushPending: boolean; hasEvaluated: boolean },
+  onWarm: () => void,
+  delayMs = POST_LAUNCH_WARM_DELAY_MS
+): (() => void) | undefined {
+  if (params.launchPushPending || params.hasEvaluated) return undefined;
+  const timer = setTimeout(onWarm, delayMs);
+  return () => clearTimeout(timer);
+}
+
 /** Test-only helper to reset the cold-launch completion flag between test cases. */
 export function resetInitialLaunchRouteCompletedForTests(): void {
   initialLaunchRouteCompleted = false;
+  initialLaunchPushPending = false;
+  launchPushListeners.clear();
 }
 
 export interface LaunchPlaybackSnapshot {

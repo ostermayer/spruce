@@ -17,7 +17,10 @@ import {
   formatTimeMs,
 } from '../engine/utils/formatters';
 import { nowPlayingLabel } from '../engine/utils/uiLabels';
+import { createActiveGatedSelector } from '../engine/utils/activeGatedSelector';
 import { useHorizontalSafeArea } from './safeLayout';
+
+export { createActiveGatedSelector };
 
 /**
  * Quantize mini-player progress percentage to 0.5% steps (200 steps per episode)
@@ -30,25 +33,6 @@ export function quantizeMiniPlayerProgressPct(
   if (!Number.isFinite(durationMs) || durationMs <= 0) return 0;
   const raw = Math.min(100, Math.max(0, (Math.max(0, positionMs) / durationMs) * 100));
   return Math.round(raw * 2) / 2;
-}
-
-/**
- * Wraps a Zustand selector so it freezes on its last computed value while `active === false`,
- * preventing off-screen playback-tick re-renders without unmounting the MiniPlayerBar
- * (which would cause a layout jump during modal transitions or interactive swipe-back).
- */
-export function createActiveGatedSelector<S, T>(
-  selectLive: (state: S) => T
-): (state: S, active: boolean) => T {
-  let hasValue = false;
-  let cached!: T;
-  return (state: S, active: boolean): T => {
-    if (active || !hasValue) {
-      cached = selectLive(state);
-      hasValue = true;
-    }
-    return cached;
-  };
 }
 
 type PineStoreState = ReturnType<typeof usePineStore.getState>;

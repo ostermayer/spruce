@@ -226,3 +226,28 @@ export function watchVideoAccessibilityLabel(positionSec: number): string {
 export function videoSourceLabel(kind: KnownVideoKind): string | null {
   return kind === 'youtube' ? 'YouTube' : null;
 }
+
+export interface StableQueueEntry {
+  episodeId: string;
+  key: string;
+}
+
+/**
+ * Assigns stable FlatList keys to `queueEpisodeIds`: unique episode IDs keep their own ID as
+ * key, while duplicate occurrences receive per-ID occurrence suffixes (`id#2`, ...) so removing
+ * an earlier item never churns keys of later rows.
+ */
+export function buildStableQueueEntries(queueEpisodeIds: readonly string[]): StableQueueEntry[] {
+  const seen = new Map<string, number>();
+  const out: StableQueueEntry[] = new Array(queueEpisodeIds.length);
+  for (let i = 0; i < queueEpisodeIds.length; i++) {
+    const episodeId = queueEpisodeIds[i];
+    const count = (seen.get(episodeId) ?? 0) + 1;
+    seen.set(episodeId, count);
+    out[i] = {
+      episodeId,
+      key: count === 1 ? episodeId : `${episodeId}#${count}`,
+    };
+  }
+  return out;
+}

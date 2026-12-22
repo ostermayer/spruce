@@ -1,8 +1,11 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 
 import {
   appendRelated,
+  createContextualSearcher,
   createSearcher,
   foldCharacters,
   MAX_BODY_SEARCH_CHARS,
@@ -11,6 +14,7 @@ import {
   tokenizeQuery,
 } from '../search/localSearch';
 import {
+  canSuperSearchAddMatches,
   fetchSuperSearchTerms,
   parseSuperSearchTerms,
   SUPER_SEARCH_DEBOUNCE_MS,
@@ -25,7 +29,13 @@ import {
   SuperSearchScheduler,
 } from '../search/superSearch';
 import type { SchedulerClock } from '../notes/hybridSearchScheduler';
-import { Podcast } from '../../models/types';
+import { Episode, Playlist, Podcast, SmartPlaylistRules } from '../../models/types';
+import {
+  countPlaylistMatches,
+  DEFAULT_SMART_RULES,
+  evaluatePlaylist,
+} from '../playlists/smartPlaylistEngine';
+import { selectTopCaptureEpisodes } from '../notes/capturePickerModel';
 import { IdentifiedDirectoryPodcast } from '../discovery/showIdentity';
 import {
   ArchivedEpisodeItem,
@@ -39,7 +49,7 @@ import {
   showIdsWithVideo,
   RecentDirectoryRows,
 } from '../search/directorySearch';
-import { superSearchNoteHits } from '../search/superSearchNotes';
+import { selectLocalNoteHits, superSearchNoteHits } from '../search/superSearchNotes';
 import { searchArchiveWithSuperSearch } from '../search/superSearchArchive';
 
 interface Show {
@@ -582,6 +592,65 @@ describe('Super Search for notes', () => {
       ['r1']
     );
   });
+
+  it('defers snippet and transcript work until after slicing to limit while keeping identical top hits (Item 11)', () => {
+    const transcriptReads = new Map<string, number>();
+    const notes: EpisodeNote[] = Array.from({ length: 50 }, (_, i) => {
+      const base = readyNote(
+        `n${i}`,
+        i < 10 ? `Quantum computing deep dive ${i}` : `Episode ${i}`,
+        i < 10
+          ? 'Quantum computing algorithms and quantum error correction'
+          : 'Brief mention of quantum physics'
+      );
+      base.listenedAt = 1_700_000_000_000 + i * 1000;
+      const segments = [
+        { startSec: 12, endSec: 20, text: `Discussing quantum mechanics in episode ${i}` },
+      ];
+      Object.defineProperty(base, 'transcript', {
+        enumerable: true,
+        configurable: true,
+        get() {
+          transcriptReads.set(base.id, (transcriptReads.get(base.id) ?? 0) + 1);
+          return segments;
+        },
+      });
+      return base;
+    });
+
+    // Warm prepareNoteForSearch cache once
+    const fullTop = searchNotesLocally(notes, 'quantum', { limit: 50 });
+    assert.equal(fullTop.length, 50);
+
+    // Clear read counts and run with limit=5 on warm cache: non-winners must skip snippet extraction
+    transcriptReads.clear();
+    const limited = searchNotesLocally(notes, 'quantum', { limit: 5 });
+    assert.equal(limited.length, 5);
+    assert.deepEqual(
+      limited.map((h) => ({
+        id: h.note.id,
+        score: h.score,
+        matchReason: h.matchReason,
+        matchedQuote: h.matchedQuote,
+        bestTimestampSec: h.bestTimestampSec,
+        topicsCovered: h.topicsCovered,
+      })),
+      fullTop.slice(0, 5).map((h) => ({
+        id: h.note.id,
+        score: h.score,
+        matchReason: h.matchReason,
+        matchedQuote: h.matchedQuote,
+        bestTimestampSec: h.bestTimestampSec,
+        topicsCovered: h.topicsCovered,
+      }))
+    );
+
+    // Only the 5 winning notes should have had their transcript touched for snippet extraction
+    assert.ok(
+      transcriptReads.size <= 5,
+      `expected at most 5 notes to extract transcript snippets, got ${transcriptReads.size}`
+    );
+  });
 });
 
 function archivedItem(key: string, podcastTitle: string, episodeTitle: string): ArchivedEpisodeItem {
@@ -623,5 +692,395 @@ describe('Super Search for the Archive', () => {
   it('is the plain Archive search without terms or without a query', () => {
     assert.deepEqual(searchArchiveWithSuperSearch(shows, 'roses', []).relatedEpisodeKeys.size, 0);
     assert.equal(searchArchiveWithSuperSearch(shows, '  ', ['roses']).matches.length, shows.length);
+  });
+});
+
+describe('Caching fixes Round 1 — A6: Super Search empty/exhausted gating and in-flight dedupe', () => {
+  it('canSuperSearchAddMatches is false for empty lists or when every item already matched', () => {
+    assert.equal(canSuperSearchAddMatches(0, 0), false);
+    assert.equal(canSuperSearchAddMatches(5, 5), false);
+    assert.equal(canSuperSearchAddMatches(5, 6), false);
+    assert.equal(canSuperSearchAddMatches(5, 0), true);
+    assert.equal(canSuperSearchAddMatches(5, 4), true);
+  });
+
+  it('SuperSearchClient.load shares one in-flight request per normalized query and aborts upstream only when all waiters abort', async () => {
+    const started: { query: string; signal: AbortSignal; resolve: (o: SuperSearchOutcome) => void }[] = [];
+    const client = new SuperSearchClient({
+      fetchTerms: (query, signal) =>
+        new Promise<SuperSearchOutcome>((resolve) => started.push({ query, signal, resolve })),
+    });
+
+    const c1 = new AbortController();
+    const c2 = new AbortController();
+    const p1 = client.load('Bitcoin', c1.signal);
+    const p2 = client.load('  bitcoin  ', c2.signal);
+    assert.equal(started.length, 1, 'concurrent loads for same normalized query share one fetch');
+
+    // First waiter aborts; second waiter keeps upstream alive.
+    c1.abort();
+    assert.equal(await p1, null);
+    assert.equal(started[0].signal.aborted, false);
+
+    started[0].resolve({ kind: 'terms', terms: ['lightning'] });
+    assert.deepEqual(await p2, ['lightning']);
+    assert.deepEqual(client.cached('bitcoin'), ['lightning']);
+
+    // When all waiters abort, upstream aborts too.
+    const c3 = new AbortController();
+    const c4 = new AbortController();
+    const p3 = client.load('podcasts', c3.signal);
+    const p4 = client.load('PODCASTS', c4.signal);
+    assert.equal(started.length, 2);
+    c3.abort();
+    assert.equal(started[1].signal.aborted, false);
+    c4.abort();
+    assert.equal(started[1].signal.aborted, true);
+    assert.deepEqual(await Promise.all([p3, p4]), [null, null]);
+  });
+
+  it('keeps SUPER_SEARCH_DEBOUNCE_MS at 350 and gates local Super Search screens without touching Add tab directory search', () => {
+    assert.equal(SUPER_SEARCH_DEBOUNCE_MS, 350);
+    const root = path.resolve(__dirname, '../../..');
+    for (const rel of [
+      'src/app/(tabs)/podcasts.tsx',
+      'src/app/podcast/[id].tsx',
+      'src/components/archive/useArchiveBrowser.ts',
+      'src/components/notes/useNotesSearch.ts',
+    ]) {
+      const src = fs.readFileSync(path.join(root, rel), 'utf8');
+      assert.ok(src.includes('canSuperSearchAddMatches('), `${rel} should gate Super Search with canSuperSearchAddMatches`);
+    }
+  });
+
+  it('Astra F12: replacement load after last-waiter abort starts a fresh request and late abort settlement never clobbers it', async () => {
+    const started: { query: string; signal: AbortSignal; resolve: (o: SuperSearchOutcome) => void }[] = [];
+    const client = new SuperSearchClient({
+      fetchTerms: (query, signal) =>
+        new Promise<SuperSearchOutcome>((resolve) => started.push({ query, signal, resolve })),
+    });
+
+    const c1 = new AbortController();
+    const p1 = client.load('Movies', c1.signal);
+    assert.equal(started.length, 1);
+
+    // Last waiter aborts, then a replacement query normalizing to the same key starts synchronously
+    // BEFORE the aborted fetch's promise settles.
+    c1.abort();
+    assert.equal(started[0].signal.aborted, true);
+
+    const c2 = new AbortController();
+    const p2 = client.load('movies', c2.signal);
+    assert.equal(started.length, 2, 'replacement query must NOT join the already-aborted in-flight entry');
+
+    // Late settlement of aborted fetch 1 (even with unavailable) must not delete entry 2 or pause future searches.
+    started[0].resolve({ kind: 'unavailable', retryAfterMs: 60_000 });
+    assert.equal(await p1, null);
+
+    // A third waiter for 'MOVIES' while fetch 2 is still in flight still shares fetch 2.
+    const c3 = new AbortController();
+    const p3 = client.load('MOVIES', c3.signal);
+    assert.equal(started.length, 2, 'late cleanup of entry 1 must not remove live entry 2');
+
+    started[1].resolve({ kind: 'terms', terms: ['cinema', 'film'] });
+    assert.deepEqual(await Promise.all([p2, p3]), [
+      ['cinema', 'film'],
+      ['cinema', 'film'],
+    ]);
+  });
+
+  it('Round 2 DeepSeek F5: load joins an already in-flight request even while pausedUntilMs is active', async () => {
+    let now = 10_000;
+    const started: { query: string; signal: AbortSignal; resolve: (o: SuperSearchOutcome) => void }[] = [];
+    const client = new SuperSearchClient({
+      now: () => now,
+      fetchTerms: (query, signal) =>
+        new Promise<SuperSearchOutcome>((resolve) => started.push({ query, signal, resolve })),
+    });
+
+    const cA = new AbortController();
+    const cB = new AbortController();
+    const pA = client.load('movies', cA.signal);
+    const pB = client.load('cinema', cB.signal);
+    assert.equal(started.length, 2);
+
+    // Query A hits 429 unavailable and sets pausedUntilMs = now + 60_000.
+    started[0].resolve({ kind: 'unavailable', retryAfterMs: 60_000 });
+    assert.equal(await pA, null);
+
+    // While paused, a new query C is blocked, BUT a second caller for in-flight query B joins B!
+    assert.equal(await client.load('podcasts', new AbortController().signal), null);
+    assert.equal(started.length, 2, 'pause blocks new network fetches');
+
+    const pB2 = client.load('CINEMA', new AbortController().signal);
+    assert.equal(started.length, 2, 'joining in-flight query during pause sends no extra fetch');
+
+    started[1].resolve({ kind: 'terms', terms: ['film'] });
+    assert.deepEqual(await Promise.all([pB, pB2]), [['film'], ['film']]);
+    now += 60_000;
+  });
+
+  it('Astra F16: useNotesSearch gates Super Search on uncapped direct-match count when >30 notes match while keeping 30-item display cap', () => {
+    const src = fs.readFileSync(
+      path.resolve(__dirname, '../../../src/components/notes/useNotesSearch.ts'),
+      'utf8'
+    );
+    // Must NOT pass the 30-capped spruceLocalHits.length directly into canSuperSearchAddMatches.
+    assert.equal(
+      src.includes('canSuperSearchAddMatches(readyNotes.length, spruceLocalHits.length)'),
+      false,
+      'must not pass 30-capped spruceLocalHits.length to canSuperSearchAddMatches'
+    );
+    assert.ok(
+      src.includes('selectLocalNoteHits(') && src.includes('canSuperSearchAddMatches(readyNotes.length, directSpruceMatchCount)'),
+      'useNotesSearch must pass uncapped directSpruceMatchCount to canSuperSearchAddMatches'
+    );
+
+    const makeNote = (i: number, title: string): EpisodeNote => ({
+      id: `note-${i}`,
+      episodeKey: `${String(i).padStart(2, '0')}${'a'.repeat(62)}`,
+      podcastTitle: 'Film Club',
+      episodeTitle: title,
+      feedUrl: 'https://feeds.example.com/film.xml',
+      episodeGuid: `guid-${i}`,
+      mediaUrl: `https://cdn.example.com/ep-${i}.mp3`,
+      publishedAt: 1_700_000_000_000 + i * 1000,
+      listenedAt: 1_700_000_000_000 + i * 1000,
+      durationSec: 1800,
+      status: 'ready',
+      summary: title,
+      highlights: [],
+      booksAndTools: [],
+      peopleAndOrgs: [],
+      links: [],
+      figuresAndQuotes: [],
+      tags: [],
+      transcript: [],
+      notesMarkdown: '',
+      createdAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_000_000,
+    });
+
+    // 31 ready notes ALL directly matching "movies": display capped at 30, Super Search skipped!
+    const all31 = Array.from({ length: 31 }, (_, i) => makeNote(i, `Great movies #${i}`));
+    const full = selectLocalNoteHits(all31, 'movies', { limit: 30 });
+    assert.equal(full.displayHits.length, 30, 'display list stays capped at 30');
+    assert.equal(full.totalDirectMatches, 31, 'uncapped match count sees all 31 matching notes');
+    assert.equal(canSuperSearchAddMatches(all31.length, full.totalDirectMatches), false);
+
+    // 31 ready notes where 30 match "movies" and 1 does not: Super Search CAN still contribute!
+    const partial31 = [...all31.slice(0, 30), makeNote(30, 'Gardening tips')];
+    const partial = selectLocalNoteHits(partial31, 'movies', { limit: 30 });
+    assert.equal(partial.displayHits.length, 30);
+    assert.equal(partial.totalDirectMatches, 30);
+    assert.equal(canSuperSearchAddMatches(partial31.length, partial.totalDirectMatches), true);
+  });
+});
+
+function pickerPodcast(id: string, title: string, isImportedMedia = false): Podcast {
+  return libraryShow(id, title, {
+    author: 'Host',
+    lastRefreshedAt: 1000,
+    subscribedAt: 1000,
+    isImportedMedia,
+  });
+}
+
+function pickerEpisode(overrides: Partial<Episode> & { id: string; podcastId: string }): Episode {
+  const { id, podcastId, ...rest } = overrides;
+  return {
+    id,
+    podcastId,
+    guid: id,
+    title: `Episode ${id}`,
+    description: '',
+    descriptionHtml: '',
+    mediaUrl: `https://cdn.example.test/${id}.mp3`,
+    mediaType: 'audio',
+    mimeType: 'audio/mpeg',
+    fileSizeBytes: 0,
+    pubDate: 10_000,
+    durationMs: 1_800_000,
+    positionMs: 0,
+    isPlayed: false,
+    isStarred: false,
+    isArchived: false,
+    downloadStatus: 'not_downloaded',
+    downloadProgress: 0,
+    addedAt: 10_000,
+    updatedAt: 10_000,
+    chapters: [],
+    bookmarks: [],
+    ...rest,
+  };
+}
+
+describe('createContextualSearcher & CaptureEpisodePicker top-K selection (Item 9)', () => {
+  it('reuses cached fields when context key is unchanged and refreshes when it changes', () => {
+    let calls = 0;
+    const search = createContextualSearcher<{ id: string; title: string; pid: string }, Record<string, string>>(
+      (item, names) => names[item.pid] ?? '',
+      (item, names) => {
+        calls += 1;
+        return { title: item.title, author: names[item.pid] };
+      }
+    );
+    const items = [
+      { id: 'e1', title: 'Alpha', pid: 'p1' },
+      { id: 'e2', title: 'Beta', pid: 'p2' },
+    ];
+    assert.deepEqual(
+      search(items, { p1: 'Science Hour', p2: 'History Daily' }, 'science').map((h) => h.item.id),
+      ['e1']
+    );
+    assert.equal(calls, 2);
+
+    // Different map reference, same context string per item -> zero re-normalizations.
+    assert.deepEqual(
+      search(items, { p1: 'Science Hour', p2: 'History Daily' }, 'history').map((h) => h.item.id),
+      ['e2']
+    );
+    assert.equal(calls, 2);
+
+    // Renamed show for p1 -> only e1 re-normalizes.
+    assert.deepEqual(
+      search(items, { p1: 'Astronomy Now', p2: 'History Daily' }, 'astronomy').map((h) => h.item.id),
+      ['e1']
+    );
+    assert.equal(calls, 3);
+  });
+
+  it('matches legacy full-sort slice(0, 60) identically including tie stability and exclusions', () => {
+    const p1 = pickerPodcast('p1', 'Tech Talks');
+    const p2 = pickerPodcast('p2', 'Deep History');
+    const pImp = pickerPodcast('p_imp', 'Imported Media', true);
+    const podcastsById: Record<string, Podcast> = { p1, p2, p_imp: pImp };
+
+    const episodes: Episode[] = [];
+    for (let i = 0; i < 150; i++) {
+      const pid = i % 15 === 0 ? 'p_imp' : i % 2 === 0 ? 'p1' : 'p2';
+      episodes.push(
+        pickerEpisode({
+          id: `ep_${i}`,
+          podcastId: pid,
+          title: i % 3 === 0 ? `Special Quantum ${i}` : `Episode ${i}`,
+          isArchived: i % 11 === 0,
+          playedAt: i % 7 === 0 ? 500_000 + (i % 5) * 1000 : undefined,
+          positionMs: i % 5 === 0 ? 12_000 : 0,
+          updatedAt: 200_000 + (i % 4) * 500,
+          pubDate: 100_000 + (i % 9) * 1000,
+          addedAt: 90_000 + i,
+        })
+      );
+    }
+
+    const legacySelect = (query: string, limit = 60): Episode[] => {
+      const eligible = episodes.filter(
+        (ep) => !ep.isArchived && !podcastsById[ep.podcastId]?.isImportedMedia
+      );
+      const q = query.trim();
+      const matching = q
+        ? createSearcher((ep: Episode) => ({
+            title: ep.title,
+            author: podcastsById[ep.podcastId]?.title,
+          }))(eligible, q, { order: 'original' }).map((h) => h.item)
+        : eligible;
+      return [...matching]
+        .sort((a, b) => {
+          const aRecent = a.playedAt || (a.positionMs > 0 ? a.updatedAt || a.addedAt : 0);
+          const bRecent = b.playedAt || (b.positionMs > 0 ? b.updatedAt || b.addedAt : 0);
+          if (aRecent !== bRecent) return bRecent - aRecent;
+          return (b.pubDate || b.addedAt) - (a.pubDate || a.addedAt);
+        })
+        .slice(0, limit);
+    };
+
+    for (const q of ['', '   ', 'quantum', 'tech', 'deep history', '!!!']) {
+      assert.deepEqual(
+        selectTopCaptureEpisodes(episodes, podcastsById, q, 60).map((e) => e.id),
+        legacySelect(q, 60).map((e) => e.id),
+        `mismatch for query ${JSON.stringify(q)}`
+      );
+    }
+  });
+});
+
+describe('countPlaylistMatches equivalence with evaluatePlaylist (Item 9)', () => {
+  const nowMs = 1_700_000_000_000;
+  const p1 = pickerPodcast('p1', 'Show A');
+  const p2 = pickerPodcast('p2', 'Show B');
+  p2.subscribedAt = nowMs - 2 * 86_400_000;
+  const podcastsById: Record<string, Podcast> = { p1, p2 };
+
+  const episodes: Episode[] = [
+    pickerEpisode({ id: 'e1', podcastId: 'p1', pubDate: nowMs - 3_600_000, isStarred: true, downloadStatus: 'downloaded' }),
+    pickerEpisode({ id: 'e2', podcastId: 'p1', pubDate: nowMs - 86_400_000 * 3, positionMs: 5000 }),
+    pickerEpisode({ id: 'e3', podcastId: 'p1', pubDate: nowMs - 86_400_000 * 10, isPlayed: true }),
+    pickerEpisode({ id: 'e4', podcastId: 'p2', pubDate: nowMs - 86_400_000 * 5, isPlayed: false }), // backlog of p2
+    pickerEpisode({ id: 'e5', podcastId: 'p2', pubDate: nowMs - 3_600_000, mediaType: 'video', durationMs: 4_000_000 }),
+    pickerEpisode({ id: 'e6', podcastId: 'p2', pubDate: nowMs - 1_800_000, isArchived: true }),
+  ];
+
+  const ruleCases: SmartPlaylistRules[] = [
+    { ...DEFAULT_SMART_RULES },
+    { ...DEFAULT_SMART_RULES, maxEpisodes: 2 },
+    { ...DEFAULT_SMART_RULES, matchMode: 'any', playStatus: 'played', starred: 'starred' },
+    { ...DEFAULT_SMART_RULES, podcastScope: 'include', podcastIds: ['p2'], playStatus: 'any' },
+    { ...DEFAULT_SMART_RULES, podcastScope: 'exclude', podcastIds: ['p1'], mediaType: 'video' },
+    { ...DEFAULT_SMART_RULES, downloadStatus: 'downloaded', playStatus: 'any' },
+    { ...DEFAULT_SMART_RULES, duration: 'over_60m', playStatus: 'any' },
+  ];
+
+  it('returns the exact same count as evaluatePlaylist for every smart and manual case', () => {
+    for (const rules of ruleCases) {
+      const playlist: Playlist = {
+        id: 'pl_test',
+        name: 'Test',
+        icon: 'list',
+        isSmart: true,
+        isBuiltIn: false,
+        sortOrder: 'newest_first',
+        continuousPlay: true,
+        rules,
+        manualEpisodeIds: [],
+        displayOrder: 0,
+        createdAt: nowMs,
+        updatedAt: nowMs,
+      };
+      const expected = evaluatePlaylist(playlist, episodes, podcastsById, nowMs).length;
+      const actual = countPlaylistMatches({
+        isSmart: true,
+        rules,
+        episodes,
+        podcastsById,
+        nowMs,
+      });
+      assert.equal(actual, expected);
+    }
+
+    const manualPlaylist: Playlist = {
+      id: 'pl_manual',
+      name: 'Manual',
+      icon: 'list',
+      isSmart: false,
+      isBuiltIn: false,
+      sortOrder: 'manual',
+      continuousPlay: true,
+      rules: undefined,
+      manualEpisodeIds: ['e1', 'missing_id', 'e6', 'e5'],
+      displayOrder: 1,
+      createdAt: nowMs,
+      updatedAt: nowMs,
+    };
+    assert.equal(
+      countPlaylistMatches({
+        isSmart: false,
+        manualEpisodeIds: manualPlaylist.manualEpisodeIds,
+        episodes,
+        podcastsById,
+        nowMs,
+      }),
+      evaluatePlaylist(manualPlaylist, episodes, podcastsById, nowMs).length
+    );
   });
 });

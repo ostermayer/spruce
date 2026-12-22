@@ -13,13 +13,14 @@ export function useEpisodeChapters(
   const load = usePineStore((s) => s.loadChaptersForEpisode);
   const last = useRef<ChapterScreenState | undefined>(undefined);
   const id = episode?.id;
+  const inline = /^(psc_|note_)/.test(episode?.chapters[0]?.id ?? '');
   const source = episode
     ? [episode.mediaUrl, episode.chaptersUrl, episode.localFileUri, episode.downloadedAt].join('|')
     : undefined;
   useEffect(() => {
-    const next = { id, visible, source, chaptersOpen, missingImage };
+    const next = { id, visible, source, inline, chaptersOpen, missingImage };
     const ask = shouldLoadChapters(last.current, next);
     last.current = next;
     if (ask && id) load(id).catch(() => {});
-  }, [id, visible, source, chaptersOpen, missingImage, load]);
+  }, [id, visible, source, inline, chaptersOpen, missingImage, load]);
 }

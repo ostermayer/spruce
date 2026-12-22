@@ -43,6 +43,7 @@ import {
   isDeepLinkLaunchUrl,
   markInitialLaunchRouteCompleted,
   resolveInitialLaunchRoutes,
+  setInitialLaunchPushPending,
 } from '../engine/navigation/launchRoute';
 import { handleOpenEpisodeLink } from '../engine/navigation/openEpisodeFlow';
 import { wantsPlayback } from '../engine/playback/playbackGuards';
@@ -386,6 +387,7 @@ export default function RootLayout() {
     let cancelled = false;
     let finished = false;
     const finishLaunchRouting = () => {
+      setInitialLaunchPushPending(false);
       if (finished) return;
       finished = true;
       clearTimeout(splashFallbackTimer);
@@ -412,6 +414,9 @@ export default function RootLayout() {
         }
         const onIndexRoute =
           segmentsRef.current.length === 0 || segmentsRef.current[0] === 'index';
+        if (finished && !onIndexRoute) {
+          return;
+        }
 
         if (isDeepLinkLaunchUrl(initialUrl)) {
           if (onIndexRoute) {
@@ -433,10 +438,14 @@ export default function RootLayout() {
           hasLibraryContent: hasVisibleLibraryContent(state.podcasts, state.episodes),
         });
 
-        router.replace(launch.baseTab);
-
         const pushPlaylist =
           launch.baseTab === '/(tabs)/playlists' && Boolean(launch.playlistId);
+
+        if (pushPlaylist && !finished) {
+          setInitialLaunchPushPending(true);
+        }
+
+        router.replace(launch.baseTab);
 
         if (pushPlaylist && launch.playlistId) {
           const targetPlaylistId = launch.playlistId;
@@ -474,6 +483,7 @@ export default function RootLayout() {
       cancelled = true;
       clearTimeout(splashFallbackTimer);
       for (const id of rafHandles) cancelAnimationFrame(id);
+      setInitialLaunchPushPending(false);
     };
   }, [initialized, hideSplashOnce]);
 
@@ -757,7 +767,8 @@ export default function RootLayout() {
         state.resumeOrStartPearSync().catch(() => {});
 
         if (state.settings.autoRefreshIntervalMinutes > 0) {
-          state.refreshDuePodcasts().catch(() => {});
+          // Listings run once below (regardless of wifiOnlyRefresh / autoRefreshIntervalMinutes).
+          state.refreshDuePodcasts({ skipFeedListings: true }).catch(() => {});
         }
         state.drainQueuedDownloads().catch(() => {});
         usePineNotesStore.getState().resumeAdTimesPolling();

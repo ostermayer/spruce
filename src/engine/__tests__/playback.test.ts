@@ -11,7 +11,9 @@ import {
 } from '../../models/types';
 import {
   canonicalMediaUrl,
+  mediaDirFileName,
   planRefreshedDownload,
+  planStartupMediaReconciliation,
   rebaseMediaUri,
   refreshedDownloadFields,
   selectOrphanArchiveTransfers,
@@ -23,6 +25,7 @@ import {
   validateDownloadedPayload,
 } from '../downloads/transferPolicy';
 import { DownloadSlotGate } from '../downloads/downloadSlots';
+import { buildStableQueueEntries } from '../playback/playerTabs';
 import { createBuiltInPlaylists, DEFAULT_SMART_RULES } from '../playlists/smartPlaylistEngine';
 import { ARCHIVE_PLAYBACK_PODCAST_ID } from '../notes/archivePlayback';
 import {
@@ -393,7 +396,137 @@ describe('transfers: partial files, container moves, payload checks (E29, E33, E
       'archive-transfer_k_2.mp3',
     ]);
     const storeSrc = fs.readFileSync(path.resolve(__dirname, '../../../src/store/usePineStore.ts'), 'utf8');
-    assert.ok(storeSrc.includes('sweepOrphanArchiveTransfers(get().episodes.map((e) => e.localFileUri));'));
+    assert.ok(storeSrc.includes('reconcileMediaDirectoryOnStartup('));
+    const dmSrc = fs.readFileSync(path.resolve(__dirname, '../../../src/engine/downloads/downloadManager.ts'), 'utf8');
+    assert.ok(dmSrc.includes('planStartupMediaReconciliation('));
+  });
+
+  it('reconciles pine_media files in one listing while preserving external URIs, live transfers, and active imports', () => {
+    const mediaDir = 'file:///var/mobile/Documents/pine_media/';
+    assert.equal(mediaDirFileName(`${mediaDir}ep_ok.mp3`, mediaDir), 'ep_ok.mp3');
+    assert.equal(mediaDirFileName(`${mediaDir}sub/ep.mp3`, mediaDir), null);
+    assert.equal(mediaDirFileName(`${mediaDir}my%20file.mp3`, mediaDir), null);
+    assert.equal(mediaDirFileName('file:///external/imported.mp3', mediaDir), null);
+
+    const externalChecked: string[] = [];
+    const plan = planStartupMediaReconciliation({
+      mediaDirUri: mediaDir,
+      mediaFileNames: [
+        'ep_ok.mp3',
+        'ep_queued.part',
+        'ep_queued.resume.json',
+        'ep_live.part',
+        'ep_abandoned.part',
+        'ep_abandoned.resume.json',
+        'url_import_1.part',
+        'archive-transfer_keep_1.mp3',
+        'archive-transfer_orphan_2.mp3',
+        'archive-transfer_live_3.mp3',
+      ],
+      activeTransferEpisodeIds: ['ep_live', 'archive-transfer:live:3'],
+      activeImportPartNames: new Set(['url_import_1.part']),
+      episodes: [
+        { id: 'ep_ok', downloadStatus: 'downloaded', localFileUri: `${mediaDir}ep_ok.mp3` },
+        { id: 'ep_missing', downloadStatus: 'downloaded', localFileUri: `${mediaDir}ep_missing.mp3` },
+        { id: 'ep_no_uri', downloadStatus: 'downloaded', localFileUri: undefined },
+        { id: 'ep_ext_ok', downloadStatus: 'downloaded', localFileUri: 'file:///external/ok.mp3' },
+        { id: 'ep_ext_missing', downloadStatus: 'downloaded', localFileUri: 'file:///external/gone.mp3' },
+        { id: 'ep_pct_ok', downloadStatus: 'downloaded', localFileUri: `${mediaDir}my%20file.mp3` },
+        { id: 'ep_queued', downloadStatus: 'queued', localFileUri: undefined },
+        { id: 'ep_arch_kept', downloadStatus: 'downloaded', localFileUri: `${mediaDir}archive-transfer_keep_1.mp3` },
+      ],
+      checkFileExists: (uri) => {
+        externalChecked.push(uri);
+        return uri === 'file:///external/ok.mp3' || uri === `${mediaDir}my%20file.mp3`;
+      },
+    });
+
+    // Present pine_media files use O(1) Set without stat(); listing misses, external, and percent-encoded URIs confirm via checkFileExists.
+    assert.deepEqual(externalChecked, [
+      `${mediaDir}ep_missing.mp3`,
+      'file:///external/ok.mp3',
+      'file:///external/gone.mp3',
+      `${mediaDir}my%20file.mp3`,
+    ]);
+    assert.deepEqual(plan.missingEpisodeIds, ['ep_missing', 'ep_no_uri', 'ep_ext_missing']);
+    assert.deepEqual(plan.stalePartFileNames, ['ep_abandoned.part', 'ep_abandoned.resume.json']);
+    assert.deepEqual(plan.orphanArchiveFileNames, ['archive-transfer_orphan_2.mp3']);
+  });
+
+  it('confirms directory-list misses with individual existence checks so empty/partial listings never clear downloads (F4)', () => {
+    const mediaDir = 'file:///data/user/0/app/files/pine_media/';
+    const existingUris = new Set([
+      `${mediaDir}ep_1.mp3`,
+      `${mediaDir}ep_2.mp3`,
+    ]);
+    const checkedOnEmpty: string[] = [];
+    // Android File.listFiles() returning null becomes [] in expo-file-system.
+    const emptyListPlan = planStartupMediaReconciliation({
+      mediaDirUri: mediaDir,
+      mediaFileNames: [],
+      activeTransferEpisodeIds: [],
+      activeImportPartNames: new Set(),
+      episodes: [
+        { id: 'ep_1', downloadStatus: 'downloaded', localFileUri: `${mediaDir}ep_1.mp3` },
+        { id: 'ep_2', downloadStatus: 'downloaded', localFileUri: `${mediaDir}ep_2.mp3` },
+        { id: 'ep_gone', downloadStatus: 'downloaded', localFileUri: `${mediaDir}ep_gone.mp3` },
+      ],
+      checkFileExists: (uri) => {
+        checkedOnEmpty.push(uri);
+        return existingUris.has(uri);
+      },
+    });
+    assert.deepEqual(checkedOnEmpty, [
+      `${mediaDir}ep_1.mp3`,
+      `${mediaDir}ep_2.mp3`,
+      `${mediaDir}ep_gone.mp3`,
+    ]);
+    assert.deepEqual(emptyListPlan.missingEpisodeIds, ['ep_gone']);
+    assert.deepEqual(emptyListPlan.stalePartFileNames, []);
+    assert.deepEqual(emptyListPlan.orphanArchiveFileNames, []);
+
+    // Partial listing: present files still skip individual checks; misses are confirmed.
+    const checkedOnPartial: string[] = [];
+    const partialPlan = planStartupMediaReconciliation({
+      mediaDirUri: mediaDir,
+      mediaFileNames: ['ep_1.mp3'],
+      activeTransferEpisodeIds: [],
+      activeImportPartNames: new Set(),
+      episodes: [
+        { id: 'ep_1', downloadStatus: 'downloaded', localFileUri: `${mediaDir}ep_1.mp3` },
+        { id: 'ep_2', downloadStatus: 'downloaded', localFileUri: `${mediaDir}ep_2.mp3` },
+        { id: 'ep_gone', downloadStatus: 'downloaded', localFileUri: `${mediaDir}ep_gone.mp3` },
+      ],
+      checkFileExists: (uri) => {
+        checkedOnPartial.push(uri);
+        return existingUris.has(uri);
+      },
+    });
+    assert.deepEqual(checkedOnPartial, [`${mediaDir}ep_2.mp3`, `${mediaDir}ep_gone.mp3`]);
+    assert.deepEqual(partialPlan.missingEpisodeIds, ['ep_gone']);
+  });
+
+  it('preserves .part and .resume.json for downloads in pre-transfer downloading state (Carbon F1)', () => {
+    const mediaDir = 'file:///var/mobile/Documents/pine_media/';
+    const plan = planStartupMediaReconciliation({
+      mediaDirUri: mediaDir,
+      mediaFileNames: [
+        'ep_starting.part',
+        'ep_starting.resume.json',
+        'ep_abandoned.part',
+        'ep_abandoned.resume.json',
+      ],
+      activeTransferEpisodeIds: [],
+      activeImportPartNames: new Set(),
+      episodes: [
+        // Flipped synchronously to 'downloading' in downloadEpisode() while awaiting DB/keychain/archive link
+        // before downloadEpisodeMedia() registers ep_starting in active transfers.
+        { id: 'ep_starting', downloadStatus: 'downloading', localFileUri: undefined },
+        { id: 'ep_abandoned', downloadStatus: 'not_downloaded', localFileUri: undefined },
+      ],
+      checkFileExists: () => false,
+    });
+    assert.deepEqual(plan.stalePartFileNames, ['ep_abandoned.part', 'ep_abandoned.resume.json']);
   });
 
   it('rebases a stored media path onto the current app container', () => {
@@ -508,6 +641,213 @@ describe('retention (E36, UI-16)', () => {
       );
     assert.deepEqual(preview.slice().sort(), cleanup.slice().sort());
     assert.deepEqual(preview.slice().sort(), ['old', 'p2_a']);
+  });
+
+  it('single-pass and scoped planLibraryRetentionCleanup match legacy per-show cleanup on a mixed library', () => {
+    const HOUR = 3_600_000;
+    const DAY = 24 * HOUR;
+    const settings = {
+      ...DEFAULT_GLOBAL_SETTINGS,
+      episodesToKeepDefault: '2' as const,
+      autoDeletePlayedDefault: 'after_7d' as const,
+    };
+
+    const podImmediate = makePodcast({
+      id: 'pod_imm',
+      settings: { ...DEFAULT_PODCAST_SETTINGS, autoDeletePlayed: 'immediately', episodesToKeep: 'all' },
+    });
+    const pod24hKeep1 = makePodcast({
+      id: 'pod_24h',
+      settings: { ...DEFAULT_PODCAST_SETTINGS, autoDeletePlayed: 'after_24h', episodesToKeep: '1' },
+    });
+    const pod7dGlobal = makePodcast({
+      id: 'pod_global',
+      settings: { ...DEFAULT_PODCAST_SETTINGS, autoDeletePlayed: 'global', episodesToKeep: 'global' },
+    });
+    const pod30dAllUnplayed = makePodcast({
+      id: 'pod_30d',
+      settings: { ...DEFAULT_PODCAST_SETTINGS, autoDeletePlayed: 'after_30d', episodesToKeep: 'all_unplayed' },
+    });
+    const podNeverKeep2 = makePodcast({
+      id: 'pod_never',
+      settings: { ...DEFAULT_PODCAST_SETTINGS, autoDeletePlayed: 'never', episodesToKeep: '2' },
+    });
+    const podImported = makePodcast({
+      id: 'pod_imp',
+      isImportedMedia: true,
+      settings: { ...DEFAULT_PODCAST_SETTINGS, autoDeletePlayed: 'immediately', episodesToKeep: '1' },
+    });
+
+    const podcasts = [podImmediate, pod24hKeep1, pod7dGlobal, pod30dAllUnplayed, podNeverKeep2, podImported];
+    const dlAuto = { downloadStatus: 'downloaded' as const, downloadedAutomatically: true };
+    const dlManual = { downloadStatus: 'downloaded' as const, downloadedAutomatically: false };
+
+    const episodes = [
+      // pod_imm: played immediately, starred protected, currentlyPlaying protected, not_downloaded ignored
+      makeEpisode({ id: 'imm_played', podcastId: 'pod_imm', isPlayed: true, pubDate: NOW - 1000, ...dlAuto }),
+      makeEpisode({ id: 'imm_starred', podcastId: 'pod_imm', isPlayed: true, isStarred: true, pubDate: NOW - 2000, ...dlAuto }),
+      makeEpisode({ id: 'imm_playing', podcastId: 'pod_imm', isPlayed: true, pubDate: NOW - 3000, ...dlAuto }),
+      makeEpisode({ id: 'imm_not_dl', podcastId: 'pod_imm', isPlayed: true, pubDate: NOW - 4000, downloadStatus: 'not_downloaded' }),
+      makeEpisode({ id: 'imm_unplayed', podcastId: 'pod_imm', isPlayed: false, pubDate: NOW - 5000, ...dlAuto }),
+
+      // pod_24h: after_24h boundary + keep 1 (manual & started protected; auto trimmed)
+      makeEpisode({ id: 'h24_recent_played', podcastId: 'pod_24h', isPlayed: true, playedAt: NOW - 23 * HOUR, pubDate: NOW - 100, ...dlAuto }),
+      makeEpisode({ id: 'h24_old_played', podcastId: 'pod_24h', isPlayed: true, playedAt: NOW - 25 * HOUR, pubDate: NOW - 200, ...dlAuto }),
+      makeEpisode({ id: 'h24_no_playedAt', podcastId: 'pod_24h', isPlayed: true, playedAt: undefined, pubDate: NOW - 300, ...dlAuto }),
+      makeEpisode({ id: 'h24_keep_top', podcastId: 'pod_24h', isPlayed: false, pubDate: NOW - 50, ...dlAuto }),
+      makeEpisode({ id: 'h24_started', podcastId: 'pod_24h', isPlayed: false, positionMs: 30_000, pubDate: NOW - 400, ...dlAuto }),
+      makeEpisode({ id: 'h24_manual', podcastId: 'pod_24h', isPlayed: false, pubDate: NOW - 500, ...dlManual }),
+      makeEpisode({ id: 'h24_auto_trim', podcastId: 'pod_24h', isPlayed: false, pubDate: NOW - 600, ...dlAuto }),
+
+      // pod_global: inherits after_7d & keep 2
+      makeEpisode({ id: 'g_played_8d', podcastId: 'pod_global', isPlayed: true, playedAt: NOW - 8 * DAY, pubDate: NOW - 100, ...dlAuto }),
+      makeEpisode({ id: 'g_played_6d', podcastId: 'pod_global', isPlayed: true, playedAt: NOW - 6 * DAY, pubDate: NOW - 200, ...dlAuto }),
+      makeEpisode({ id: 'g_u1', podcastId: 'pod_global', isPlayed: false, pubDate: NOW - 50, ...dlAuto }),
+      makeEpisode({ id: 'g_u2', podcastId: 'pod_global', isPlayed: false, pubDate: NOW - 150, ...dlAuto }),
+      makeEpisode({ id: 'g_u3', podcastId: 'pod_global', isPlayed: false, pubDate: NOW - 250, ...dlAuto }),
+      makeEpisode({ id: 'g_u4_manual', podcastId: 'pod_global', isPlayed: false, pubDate: NOW - 350, ...dlManual }),
+
+      // pod_30d: after_30d & all_unplayed
+      makeEpisode({ id: 'd30_old', podcastId: 'pod_30d', isPlayed: true, playedAt: NOW - 31 * DAY, pubDate: NOW - 100, ...dlAuto }),
+      makeEpisode({ id: 'd30_fresh', podcastId: 'pod_30d', isPlayed: true, playedAt: NOW - 15 * DAY, pubDate: NOW - 200, ...dlAuto }),
+      makeEpisode({ id: 'd30_u1', podcastId: 'pod_30d', isPlayed: false, pubDate: NOW - 300, ...dlAuto }),
+      makeEpisode({ id: 'd30_u2', podcastId: 'pod_30d', isPlayed: false, pubDate: NOW - 400, ...dlAuto }),
+
+      // pod_never: autoDeletePlayed never, keep 2 (played items past keep 2 ARE trimmed by episodesToKeep)
+      makeEpisode({ id: 'nev_1', podcastId: 'pod_never', isPlayed: false, pubDate: NOW - 10, ...dlAuto }),
+      makeEpisode({ id: 'nev_2', podcastId: 'pod_never', isPlayed: false, pubDate: NOW - 20, ...dlAuto }),
+      makeEpisode({ id: 'nev_3_played', podcastId: 'pod_never', isPlayed: true, playedAt: NOW - 100 * DAY, pubDate: NOW - 30, ...dlManual }),
+      makeEpisode({ id: 'nev_4_auto', podcastId: 'pod_never', isPlayed: false, pubDate: NOW - 40, ...dlAuto }),
+
+      // pod_imp: imported media must NEVER be deleted
+      makeEpisode({ id: 'imp_1', podcastId: 'pod_imp', isPlayed: true, playedAt: NOW - 100 * DAY, pubDate: NOW - 10, ...dlAuto }),
+      makeEpisode({ id: 'imp_2', podcastId: 'pod_imp', isPlayed: false, pubDate: NOW - 20, ...dlAuto }),
+
+      // Orphan episode belonging to an unsubscribed podcast
+      makeEpisode({ id: 'orphan_1', podcastId: 'pod_removed', isPlayed: true, playedAt: NOW - 100 * DAY, pubDate: NOW - 10, ...dlAuto }),
+    ];
+
+    const legacyPlan = (subset: Podcast[], curId: string | null) =>
+      subset
+        .filter((p) => !p.isImportedMedia)
+        .flatMap((p) =>
+          selectEpisodesForRetentionCleanup(
+            p,
+            episodes.filter((e) => e.podcastId === p.id),
+            settings,
+            curId,
+            NOW
+          )
+        );
+
+    // Full library comparison
+    const expectedAll = legacyPlan(podcasts, 'imm_playing');
+    const actualAll = planLibraryRetentionCleanup({
+      podcasts,
+      episodes,
+      settings,
+      currentlyPlayingEpisodeId: 'imm_playing',
+      nowMs: NOW,
+    });
+    assert.deepEqual(actualAll, expectedAll);
+    assert.ok(!actualAll.includes('imm_playing'));
+    assert.ok(!actualAll.includes('imm_starred'));
+    assert.ok(!actualAll.includes('imp_1'));
+    assert.ok(!actualAll.includes('imp_2'));
+    assert.ok(!actualAll.includes('orphan_1'));
+    assert.ok(!actualAll.includes('h24_started'));
+    assert.ok(!actualAll.includes('h24_manual'));
+    assert.ok(actualAll.includes('imm_played'));
+    assert.ok(actualAll.includes('h24_old_played'));
+    assert.ok(actualAll.includes('h24_auto_trim'));
+    assert.ok(actualAll.includes('g_played_8d'));
+    assert.ok(actualAll.includes('g_u3'));
+    assert.ok(actualAll.includes('d30_old'));
+    assert.ok(actualAll.includes('nev_3_played'));
+    assert.ok(actualAll.includes('nev_4_auto'));
+
+    // Every single-podcast subset matches legacy plan identically
+    for (const pod of podcasts) {
+      assert.deepEqual(
+        planLibraryRetentionCleanup({
+          podcasts: [pod],
+          episodes,
+          settings,
+          currentlyPlayingEpisodeId: 'imm_playing',
+          nowMs: NOW,
+        }),
+        legacyPlan([pod], 'imm_playing'),
+        `single-show subset ${pod.id}`
+      );
+    }
+
+    // Multi-show subset matches legacy plan identically
+    const subset = [pod24hKeep1, pod30dAllUnplayed, podImported];
+    assert.deepEqual(
+      planLibraryRetentionCleanup({
+        podcasts: subset,
+        episodes,
+        settings,
+        currentlyPlayingEpisodeId: null,
+        nowMs: NOW,
+      }),
+      legacyPlan(subset, null)
+    );
+  });
+
+  it('store runRetentionCleanupAll runs single-pass and 304 Not Modified preserves scoped retention cleanup (F7)', () => {
+    const storeSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../../src/store/usePineStore.ts'),
+      'utf8'
+    );
+    const cleanupAllIdx = storeSrc.indexOf('runRetentionCleanupAll: async () => {');
+    assert.ok(cleanupAllIdx > 0);
+    const cleanupAllBody = storeSrc.slice(cleanupAllIdx, cleanupAllIdx + 1600);
+    assert.equal(
+      cleanupAllBody.includes('runRetentionCleanupForPodcast'),
+      false,
+      'runRetentionCleanupAll must use single-pass planRetentionCleanup instead of looping per show'
+    );
+    assert.ok(cleanupAllBody.includes('planRetentionCleanup('));
+
+    const notModIdx = storeSrc.indexOf('if (res.notModified || !res.parsed) {');
+    assert.ok(notModIdx > 0);
+    const notModEnd = storeSrc.indexOf('return { newCount: 0 };\n          }', notModIdx);
+    assert.ok(notModEnd > notModIdx);
+    const notModBody = storeSrc.slice(notModIdx, notModEnd);
+    assert.equal(
+      notModBody.includes('runRetentionCleanupForPodcast(podcastId)'),
+      true,
+      '304 Not Modified branch must run scoped retention cleanup for time-based deletions'
+    );
+  });
+});
+
+describe('buildStableQueueEntries (stable Queue FlatList keys)', () => {
+  it('uses episodeId as key for unique items and keeps later keys stable after an earlier removal', () => {
+    const before = buildStableQueueEntries(['ep1', 'ep2', 'ep3', 'ep4']);
+    assert.deepEqual(
+      before.map((e) => e.key),
+      ['ep1', 'ep2', 'ep3', 'ep4']
+    );
+    const after = buildStableQueueEntries(['ep2', 'ep3', 'ep4']);
+    assert.deepEqual(
+      after.map((e) => e.key),
+      ['ep2', 'ep3', 'ep4']
+    );
+  });
+
+  it('disambiguates duplicate episode IDs per-ID without shifting unrelated rows', () => {
+    const entries = buildStableQueueEntries(['ep1', 'ep2', 'ep1', 'ep3', 'ep1']);
+    assert.deepEqual(
+      entries.map((e) => e.key),
+      ['ep1', 'ep2', 'ep1#2', 'ep3', 'ep1#3']
+    );
+    const afterRemovingEp2 = buildStableQueueEntries(['ep1', 'ep1', 'ep3', 'ep1']);
+    assert.deepEqual(
+      afterRemovingEp2.map((e) => e.key),
+      ['ep1', 'ep1#2', 'ep3', 'ep1#3']
+    );
   });
 });
 

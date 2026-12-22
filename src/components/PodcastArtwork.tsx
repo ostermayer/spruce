@@ -5,20 +5,12 @@ import { Ionicons } from '@expo/vector-icons';
 import { PineLogo } from './PineLogo';
 import { PineTheme } from '../theme/theme';
 import { usePineStore } from '../store/usePineStore';
-import { secureImageUrl } from '../engine/utils/artwork';
+import { ArtworkReloadTracker, secureImageUrl } from '../engine/utils/artwork';
 
-// Tracks which URLs have already executed a single `cache: 'reload'` pass for a given
-// `artworkCacheEpoch` so refreshing artwork busts iOS NSURLCache ONCE per image without
-// permanently disabling image caching during subsequent FlatList scrolling.
-const reloadedEpochByUrl = new Map<string, number>();
-const MAX_TRACKED_URLS = 500;
-
-function markUrlReloadedForEpoch(url: string, epoch: number): void {
-  if (reloadedEpochByUrl.size >= MAX_TRACKED_URLS) {
-    reloadedEpochByUrl.clear();
-  }
-  reloadedEpochByUrl.set(url, epoch);
-}
+// Tracks which URLs have already executed a single `cache: 'reload'` pass for the current
+// `artworkCacheEpoch` using an epoch-scoped bounded FIFO set (4,000 URLs) so refreshing
+// artwork busts iOS NSURLCache ONCE per image without wiping mid-scroll and looping refetches.
+const reloadedArtworkTracker = new ArtworkReloadTracker();
 
 interface PodcastArtworkProps {
   uri?: string;
@@ -72,7 +64,7 @@ export const PodcastArtwork = React.memo(function PodcastArtwork({
 
   const shouldBypassCacheOnce = useMemo(() => {
     if (!effectiveUri || artworkCacheEpoch <= 0) return false;
-    return reloadedEpochByUrl.get(effectiveUri) !== artworkCacheEpoch;
+    return !reloadedArtworkTracker.hasReloaded(effectiveUri, artworkCacheEpoch);
   }, [effectiveUri, artworkCacheEpoch]);
 
   const imageSource = useMemo(
@@ -113,7 +105,7 @@ export const PodcastArtwork = React.memo(function PodcastArtwork({
           style={imageStyle}
           onLoad={() => {
             if (artworkCacheEpoch > 0) {
-              markUrlReloadedForEpoch(effectiveUri, artworkCacheEpoch);
+              reloadedArtworkTracker.markReloaded(effectiveUri, artworkCacheEpoch);
             }
           }}
           onError={() => {

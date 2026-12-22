@@ -40,6 +40,10 @@ export class AdTimeRetries {
     return this.dueAtMs.has(episodeKey) || this.parked.has(episodeKey);
   }
 
+  hasPending(): boolean {
+    return this.dueAtMs.size > 0 || this.parked.size > 0;
+  }
+
   /** Runs the retries that are due. Android runs no JS timers in the background; status ticks still come. */
   pump(): void {
     if (this.running || this.nextDue() === null) return;

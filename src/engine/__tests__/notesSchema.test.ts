@@ -134,7 +134,7 @@ describe('Notes database: schema and migrations', () => {
     const db = nodeNotesDatabase(raw);
     await migrateNotesDatabase(db);
     assert.equal(await notesSchemaVersion(db), NOTES_SCHEMA_VERSION);
-    assert.equal(NOTES_SCHEMA_VERSION, 12);
+    assert.equal(NOTES_SCHEMA_VERSION, 13);
     assert.ok(columnsOf(raw).includes('private_source_hash'));
     const adCols = (raw.prepare('PRAGMA table_info(ad_timestamps_cache)').all() as { name: string }[]).map((c) => c.name);
     assert.ok(adCols.includes('duration_sec'));
@@ -282,7 +282,7 @@ describe('Notes database: schema and migrations', () => {
       PRAGMA user_version = 11;
     `);
     await migrateNotesDatabase(db);
-    assert.equal(await notesSchemaVersion(db), 12);
+    assert.equal(await notesSchemaVersion(db), NOTES_SCHEMA_VERSION);
     const v1Rows = raw.prepare('SELECT episode_key, anchors_id, status FROM dai_alignments').all() as {
       episode_key: string;
       anchors_id: string;
@@ -300,7 +300,7 @@ describe('Notes database: schema and migrations', () => {
     // Idempotent if version 11 runs again after the table already exists.
     raw.exec('PRAGMA user_version = 11;');
     await migrateNotesDatabase(db);
-    assert.equal(await notesSchemaVersion(db), 12);
+    assert.equal(await notesSchemaVersion(db), NOTES_SCHEMA_VERSION);
     assert.equal((raw.prepare('SELECT COUNT(*) AS n FROM dai_alignments').get() as { n: number }).n, 1);
   });
 
@@ -652,5 +652,58 @@ describe('1.0.3 review: ad times keep the length of their own cut (Astra F12, F1
       .prepare('UPDATE episode_notes SET ad_segments_json = ?, updated_at = ? WHERE id = ?')
       .run(LATER_CUT_ADS, 1_700_000_900_000, KEY(9));
     assert.equal((await selectNote(db, KEY(9)))?.possibleAdSegments, undefined);
+  });
+
+  it('schema step 13 adds idx_episode_notes_episode_id and widens idx_episode_notes_listened for both fresh and upgraded DBs', async () => {
+    const checkIndexesAndPlans = (raw: DatabaseSync) => {
+      const idxNames = (
+        raw.prepare("SELECT name FROM sqlite_master WHERE type = 'index'").all() as { name: string }[]
+      ).map((r) => r.name);
+      assert.ok(idxNames.includes('idx_episode_notes_episode_id'));
+      assert.ok(idxNames.includes('idx_episode_notes_listened'));
+
+      const listenedCols = (
+        raw.prepare('PRAGMA index_info(idx_episode_notes_listened)').all() as { name: string }[]
+      ).map((c) => c.name);
+      assert.deepEqual(listenedCols, ['listened_at', 'published_at', 'created_at']);
+
+      const plan = (sql: string) =>
+        (raw.prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as { detail: string }[])
+          .map((r) => r.detail)
+          .join(' | ');
+      const selectNotePlan = plan(
+        'SELECT * FROM episode_notes WHERE id = ? OR episode_key = ? OR episode_id = ? LIMIT 1'
+      );
+      assert.doesNotMatch(selectNotePlan, /\bSCAN episode_notes\b/);
+      assert.match(selectNotePlan, /idx_episode_notes_episode_id/);
+
+      const selectAllPlan = plan(
+        'SELECT * FROM episode_notes ORDER BY listened_at DESC, published_at DESC, created_at DESC'
+      );
+      assert.match(selectAllPlan, /idx_episode_notes_listened/);
+      assert.doesNotMatch(selectAllPlan, /TEMP B-TREE/);
+    };
+
+    // Fresh database
+    const fresh = new DatabaseSync(':memory:');
+    await migrateNotesDatabase(nodeNotesDatabase(fresh));
+    assert.equal(await notesSchemaVersion(nodeNotesDatabase(fresh)), 13);
+    checkIndexesAndPlans(fresh);
+
+    // Upgrade from v12 with old 2-column idx_episode_notes_listened and no episode_id index
+    const upgraded = new DatabaseSync(':memory:');
+    const db = nodeNotesDatabase(upgraded);
+    await migrateNotesDatabase(db);
+    await upsertNoteRow(db, fullNote());
+    upgraded.exec(`
+      DROP INDEX IF EXISTS idx_episode_notes_episode_id;
+      DROP INDEX IF EXISTS idx_episode_notes_listened;
+      CREATE INDEX idx_episode_notes_listened ON episode_notes(listened_at DESC, published_at DESC);
+      PRAGMA user_version = 12;
+    `);
+    await migrateNotesDatabase(db);
+    assert.equal(await notesSchemaVersion(db), 13);
+    checkIndexesAndPlans(upgraded);
+    assert.equal((await selectNote(db, KEY(9)))?.id, KEY(9));
   });
 });

@@ -2395,12 +2395,12 @@ interface PineDatabaseUnderTest {
   upsertPodcast: (p: Podcast) => Promise<void>;
   upsertEpisode: (episode: Episode) => Promise<void>;
   updateEpisodeChapters: (
-    id: string, chapters: Episode['chapters'], source: Episode['chaptersSource'], previous: Episode['chapters']
+    id: string, chapters: Episode['chapters'], source: Episode['chaptersSource'], previous: Episode['chapters'], requestedUrl?: string
   ) => Promise<void>;
   upsertEpisodesBatch: (eps: Episode[], options?: { firstStoreOf?: string }) => Promise<void>;
   upsertRefreshedEpisodesBatch: (
     eps: Episode[],
-    options?: { firstStoreOf?: string }
+    options?: { firstStoreOf?: string; keepDownloadStateIds?: ReadonlySet<string>; playingEpisodeId?: string }
   ) => Promise<void>;
   updateEpisodeUserStatesBatch: (eps: Episode[]) => Promise<void>;
   markEpisodeListenerTouched: (id: string, at: number) => Promise<void>;
@@ -2830,7 +2830,14 @@ describe('Android notification-only cold check', () => {
       assert.equal(f.requests.length, 0);
       assert.equal(f.writes.length, 0);
       await openPineDatabase(f.sqlite).loadAll();
+      assert.equal(userVersion(f.sqlite), 12);
+      // A v11 (pre-index-migration) DB is also deferred until UI migrates it to v12.
+      f.sqlite.exec('PRAGMA user_version = 11');
+      await f.run();
       assert.equal(userVersion(f.sqlite), 11);
+      assert.equal(f.requests.length, 0);
+      await openPineDatabase(f.sqlite).loadAll();
+      assert.equal(userVersion(f.sqlite), 12);
       f.sqlite.exec('DROP TABLE cold_refresh');
       await f.run();
       assert.equal(f.sent.length, 1);
@@ -3215,7 +3222,7 @@ describe('Android notification-only cold check', () => {
   });
 });
 
-/** The v5 layout: rows are written, then the additions from v6 through v11 are taken away again. */
+/** The v5 layout: rows are written, then the additions from v6 through v12 are taken away again. */
 async function createV5Database(
   sqlite: DatabaseSync,
   seed: (db: PineDatabaseUnderTest) => Promise<void>
@@ -3238,8 +3245,35 @@ async function createV5Database(
 const userVersion = (sqlite: DatabaseSync) =>
   Number((sqlite.prepare('PRAGMA user_version').get() as { user_version: number }).user_version);
 
-describe('Schema v6–v11: queue touch, peer subscribe time, content links, cold alerts and chapter sources', () => {
-  it('a v5 database upgrades in place, keeping every row', async () => {
+describe('Schema v6–v12: queue touch, peer subscribe time, content links, cold alerts, chapter sources, hidden shows, and indexes', () => {
+  it('a fresh database starts at v12 with not_subscribed and all perf indexes', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    try {
+      await openPineDatabase(sqlite).loadAll();
+      assert.equal(userVersion(sqlite), 12);
+      const podCols = (
+        sqlite.prepare('PRAGMA table_info(podcasts)').all() as { name: string }[]
+      ).map((c) => c.name);
+      assert.ok(podCols.includes('not_subscribed'));
+      const podPubCols = (
+        sqlite.prepare('PRAGMA index_info(idx_episodes_podcast_pub)').all() as { name: string }[]
+      ).map((c) => c.name);
+      assert.deepEqual(podPubCols, ['podcast_id', 'pub_date', 'added_at']);
+      const indexNames = (
+        sqlite
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+          .all() as { name: string }[]
+      ).map((r) => r.name);
+      assert.ok(indexNames.includes('idx_episodes_pub_added'));
+      assert.ok(indexNames.includes('idx_pending_episode_states_feed_url'));
+      assert.ok(indexNames.includes('idx_sync_actions_synced_ts'));
+      assert.ok(indexNames.includes('idx_diagnostic_logs_ts'));
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('a v5 database upgrades in place to v12, keeping every row', async () => {
     const sqlite = new DatabaseSync(':memory:');
     try {
       await createV5Database(sqlite, async (v5) => {
@@ -3247,9 +3281,10 @@ describe('Schema v6–v11: queue touch, peer subscribe time, content links, cold
         await v5.upsertEpisodesBatch([makeEpisode({ isStarred: true, updatedAt: T0 + 5 })]);
       });
       const loaded = await openPineDatabase(sqlite).loadAll();
-      assert.equal(userVersion(sqlite), 11);
+      assert.equal(userVersion(sqlite), 12);
       assert.equal(loaded.podcasts[0].subscribedAt, T0);
       assert.equal(loaded.podcasts[0].peerSubscribedAt, undefined);
+      assert.equal(loaded.podcasts[0].notSubscribed, undefined);
       // A row from an older build is not marked, so it refreshes normally.
       assert.equal(loaded.podcasts[0].awaitingFirstEpisodes, undefined);
       assert.equal(loaded.episodes[0].isStarred, true);
@@ -3268,10 +3303,322 @@ describe('Schema v6–v11: queue touch, peer subscribe time, content links, cold
       await openPineDatabase(sqlite).loadAll();
       sqlite.exec('PRAGMA user_version = 5;');
       await openPineDatabase(sqlite).loadAll();
-      assert.equal(userVersion(sqlite), 11);
+      assert.equal(userVersion(sqlite), 12);
     } finally {
       sqlite.close();
     }
+  });
+
+  it('v10 -> v12 migration adds not_subscribed, adds missing indexes, widens idx_episodes_podcast_pub, and mapEpisodeRow fast-paths empty JSON arrays', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    try {
+      const db = openPineDatabase(sqlite);
+      await db.loadAll();
+      await db.upsertPodcast(makePodcast());
+      await db.upsertEpisodesBatch([
+        makeEpisode({ id: 'ep_empty', chapters: [], bookmarks: [] }),
+        makeEpisode({
+          id: 'ep_rich',
+          chapters: [{ id: 'ch_1', startMs: 0, title: 'Intro' }],
+          bookmarks: [{ id: 'bm_1', episodeId: 'ep_rich', positionMs: 5000, note: 'Note', createdAt: T0 }],
+        }),
+      ]);
+
+      // Simulate an existing v10 database (no not_subscribed, old 2-column idx_episodes_podcast_pub, no v12 indexes)
+      sqlite.exec(`
+        ALTER TABLE podcasts DROP COLUMN not_subscribed;
+        DROP INDEX IF EXISTS idx_episodes_podcast_pub;
+        DROP INDEX IF EXISTS idx_episodes_pub_added;
+        DROP INDEX IF EXISTS idx_pending_episode_states_feed_url;
+        DROP INDEX IF EXISTS idx_sync_actions_synced_ts;
+        DROP INDEX IF EXISTS idx_diagnostic_logs_ts;
+        CREATE INDEX idx_episodes_podcast_pub ON episodes(podcast_id, pub_date DESC);
+        PRAGMA user_version = 10;
+      `);
+
+      // Re-open to trigger v10 -> v11 -> v12 migration
+      const upgraded = await openPineDatabase(sqlite).loadAll();
+      assert.equal(userVersion(sqlite), 12);
+      const podCols = (
+        sqlite.prepare('PRAGMA table_info(podcasts)').all() as { name: string }[]
+      ).map((c) => c.name);
+      assert.ok(podCols.includes('not_subscribed'));
+      assert.equal(upgraded.podcasts[0].notSubscribed, undefined);
+
+      const indexNames = (
+        sqlite
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+          .all() as { name: string }[]
+      ).map((r) => r.name);
+      assert.ok(indexNames.includes('idx_episodes_podcast_pub'));
+      assert.ok(indexNames.includes('idx_episodes_pub_added'));
+      assert.ok(indexNames.includes('idx_pending_episode_states_feed_url'));
+      assert.ok(indexNames.includes('idx_sync_actions_synced_ts'));
+      assert.ok(indexNames.includes('idx_diagnostic_logs_ts'));
+
+      const podPubCols = (
+        sqlite.prepare('PRAGMA index_info(idx_episodes_podcast_pub)').all() as { name: string }[]
+      ).map((c) => c.name);
+      assert.deepEqual(podPubCols, ['podcast_id', 'pub_date', 'added_at']);
+
+      const plan = (sql: string) =>
+        (sqlite.prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as { detail: string }[])
+          .map((r) => r.detail)
+          .join(' | ');
+      assert.match(
+        plan('SELECT * FROM episodes ORDER BY pub_date DESC, added_at DESC'),
+        /idx_episodes_pub_added/
+      );
+      assert.match(
+        plan('SELECT id, guid, media_url FROM episodes WHERE podcast_id = ? ORDER BY pub_date DESC, added_at DESC'),
+        /idx_episodes_podcast_pub/
+      );
+      assert.match(
+        plan('SELECT 1 FROM pending_episode_states WHERE feed_url = ? LIMIT 1'),
+        /idx_pending_episode_states_feed_url/
+      );
+      assert.match(
+        plan('SELECT * FROM sync_actions WHERE synced = 0 ORDER BY timestamp ASC, rowid ASC'),
+        /idx_sync_actions_synced_ts/
+      );
+      assert.match(
+        plan('SELECT * FROM diagnostic_logs ORDER BY timestamp DESC LIMIT 200'),
+        /idx_diagnostic_logs_ts/
+      );
+
+      // Verify empty vs non-empty chapters/bookmarks load identically
+      const emptyEp = upgraded.episodes.find((e) => e.id === 'ep_empty')!;
+      const richEp = upgraded.episodes.find((e) => e.id === 'ep_rich')!;
+      assert.deepEqual(emptyEp.chapters, []);
+      assert.deepEqual(emptyEp.bookmarks, []);
+      assert.equal(richEp.chapters.length, 1);
+      assert.equal(richEp.chapters[0].title, 'Intro');
+      assert.equal(richEp.bookmarks.length, 1);
+      assert.equal(richEp.bookmarks[0].note, 'Note');
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('v11 -> v12 migration preserves not_subscribed rows and builds widened + new indexes', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    try {
+      const db = openPineDatabase(sqlite);
+      await db.loadAll();
+      await db.upsertPodcast(makePodcast({ id: 'pod_hidden', feedUrl: 'https://hidden.example/rss', notSubscribed: true }));
+      await db.upsertPodcast(makePodcast({ id: 'pod_sub', feedUrl: 'https://sub.example/rss' }));
+
+      // Simulate a main v11 install that already has podcasts.not_subscribed but old 2-col index and no v12 indexes
+      sqlite.exec(`
+        DROP INDEX IF EXISTS idx_episodes_podcast_pub;
+        DROP INDEX IF EXISTS idx_episodes_pub_added;
+        DROP INDEX IF EXISTS idx_pending_episode_states_feed_url;
+        DROP INDEX IF EXISTS idx_sync_actions_synced_ts;
+        DROP INDEX IF EXISTS idx_diagnostic_logs_ts;
+        CREATE INDEX idx_episodes_podcast_pub ON episodes(podcast_id, pub_date DESC);
+        PRAGMA user_version = 11;
+      `);
+
+      const upgraded = await openPineDatabase(sqlite).loadAll();
+      assert.equal(userVersion(sqlite), 12);
+      assert.equal(upgraded.podcasts.find((p) => p.id === 'pod_hidden')?.notSubscribed, true);
+      assert.equal(upgraded.podcasts.find((p) => p.id === 'pod_sub')?.notSubscribed, undefined);
+
+      const podPubCols = (
+        sqlite.prepare('PRAGMA index_info(idx_episodes_podcast_pub)').all() as { name: string }[]
+      ).map((c) => c.name);
+      assert.deepEqual(podPubCols, ['podcast_id', 'pub_date', 'added_at']);
+
+      const indexNames = (
+        sqlite
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+          .all() as { name: string }[]
+      ).map((r) => r.name);
+      assert.ok(indexNames.includes('idx_episodes_pub_added'));
+      assert.ok(indexNames.includes('idx_pending_episode_states_feed_url'));
+      assert.ok(indexNames.includes('idx_sync_actions_synced_ts'));
+      assert.ok(indexNames.includes('idx_diagnostic_logs_ts'));
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  for (const id of ['psc_0_0', 'note_0_0']) {
+    it('clears dropped publisher chapters in SQLite and memory for ' + id, async () => {
+      const sqlite = new DatabaseSync(':memory:');
+      try {
+        const db = openPineDatabase(sqlite);
+        await db.upsertPodcast(makePodcast());
+        const saved = makeEpisode({ chapters: [{ id, title: 'Old', startMs: 0 }] });
+        const fresh = makeEpisode();
+        await db.upsertEpisode(saved);
+        await db.upsertRefreshedEpisodesBatch([fresh]);
+        assert.deepEqual((await db.loadAll()).episodes[0].chapters, []);
+        assert.deepEqual(refreshedFeedFields(saved, fresh).chapters, []);
+        await db.upsertRefreshedEpisodesBatch([saved]);
+        assert.deepEqual((await db.loadAll()).episodes[0].chapters, saved.chapters);
+      } finally { sqlite.close(); }
+    });
+  }
+
+  it('chapter final – a late response to A cannot mark replacement URL B current on disk', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    try {
+      const db = openPineDatabase(sqlite);
+      await db.upsertPodcast(makePodcast());
+      const a = makeEpisode({ chaptersUrl: 'https://example.org/a' });
+      const b = { ...a, chaptersUrl: 'https://example.org/b' };
+      await db.upsertEpisode(a);
+      await db.upsertRefreshedEpisodesBatch([b]);
+      const list = [{ id: 'p20_0', title: 'Offline copy', startMs: 0 }];
+      await db.updateEpisodeChapters(a.id, list, { kind: 'json' }, [], a.chaptersUrl);
+      const stored = (await db.loadAll()).episodes[0];
+      assert.deepEqual(stored.chapters, list);
+      assert.deepEqual(stored.chaptersSource, { kind: 'json', needsRefresh: true });
+    } finally { sqlite.close(); }
+  });
+
+  it('chapter final – a rotating enclosure token keeps the recording duration and timestamps', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    try {
+      const db = openPineDatabase(sqlite);
+      await db.upsertPodcast(makePodcast());
+      const ep = makeEpisode({ mediaUrl: 'https://cdn.example.org/a.mp3?t=1', durationMs: 3600000,
+        description: '00:00 Intro\n10:00 Interview', downloadStatus: 'downloaded', localFileUri: 'file:///local.mp3' });
+      const next = { ...ep, mediaUrl: 'https://cdn.example.org/a.mp3?t=2', durationMs: 300000 };
+      await db.upsertEpisode(ep);
+      await db.upsertRefreshedEpisodesBatch([next], { keepDownloadStateIds: new Set([ep.id]) });
+      for (const saved of [(await db.loadAll()).episodes[0], refreshedFeedFields(ep, next)]) {
+        assert.deepEqual(saved.chapters.map(c => c.title), ['Intro', 'Interview']);
+        assert.equal(saved.durationMs, 3600000);
+      }
+    } finally { sqlite.close(); }
+  });
+
+  it('chapter final – a shorter stored duration never truncates a valid new list', () => {
+    const incoming = makeEpisode({ durationMs: 3600000,
+      description: '00:00 Intro\n01:00 Sponsor\n10:00 Interview',
+      chapters: [0, 60000, 600000].map((startMs, i) => ({ id: 'note_' + i, startMs, title: 'Part' })) });
+    assert.equal(refreshedFeedFields({ ...incoming, durationMs: 300000 }, incoming).chapters.length, 3);
+  });
+
+  it('chapter review uses the retained duration for unchanged show-notes timestamps', async () => {
+    const parse = (seconds: number) => parsePodcastFeedXml(
+      '<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"><channel><title>Show</title>' +
+      '<item><guid>one</guid><title>One</title><description>00:00 Intro\n10:00 Interview</description>' +
+      '<itunes:duration>' + seconds + '</itunes:duration><enclosure url="https://example.org/x.mp3" type="audio/mpeg"/>' +
+      '</item></channel></rss>', FEED);
+    const old = parse(3600);
+    const saved = old.episodes[0];
+    const incoming = parse(300).episodes[0];
+    assert.equal(saved.chapters.length, 2);
+    assert.equal(incoming.chapters.length, 0);
+    const sqlite = new DatabaseSync(':memory:');
+    try {
+      const db = openPineDatabase(sqlite);
+      await db.upsertPodcast(old.podcast);
+      await db.upsertEpisode(saved);
+      await db.upsertRefreshedEpisodesBatch([incoming]);
+      assert.deepEqual((await db.loadAll()).episodes[0].chapters, saved.chapters);
+      assert.deepEqual(refreshedFeedFields(saved, incoming).chapters, saved.chapters);
+      await db.upsertRefreshedEpisodesBatch([{ ...incoming, description: 'No times now' }]);
+      assert.deepEqual((await db.loadAll()).episodes[0].chapters, []);
+    } finally { sqlite.close(); }
+  });
+
+  it('chapter review keeps and tags untagged JSON chapters across URL rotations', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    try {
+      const db = openPineDatabase(sqlite);
+      await db.upsertPodcast(makePodcast());
+      const saved = makeEpisode({
+        chaptersUrl: 'https://example.org/chapters.json',
+        chapters: [{ id: 'p20_1_0', title: 'Legacy', startMs: 0 }],
+      });
+      await db.upsertEpisode(saved);
+      for (const chaptersUrl of ['https://example.org/chapters.json?token=new', 'https://cdn.example/other', undefined]) {
+        const fresh = makeEpisode({ chaptersUrl });
+        const expected = saved.chapters;
+        await db.upsertRefreshedEpisodesBatch([fresh]);
+        assert.deepEqual((await db.loadAll()).episodes[0].chapters, expected);
+        assert.deepEqual(refreshedFeedFields(saved, fresh).chapters, expected);
+        assert.equal((await db.loadAll()).episodes[0].chaptersSource?.kind, 'json');
+        assert.equal(refreshedFeedFields(saved, fresh).chaptersSource?.kind, 'json');
+      }
+    } finally { sqlite.close(); }
+  });
+
+  it('retains fetched JSON chapters through a refresh and gives a new inline list ownership', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    try {
+      const db = openPineDatabase(sqlite);
+      await db.upsertPodcast(makePodcast());
+      const ep = makeEpisode();
+      const chapters = [{ id: 'p20_0_0', title: 'External', startMs: 0 }];
+      const source = { kind: 'json' } as const;
+      await db.upsertEpisode(ep);
+      await db.updateEpisodeChapters(ep.id, chapters, source, []);
+      await db.upsertRefreshedEpisodesBatch([{ ...ep, title: 'New' }]);
+      const saved = (await db.loadAll()).episodes[0];
+      assert.deepEqual(saved.chapters, chapters);
+      assert.deepEqual(saved.chaptersSource, source);
+      assert.deepEqual(refreshedFeedFields(saved, ep).chapters, chapters);
+      await db.upsertRefreshedEpisodesBatch([{ ...ep, chapters: [{ ...chapters[0], id: 'psc_0_0' }] }]);
+      assert.equal((await db.loadAll()).episodes[0].chaptersSource, undefined);
+      await db.upsertRefreshedEpisodesBatch([ep]);
+      assert.deepEqual((await db.loadAll()).episodes[0].chapters, []);
+    } finally { sqlite.close(); }
+  });
+
+  it('chapter cutoff keeps a longer playing duration in SQLite before the next position write', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    try {
+      const db = openPineDatabase(sqlite);
+      await db.upsertPodcast(makePodcast());
+      const old = makeEpisode({ durationMs: 300000 });
+      await db.upsertEpisode(old);
+      await db.upsertRefreshedEpisodesBatch([{ ...old, durationMs: 3600000 }], { playingEpisodeId: old.id });
+      assert.equal((await db.loadAll()).episodes[0].durationMs, 3600000);
+    } finally { sqlite.close(); }
+  });
+
+  for (const single of [true, false]) {
+    it('chapter cutoff keeps the source paired with the list on ' + (single ? 'single' : 'batch') + ' conflict', async () => {
+      const sqlite = new DatabaseSync(':memory:');
+      try {
+        const db = openPineDatabase(sqlite);
+        await db.upsertPodcast(makePodcast());
+        const save = (ep: Episode) => single ? db.upsertEpisode(ep) : db.upsertEpisodesBatch([ep]);
+        const source = async () => (await db.loadAll()).episodes[0].chaptersSource;
+        await save(makeEpisode());
+        const ep = makeEpisode({ chapters: [{ id: 'id3:chp', title: 'First', startMs: 0 }],
+          chaptersSource: { kind: 'file', uri: 'file:///chapter.mp3', sizeBytes: 42, partial: true } });
+        await save(ep);
+        assert.deepEqual(await source(), ep.chaptersSource);
+        await save({ ...ep, chaptersSource: undefined });
+        assert.deepEqual(await source(), ep.chaptersSource);
+        const fresh = { ...ep, chaptersSource: { kind: 'json' as const, needsRefresh: true as const } };
+        await save(fresh);
+        assert.deepEqual(await source(), fresh.chaptersSource);
+        await save(makeEpisode());
+        assert.deepEqual(await source(), fresh.chaptersSource);
+        await save(makeEpisode({ chapters: [{ id: 'note_1', title: 'Feed', startMs: 0 }] }));
+        assert.equal(await source(), undefined);
+      } finally { sqlite.close(); }
+    });
+  }
+
+  it('keeps the chapter source on the first full insert and across an empty refresh', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    try {
+      const db = openPineDatabase(sqlite);
+      await db.upsertPodcast(makePodcast());
+      const ep = makeEpisode({ chapters: [{ id: 'id3:1', startMs: 0, title: 'Embedded' }],
+        chaptersSource: { kind: 'file', uri: 'file:///chapter.mp3', sizeBytes: 42 } });
+      await db.upsertEpisodesBatch([ep]);
+      await db.upsertRefreshedEpisodesBatch([makeEpisode({ title: 'Edited' })]);
+      assert.deepEqual((await db.loadAll()).episodes[0].chaptersSource, ep.chaptersSource);
+    } finally { sqlite.close(); }
   });
 
   it('keeps embedded chapters through empty single, batch and refresh writes and prefers feed chapters', async () => {
@@ -3642,14 +3989,14 @@ describe('Battery audit: PearSyncClient suspend/resume/terminate & shared Downlo
     const repoRoot = path.resolve(__dirname, '../../..');
     const storeSrc = fs.readFileSync(path.join(repoRoot, 'src/store/usePineStore.ts'), 'utf8');
 
-    // GLM L-3: setSleepTimer resets both chapterSleepArmed and lastChapterIdxForSleep
+    // GLM L-3: setSleepTimer resets both chapterSleepArmed and chapterSleepBoundaryMs
     const sleepTimerStart = storeSrc.indexOf('setSleepTimer: (mode) => {');
     assert.ok(sleepTimerStart !== -1, 'setSleepTimer must exist in usePineStore.ts');
     const sleepTimerSlice = storeSrc.slice(sleepTimerStart, sleepTimerStart + 700);
     assert.ok(sleepTimerSlice.includes('chapterSleepArmed = false;'), 'setSleepTimer resets chapterSleepArmed');
     assert.ok(
-      sleepTimerSlice.includes('lastChapterIdxForSleep = -1;'),
-      'setSleepTimer resets lastChapterIdxForSleep'
+      sleepTimerSlice.includes('chapterSleepBoundaryMs = undefined;'),
+      'setSleepTimer resets chapterSleepBoundaryMs'
     );
 
     // DeepSeek L2: trySwitchCurrentToLocalFile guards re-entrant loadAndPlay calls with localSwitchInFlight

@@ -28,6 +28,7 @@ import {
 } from '../../models/types';
 import { normalizeSmartSpeedLevel } from '../playback/smartSpeedProfiles';
 import { parseChapterSource } from '../parser/chapterSource';
+import { inlineChaptersForRefresh, refreshedDuration, retainedChapters } from '../parser/refreshedEpisode';
 import { parseStoredArchiveProgress, StoredArchiveProgress } from '../notes/archiveProgress';
 import type { DirectoryShowIdentity } from '../discovery/showIdentity';
 import { readSavedIdentitiesJson } from '../discovery/savedShowIdentities';
@@ -44,20 +45,28 @@ import { PendingEpisodeState, prunePendingStates } from '../sync/pendingEpisodeS
 import {
   parseStoredShowVideoOffsets,
   parseStoredVideoAlignCache,
+  parseStoredVideoShowMisses,
   pruneVideoAlignCache,
+  pruneVideoShowMisses,
   ShowVideoOffsetsMap,
   VideoAlignCacheMap,
+  VideoShowMissMap,
 } from '../playback/videoAlignClient';
 import { generateUid, normalizeFeedUrl } from '../utils/formatters';
 
 const DB_NAME = 'pine_podcasts.db';
 /**
- * An empty feed list keeps the saved chapters and their source. A write that replaces them
- * says nothing of where the new ones came from, so the old source goes with them.
+ * An empty list keeps both fields. A replacement carries its own source. An identical
+ * list can update its source without losing it on a metadata-only write.
  */
 const KEEP_CHAPTERS = `chapters_json = CASE WHEN excluded.chapters_json != '[]' THEN excluded.chapters_json ELSE episodes.chapters_json END,
-          chapters_source_json = CASE WHEN excluded.chapters_json IN ('[]', episodes.chapters_json) THEN episodes.chapters_source_json END,`;
-const SCHEMA_VERSION = 11;
+          chapters_source_json = CASE
+            WHEN excluded.chapters_json = '[]' THEN episodes.chapters_source_json
+            WHEN excluded.chapters_json = episodes.chapters_json THEN COALESCE(excluded.chapters_source_json, episodes.chapters_source_json)
+            ELSE excluded.chapters_source_json END,`;
+const SCHEMA_VERSION = 12;
+const EMPTY_CHAPTERS: readonly Chapter[] = Object.freeze([]);
+const EMPTY_BOOKMARKS: readonly EpisodeBookmark[] = Object.freeze([]);
 /** Ends a show's wait for its first episodes; runs in the write that stores them. */
 const CLEAR_AWAITING_FIRST_EPISODES =
   'UPDATE podcasts SET awaiting_first_episodes = 0 WHERE id = ?';
@@ -75,6 +84,7 @@ const SHOW_VIDEO_OFFSETS_KEY = 'video_show_offsets_v1';
 // v2: answers stored before the shared notes rule (2026-12-16) may name a show's promo.
 const VIDEO_ALIGN_CACHE_KEY = 'video_align_cache_v2';
 const LEGACY_VIDEO_ALIGN_CACHE_KEY = 'video_align_cache_v1';
+const VIDEO_SHOW_MISSES_KEY = 'video_show_miss_v1';
 /** The version of the YouTube terms the listener agreed to (`YoutubeNoticeCard`). */
 const YOUTUBE_NOTICE_KEY = 'youtube_notice_agreement';
 const LOG_PRUNE_BATCH_SIZE = 25;
@@ -202,7 +212,7 @@ async function runMigrations(db: SQLite.SQLiteDatabase): Promise<void> {
       );
 
       CREATE INDEX IF NOT EXISTS idx_episodes_podcast_pub
-        ON episodes(podcast_id, pub_date DESC);
+        ON episodes(podcast_id, pub_date DESC, added_at DESC);
 
       CREATE TABLE IF NOT EXISTS playlists (
         id TEXT PRIMARY KEY NOT NULL,
@@ -364,6 +374,27 @@ async function runMigrations(db: SQLite.SQLiteDatabase): Promise<void> {
     version = 11;
   }
 
+  if (version < 12) {
+    // v12: add missing indexes for startup loadAll sort, cold-refresh per-podcast episode order,
+    // pending episode state feed lookups, unsynced sync action scans, and diagnostic log pruning.
+    // Drop & rebuild idx_episodes_podcast_pub so v1..v11 databases widen it to include added_at DESC.
+    await db.execAsync(`
+      DROP INDEX IF EXISTS idx_episodes_podcast_pub;
+      CREATE INDEX IF NOT EXISTS idx_episodes_podcast_pub
+        ON episodes(podcast_id, pub_date DESC, added_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_episodes_pub_added
+        ON episodes(pub_date DESC, added_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_pending_episode_states_feed_url
+        ON pending_episode_states(feed_url);
+      CREATE INDEX IF NOT EXISTS idx_sync_actions_synced_ts
+        ON sync_actions(synced, timestamp ASC);
+      CREATE INDEX IF NOT EXISTS idx_diagnostic_logs_ts
+        ON diagnostic_logs(timestamp DESC);
+      PRAGMA user_version = 12;
+    `);
+    version = 12;
+  }
+
   // Recreate the optional cache even when the library is already current.
   if (version <= SCHEMA_VERSION) await db.execAsync(CREATE_COLD_REFRESH);
   if (version < SCHEMA_VERSION) {
@@ -478,7 +509,7 @@ interface RefreshedEpisodeSnapshotRow extends DownloadStateRow {
   pub_date: number;
   duration_ms: number;
   media_url: string;
-  media_type: string;
+  media_type: Episode['mediaType'];
   mime_type: string;
   file_size_bytes: number;
   alternate_media_url: string | null;
@@ -493,6 +524,7 @@ interface RefreshedEpisodeSnapshotRow extends DownloadStateRow {
   explicit: number;
   chapters_url: string | null;
   chapters_json: string;
+  chapters_source_json: string | null;
   transcript_url: string | null;
   transcript_type: string | null;
   value_json: string | null;
@@ -502,7 +534,7 @@ const REFRESHED_EPISODE_COMPARE_COLUMNS =
   `id, title, description, description_html, pub_date, duration_ms, media_url, media_type,
    mime_type, file_size_bytes, alternate_media_url, alternate_media_type, alternate_mime_type,
    content_links_json, artwork_url, link, season, episode_number, episode_type, explicit,
-   chapters_url, chapters_json, transcript_url, transcript_type, value_json, ${DOWNLOAD_STATE_COLUMNS}`;
+   chapters_url, chapters_json, chapters_source_json, transcript_url, transcript_type, value_json, ${DOWNLOAD_STATE_COLUMNS}`;
 
 /**
  * Returns true if any feed-owned column on `existing` would change under
@@ -512,7 +544,8 @@ export function hasRefreshedEpisodeMetadataChanged(
   existing: RefreshedEpisodeSnapshotRow,
   ep: Episode,
   chaptersJson: string,
-  valueJson: string | null
+  valueJson: string | null,
+  sourceJson: string | null
 ): boolean {
   const sameSource = existing.media_url === ep.mediaUrl && existing.media_type === ep.mediaType;
   if (!sameSource) return true;
@@ -527,7 +560,6 @@ export function hasRefreshedEpisodeMetadataChanged(
     ep.contentLinks && ep.contentLinks.length > 0 ? JSON.stringify(ep.contentLinks) : null;
   const nextArtwork =
     ep.artworkUrl && ep.artworkUrl.length > 0 ? ep.artworkUrl : existing.artwork_url;
-  const nextChaptersJson = chaptersJson !== '[]' ? chaptersJson : existing.chapters_json;
 
   return (
     existing.title !== ep.title ||
@@ -548,7 +580,8 @@ export function hasRefreshedEpisodeMetadataChanged(
     existing.episode_type !== (ep.episodeType ?? null) ||
     existing.explicit !== (ep.explicit ? 1 : 0) ||
     existing.chapters_url !== (ep.chaptersUrl ?? null) ||
-    existing.chapters_json !== nextChaptersJson ||
+    existing.chapters_json !== chaptersJson ||
+    (existing.chapters_source_json ?? null) !== sourceJson ||
     existing.transcript_url !== (ep.transcriptUrl ?? null) ||
     existing.transcript_type !== (ep.transcriptType ?? null) ||
     existing.value_json !== valueJson
@@ -720,14 +753,20 @@ function mapEpisodeRow(row: EpisodeRow): Episode {
     downloadedAt: row.downloaded_at ?? undefined,
     downloadError: row.download_error ?? undefined,
     chaptersUrl: row.chapters_url ?? undefined,
-    chapters: safeJsonParse(row.chapters_json, []),
+    chapters:
+      !row.chapters_json || row.chapters_json === '[]'
+        ? (EMPTY_CHAPTERS as Chapter[])
+        : safeJsonParse(row.chapters_json, EMPTY_CHAPTERS as Chapter[]),
     chaptersSource: parseChapterSource(row.chapters_source_json),
     transcriptUrl: row.transcript_url ?? undefined,
     transcriptType: row.transcript_type ?? undefined,
     valueBlock: row.value_json
       ? safeJsonParse<Episode['valueBlock']>(row.value_json, undefined)
       : undefined,
-    bookmarks: safeJsonParse(row.bookmarks_json, []),
+    bookmarks:
+      !row.bookmarks_json || row.bookmarks_json === '[]'
+        ? (EMPTY_BOOKMARKS as EpisodeBookmark[])
+        : safeJsonParse(row.bookmarks_json, EMPTY_BOOKMARKS as EpisodeBookmark[]),
     isArchived: Boolean(row.is_archived),
     updatedAt: row.updated_at,
     listenerTouchedAt: row.listener_touched_at || undefined,
@@ -952,7 +991,7 @@ async function recordSubscriptionDeltaIn(db: SQLite.SQLiteDatabase, delta: Pendi
 // A normal refresh compares before opening a transaction. Promotion already owns one.
 async function writeRefreshedEpisodes(
   db: SQLite.SQLiteDatabase, episodes: Episode[], keepIds: ReadonlySet<string> | undefined,
-  firstStoreOf?: string, inTransaction = false
+  firstStoreOf?: string, inTransaction = false, playingEpisodeId?: string
 ) {
   // Load existing feed-owned columns in one query per podcast so unchanged rows
   // skip SQLite writes (and WAL page dirties) completely.
@@ -969,20 +1008,42 @@ async function writeRefreshedEpisodes(
   const toWrite: {
     ep: Episode;
     chaptersJson: string;
+    sourceJson: string | null;
     valueJson: string | null;
     keptDownload: DownloadStateRow | null;
   }[] = [];
   for (const ep of episodes) {
-    const chaptersJson = JSON.stringify(ep.chapters);
-    const valueJson = ep.valueBlock ? JSON.stringify(ep.valueBlock) : null;
+    // Reads and writes run on the same serialized queue. Compare exactly what we
+    // will write, even when the only change is removal of the last inline chapter.
     const existing = existingById.get(ep.id);
-    if (existing && !hasRefreshedEpisodeMetadataChanged(existing, ep, chaptersJson, valueJson)) {
+    const duration = existing ? refreshedDuration({
+      mediaUrl: existing.media_url, mediaType: existing.media_type,
+      durationMs: ep.id === playingEpisodeId ? Math.max(ep.durationMs, existing.duration_ms) : existing.duration_ms,
+    }, ep) : ep.durationMs;
+    const inline = inlineChaptersForRefresh(ep, duration);
+    let chaptersJson = JSON.stringify(inline);
+    let sourceJson: string | null = null;
+    if (existing && !inline.length && existing.chapters_json !== '[]') {
+      const source = parseChapterSource(existing.chapters_source_json);
+      const keep = retainedChapters(
+        source, source ? undefined : safeJsonParse<Chapter[]>(existing.chapters_json, [])?.[0]?.id,
+        existing.chapters_url ?? undefined, ep.chaptersUrl
+      );
+      if (keep) {
+        chaptersJson = existing.chapters_json;
+        if (keep.chaptersSource) sourceJson = JSON.stringify(keep.chaptersSource);
+      }
+    }
+    const valueJson = ep.valueBlock ? JSON.stringify(ep.valueBlock) : null;
+    if (existing && duration === existing.duration_ms && !hasRefreshedEpisodeMetadataChanged(existing, ep, chaptersJson, valueJson, sourceJson)) {
       continue;
     }
     toWrite.push({
       ep: keepIds?.has(ep.id) && existing?.download_status === 'downloaded'
-        ? { ...ep, fileSizeBytes: existing.file_size_bytes } : ep,
+        ? { ...ep, durationMs: duration, fileSizeBytes: existing.file_size_bytes }
+        : duration === ep.durationMs ? ep : { ...ep, durationMs: duration },
       chaptersJson,
+      sourceJson,
       valueJson,
       keptDownload: keepIds?.has(ep.id) ? (existing ?? null) : null,
     });
@@ -995,7 +1056,7 @@ async function writeRefreshedEpisodes(
 
   const write = async (txn: SQLite.SQLiteDatabase) => {
     if (firstStoreOf) await txn.runAsync(CLEAR_AWAITING_FIRST_EPISODES, [firstStoreOf]);
-    for (const { ep, chaptersJson, valueJson, keptDownload } of toWrite) {
+    for (const { ep, chaptersJson, sourceJson, valueJson, keptDownload } of toWrite) {
       await txn.runAsync(
         `INSERT INTO episodes (
           id, podcast_id, guid, title, description, description_html, pub_date,
@@ -1005,18 +1066,14 @@ async function writeRefreshedEpisodes(
           is_played, played_at, is_starred, download_status, download_progress,
           downloaded_automatically, local_file_uri, downloaded_at, download_error,
           chapters_url, chapters_json, transcript_url, transcript_type, value_json,
-          bookmarks_json, is_archived, updated_at, added_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          bookmarks_json, is_archived, updated_at, added_at, chapters_source_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           title = excluded.title,
           description = excluded.description,
           description_html = excluded.description_html,
           pub_date = CASE WHEN excluded.pub_date > 0 THEN excluded.pub_date ELSE episodes.pub_date END,
-          duration_ms = CASE
-            WHEN episodes.duration_ms > 0 AND episodes.media_url = excluded.media_url AND episodes.media_type = excluded.media_type
-              THEN episodes.duration_ms
-            ELSE excluded.duration_ms
-          END,
+          duration_ms = excluded.duration_ms,
           media_url = excluded.media_url,
           media_type = excluded.media_type,
           mime_type = excluded.mime_type,
@@ -1038,7 +1095,8 @@ async function writeRefreshedEpisodes(
           downloaded_at = CASE WHEN episodes.media_url = excluded.media_url AND episodes.media_type = excluded.media_type THEN episodes.downloaded_at ELSE NULL END,
           download_error = CASE WHEN episodes.media_url = excluded.media_url AND episodes.media_type = excluded.media_type THEN episodes.download_error ELSE NULL END,
           chapters_url = excluded.chapters_url,
-          ${KEEP_CHAPTERS}
+          chapters_json = excluded.chapters_json,
+          chapters_source_json = excluded.chapters_source_json,
           transcript_url = excluded.transcript_url,
           transcript_type = excluded.transcript_type,
           value_json = excluded.value_json`,
@@ -1086,6 +1144,7 @@ async function writeRefreshedEpisodes(
           ep.isArchived ? 1 : 0,
           ep.updatedAt ?? 0,
           ep.addedAt,
+          sourceJson,
         ]
       );
       if (keptDownload) {
@@ -1442,8 +1501,8 @@ export const PineDatabase = {
           is_played, played_at, is_starred, download_status, download_progress,
           downloaded_automatically, local_file_uri, downloaded_at, download_error,
           chapters_url, chapters_json, transcript_url, transcript_type, value_json,
-          bookmarks_json, is_archived, updated_at, added_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          bookmarks_json, is_archived, updated_at, added_at, chapters_source_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           title = excluded.title,
           description = excluded.description,
@@ -1524,6 +1583,7 @@ export const PineDatabase = {
           ep.isArchived ? 1 : 0,
           ep.updatedAt ?? 0,
           ep.addedAt,
+          ep.chaptersSource ? JSON.stringify(ep.chaptersSource) : null,
         ]
       );
     });
@@ -1540,7 +1600,7 @@ export const PineDatabase = {
    */
   async upsertRefreshedEpisodesBatch(
     episodes: Episode[],
-    options: { keepDownloadStateIds?: ReadonlySet<string>; firstStoreOf?: string } = {}
+    options: { keepDownloadStateIds?: ReadonlySet<string>; firstStoreOf?: string; playingEpisodeId?: string } = {}
   ): Promise<void> {
     const keepIds = options.keepDownloadStateIds;
     const firstStoreOf = options.firstStoreOf;
@@ -1549,7 +1609,7 @@ export const PineDatabase = {
     await runSerialized(async () => {
       const db = await getDb();
 
-      await writeRefreshedEpisodes(db, episodes, keepIds, firstStoreOf);
+      await writeRefreshedEpisodes(db, episodes, keepIds, firstStoreOf, false, options.playingEpisodeId);
     });
   },
 
@@ -1577,8 +1637,8 @@ export const PineDatabase = {
               is_played, played_at, is_starred, download_status, download_progress,
               downloaded_automatically, local_file_uri, downloaded_at, download_error,
               chapters_url, chapters_json, transcript_url, transcript_type, value_json,
-              bookmarks_json, is_archived, updated_at, added_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              bookmarks_json, is_archived, updated_at, added_at, chapters_source_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
               title = excluded.title,
               description = excluded.description,
@@ -1661,6 +1721,7 @@ export const PineDatabase = {
               ep.isArchived ? 1 : 0,
               ep.updatedAt ?? 0,
               ep.addedAt,
+              ep.chaptersSource ? JSON.stringify(ep.chaptersSource) : null,
             ]
           );
         }
@@ -1738,14 +1799,20 @@ export const PineDatabase = {
     episodeId: string,
     chapters: Chapter[],
     source: ChapterSource | undefined,
-    previous: Chapter[]
+    previous: Chapter[],
+    requestedUrl?: string
   ): Promise<void> {
     await runSerialized(async () => {
       const db = await getDb();
       await db.runAsync(
         // A refresh can commit publisher chapters before its in-memory merge.
-        'UPDATE episodes SET chapters_json = ?, chapters_source_json = ? WHERE id = ? AND chapters_json = ?',
-        [JSON.stringify(chapters), source ? JSON.stringify(source) : null, episodeId, JSON.stringify(previous)]
+        // A URL change alone leaves the old list in place. Keep that answer available
+        // offline but never let it mark the new URL as already fetched.
+        `UPDATE episodes SET chapters_json = ?, chapters_source_json =
+           CASE WHEN chapters_url <> ? THEN ? ELSE ? END
+         WHERE id = ? AND chapters_json = ?`,
+        [JSON.stringify(chapters), requestedUrl ?? null, JSON.stringify({ kind: 'json', needsRefresh: true }),
+          source ? JSON.stringify(source) : null, episodeId, JSON.stringify(previous)]
       );
     });
   },
@@ -2124,7 +2191,7 @@ export const PineDatabase = {
    * Narrow write of the user-owned episode fields that sync and restore change, so a
    * concurrent download or refresh write to the same row is never overwritten.
    */
-  async updateEpisodeUserStatesBatch(episodes: Episode[]): Promise<void> {
+  async updateEpisodeUserStatesBatch(episodes: Episode[], measuredId?: string): Promise<void> {
     if (episodes.length === 0) return;
     await runSerialized(async () => {
       const db = await getDb();
@@ -2133,7 +2200,7 @@ export const PineDatabase = {
           await txn.runAsync(
             `UPDATE episodes
              SET position_ms = ?, is_played = ?, played_at = ?, is_starred = ?,
-                 bookmarks_json = ?, updated_at = ?
+                 bookmarks_json = ?, updated_at = ?, duration_ms = COALESCE(?, duration_ms)
              WHERE id = ?`,
             [
               Math.max(0, Math.round(ep.positionMs)),
@@ -2142,6 +2209,7 @@ export const PineDatabase = {
               ep.isStarred ? 1 : 0,
               JSON.stringify(ep.bookmarks),
               ep.updatedAt ?? 0,
+              ep.id === measuredId && ep.durationMs > 0 ? Math.round(ep.durationMs) : null,
               ep.id,
             ]
           );
@@ -2333,6 +2401,26 @@ export const PineDatabase = {
         JSON.stringify(pruneVideoAlignCache(cache)),
       ]);
       await db.runAsync('DELETE FROM kv_store WHERE key = ?', [LEGACY_VIDEO_ALIGN_CACHE_KEY]);
+    });
+  },
+
+  /** Per-show Watch Video consecutive background miss cooldowns (14-day cap, bounded to 500 shows). */
+  async loadVideoShowMisses(): Promise<VideoShowMissMap> {
+    const db = await getDb();
+    const row = await db.getFirstAsync<{ value: string }>(
+      'SELECT value FROM kv_store WHERE key = ?',
+      [VIDEO_SHOW_MISSES_KEY]
+    );
+    return parseStoredVideoShowMisses(safeJsonParse<unknown>(row?.value, {}));
+  },
+
+  async saveVideoShowMisses(misses: VideoShowMissMap): Promise<void> {
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.runAsync('INSERT OR REPLACE INTO kv_store (key, value) VALUES (?, ?)', [
+        VIDEO_SHOW_MISSES_KEY,
+        JSON.stringify(pruneVideoShowMisses(misses, Date.now())),
+      ]);
     });
   },
 

@@ -50,6 +50,7 @@ import {
   isPodcastExcludedFromNotes,
   isPrivateEpisodeForNotes,
   isSameFeedSubscription,
+  isTransientAutoCaptureError,
   isValidAudioHash,
   isValidCreditKey,
   isValidEpisodeKey,
@@ -3957,10 +3958,15 @@ interface NotesRuntimeHarness {
   appState: { currentState: string };
   /** The player store stub: network state, and how often archive progress was cleared. */
   pineStoreState: {
+    initialized?: boolean;
     networkBlockKind: 'none' | 'offline' | 'wifi_only';
     archiveProgressClears: number;
-    /** The library's episodes as the player store holds them (DAI alignment reads downloads). */
-    episodes?: { id: string; downloadStatus: string; localFileUri?: string; downloadedAt?: number }[];
+    /** The library's episodes as the player store holds them (DAI alignment / deferred capture read live state). */
+    episodes?: Record<string, unknown>[];
+    /** The library's podcasts as the player store holds them. */
+    podcasts?: Record<string, unknown>[];
+    /** Fires subscribed `usePineStore` listeners (e.g. `watchNetworkRecovery`) with a previous snapshot. */
+    emitChange?: (prev: Record<string, unknown>) => void;
     /** The native DAI decoder: absent unless a test sets one. */
     fingerprintWindow?: (fileUri: string, startSec: number, durationSec: number, phases: number, deadlineMs: number) => Promise<unknown>;
     /** Calls to the native module's cancel and release; `hashFails`: the next hashes fail. */
@@ -3974,6 +3980,7 @@ interface NotesRuntimeHarness {
       loadPendingTopups: () => Promise<unknown[]>;
       loadTopups: () => Promise<{ id: string; amountMicros: number }[]>;
       loadStoredPreferences: () => Promise<unknown>;
+      savePreferences: (prefs: unknown) => Promise<void>;
       hasPendingTopupsHint: () => boolean | null;
       upsertPendingTopup: (rec: Record<string, unknown>) => Promise<void>;
       removePendingTopup: (invoiceId: string) => Promise<void>;
@@ -4092,9 +4099,28 @@ function createNotesRuntimeHarness(): NotesRuntimeHarness {
   const sqliteDb = new DatabaseSync(':memory:');
   const execStatements: string[] = [];
   const appState = { currentState: 'active' };
+  const pineStoreListeners = new Set<(next: Record<string, unknown>, prev: Record<string, unknown>) => void>();
+  const getPineStoreSnapshot = () => ({
+    initialized: pineStoreState.initialized ?? true,
+    episodes: pineStoreState.episodes ?? [],
+    podcasts: pineStoreState.podcasts ?? [],
+    playback: { currentEpisodeId: null, isPlaying: false, queueEpisodeIds: [] },
+    networkBlockKind: pineStoreState.networkBlockKind,
+    clearArchiveProgress: async () => {
+      pineStoreState.archiveProgressClears += 1;
+    },
+    setArchiveProgressWallet: () => {},
+    archiveListChanged: () => {},
+  });
   const pineStoreState: NotesRuntimeHarness['pineStoreState'] = {
+    initialized: true,
     networkBlockKind: 'none',
     archiveProgressClears: 0,
+    emitChange: (prev) => {
+      const next = getPineStoreSnapshot();
+      const prevSnapshot = { ...next, ...prev };
+      for (const listener of pineStoreListeners) listener(next, prevSnapshot);
+    },
   };
   let beforeMoveHook: ((srcPath: string, destPath: string) => void) | null = null;
   let beforeWriteHook: ((filePath: string) => void) | null = null;
@@ -4322,18 +4348,13 @@ function createNotesRuntimeHarness(): NotesRuntimeHarness {
       if (spec.endsWith('store/usePineStore')) {
         return {
           usePineStore: {
-            getState: () => ({
-              episodes: pineStoreState.episodes ?? [],
-              podcasts: [],
-              playback: { currentEpisodeId: null, isPlaying: false, queueEpisodeIds: [] },
-              networkBlockKind: pineStoreState.networkBlockKind,
-              clearArchiveProgress: async () => {
-                pineStoreState.archiveProgressClears += 1;
-              },
-              setArchiveProgressWallet: () => {},
-              archiveListChanged: () => {},
-            }),
-            subscribe: () => () => {},
+            getState: getPineStoreSnapshot,
+            subscribe: (listener: (next: Record<string, unknown>, prev: Record<string, unknown>) => void) => {
+              pineStoreListeners.add(listener);
+              return () => {
+                pineStoreListeners.delete(listener);
+              };
+            },
           },
           nextEpisodeIdToPlay: () => null,
         };
@@ -5826,7 +5847,7 @@ describe('free ad times for every download: the notes store (phase B)', () => {
     }
   });
 
-  it('leaves paid Notes to listening while a free ad job runs, so one episode is not transcribed twice', async () => {
+  it('never starts paid Notes on download whether or not a free ad job runs (ADR-056, amends ADR-012)', async () => {
     const run = async (askFirst: boolean) => {
       const h = createNotesRuntimeHarness();
       const server = serve((url) =>
@@ -5845,14 +5866,13 @@ describe('free ad times for every download: the notes store (phase B)', () => {
         });
         if (askFirst) await state(h).askForAdTimes({ ...input, smartSkipMode: 'auto' });
         await state(h).onEpisodeDownloaded(input);
-        // A paid capture starts with the note lookup, then the queue.
         return server.seen.some((r) => r.url.endsWith('/notes/lookup') || r.url.endsWith('/notes/queue'));
       } finally {
         server.restore();
         h.cleanup();
       }
     };
-    assert.equal(await run(false), true);
+    assert.equal(await run(false), false);
     assert.equal(await run(true), false);
   });
 
@@ -5903,9 +5923,9 @@ describe('free ad times for every download: the notes store (phase B)', () => {
         wallet: { ...EMPTY_NOTES_WALLET, creditKey: SAMPLE_CREDIT_KEY, balanceMicros: 5_000_000, balanceUsd: 5 },
         preferences: { ...DEFAULT_NOTES_PREFERENCES, autoCaptureListened: true },
       });
-      // No job runs behind it: a download's paid Notes go ahead, and the lookup is no miss.
+      // Downloads never start paid Notes (ADR-056), and a partial with no running job is no miss.
       await state(h).onEpisodeDownloaded(input);
-      assert.equal(server.seen.some((r) => r.url.endsWith('/notes/lookup')), true);
+      assert.equal(server.seen.some((r) => r.url.endsWith('/notes/lookup') || r.url.endsWith('/notes/queue')), false);
       const lookups = () => server.seen.filter((r) => r.url.endsWith('/ad-timestamps/lookup')).length;
       const before = lookups();
       await state(h).ensureAdTimestampsForEpisode(input);
@@ -7564,4 +7584,1975 @@ describe("1.0.2 review round 3: the key's Documents copy moves the old one aside
       assert.equal(await h.relaunch().notesStorage.loadPersistedCreditKey(), KEY_A);
       assert.ok(KEY_FILES.every((n) => keyInFile(h, n) !== KEY_B), 'B left on disk');
     }));
+});
+
+describe('Caching fixes Round 1 — A1: download-time ad lookup hit & transient failure', () => {
+  const autoPrefs = { ...DEFAULT_NOTES_PREFERENCES, autoCaptureListened: true, skipPrivateFeeds: false };
+  const fundedWallet: NotesWalletState = {
+    ...EMPTY_NOTES_WALLET,
+    creditKey: SAMPLE_CREDIT_KEY,
+    balanceMicros: 500_000,
+    balanceUsd: 0.5,
+  };
+
+  type DownloadStore = {
+    initializeNotes: () => Promise<void>;
+    onEpisodeDownloaded: (
+      input: Record<string, unknown>,
+      options?: { skipAdLookup?: boolean }
+    ) => Promise<{ audioHash?: string; adSegments: NoteAdSegment[]; queued: boolean }>;
+    onEpisodeListened: (input: Record<string, unknown>) => Promise<EpisodeNote | null>;
+    askForAdTimes: (input: Record<string, unknown>) => Promise<void>;
+    pauseAdTimesPolling: () => void;
+    pauseJobPolling: () => void;
+  };
+
+  function setupAutoDownloadStore(h: NotesRuntimeHarness): DownloadStore {
+    const store = h.notesService.usePineNotesStore;
+    store.setState({
+      initialized: true,
+      wallet: fundedWallet,
+      preferences: autoPrefs,
+    });
+    return store.getState() as unknown as DownloadStore;
+  }
+
+  function sampleDownloadInput(suffix: string, overrides: Record<string, unknown> = {}) {
+    return {
+      episodeId: `ep-${suffix}`,
+      podcastId: 'pod-1',
+      podcastTitle: 'Daily Show',
+      episodeTitle: `Episode ${suffix}`,
+      feedUrl: 'https://feeds.example.com/daily.xml',
+      episodeGuid: `guid-${suffix}`,
+      mediaUrl: `https://cdn.example.com/daily-${suffix}.mp3`,
+      durationSec: 1800,
+      ...overrides,
+    };
+  }
+
+  const isPaidNotesUrl = (u: string) => u.endsWith('/api/notes/lookup') || u.endsWith('/api/notes/queue');
+
+  it('does not queue a paid Notes job when /ad-timestamps/lookup returns an ad-free final', async () => {
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    const urls: string[] = [];
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      urls.push(url);
+      if (url.endsWith('/ad-timestamps/lookup')) {
+        return new Response(
+          JSON.stringify({ hit: true, matchType: 'episodeKey', adSegments: [], possibleAdSegments: [], durationSec: 1800 }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      throw new Error(`Unexpected paid call: ${url}`);
+    }) as typeof fetch;
+    try {
+      const store = setupAutoDownloadStore(h);
+      const res = await store.onEpisodeDownloaded(sampleDownloadInput('adfree-1'));
+      assert.equal(res.queued, false);
+      assert.deepEqual(res.adSegments, []);
+      assert.equal(urls.filter((u) => u.endsWith('/ad-timestamps/lookup')).length, 1);
+      assert.equal(urls.some(isPaidNotesUrl), false);
+    } finally {
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+
+  it('does not queue a paid Notes job on transient 429, 503, or network failure of download-time ad lookup', async () => {
+    for (const mode of ['429', '503', 'network'] as const) {
+      const h = createNotesRuntimeHarness();
+      const origFetch = globalThis.fetch;
+      const urls: string[] = [];
+      globalThis.fetch = (async (input: string | URL | Request) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        urls.push(url);
+        if (url.endsWith('/ad-timestamps/lookup')) {
+          if (mode === 'network') throw new Error('offline');
+          return new Response(JSON.stringify({ error: mode === '429' ? 'RATE_LIMITED' : 'AD_JOBS_BUSY' }), {
+            status: mode === '429' ? 429 : 503,
+            headers: { 'content-type': 'application/json', 'retry-after': '30' },
+          });
+        }
+        throw new Error(`Unexpected paid call on ${mode}: ${url}`);
+      }) as typeof fetch;
+      try {
+        const store = setupAutoDownloadStore(h);
+        const res = await store.onEpisodeDownloaded(sampleDownloadInput(`transient-${mode}`));
+        assert.equal(res.queued, false, mode);
+        assert.equal(urls.some(isPaidNotesUrl), false, mode);
+      } finally {
+        globalThis.fetch = origFetch;
+        h.cleanup();
+      }
+    }
+  });
+
+  it('does not queue a paid Notes job when download-start ad ask failed transiently (429/503/network)', async () => {
+    for (const mode of ['429', '503', 'network'] as const) {
+      const h = createNotesRuntimeHarness();
+      const origFetch = globalThis.fetch;
+      const urls: string[] = [];
+      globalThis.fetch = (async (input: string | URL | Request) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        urls.push(url);
+        if (url.endsWith('/ad-timestamps/request')) {
+          if (mode === 'network') throw new Error('offline');
+          return new Response(JSON.stringify({ error: mode === '429' ? 'RATE_LIMITED' : 'AD_JOBS_BUSY' }), {
+            status: mode === '429' ? 429 : 503,
+            headers: { 'content-type': 'application/json', 'retry-after': '30' },
+          });
+        }
+        if (url.endsWith('/ad-timestamps/lookup')) {
+          return new Response(JSON.stringify({ hit: false, adSegments: [] }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        throw new Error(`Unexpected paid call after ask ${mode}: ${url}`);
+      }) as typeof fetch;
+      const store = setupAutoDownloadStore(h);
+      try {
+        const ep = sampleDownloadInput(`ask-transient-${mode}`);
+        await store.askForAdTimes({ ...ep, smartSkipMode: 'auto' });
+        const res = await store.onEpisodeDownloaded(ep);
+        assert.equal(res.queued, false, mode);
+        assert.equal(urls.some(isPaidNotesUrl), false, mode);
+      } finally {
+        store.pauseAdTimesPolling();
+        globalThis.fetch = origFetch;
+        h.cleanup();
+      }
+    }
+  });
+
+  it('never starts a paid Notes job on download (clean miss, Smart Skip off, or private feed), while onEpisodeListened still auto-captures (ADR-056, amends ADR-012)', async () => {
+    for (const scenario of ['clean_miss', 'smart_skip_off', 'private_feed'] as const) {
+      const h = createNotesRuntimeHarness();
+      const origFetch = globalThis.fetch;
+      const urls: string[] = [];
+      globalThis.fetch = (async (input: string | URL | Request) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        urls.push(url);
+        if (url.endsWith('/ad-timestamps/lookup')) {
+          return new Response(JSON.stringify({ hit: false, adSegments: [] }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (url.endsWith('/api/notes/lookup')) {
+          return new Response(JSON.stringify({ status: 'miss' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (url.endsWith('/api/notes/queue')) {
+          return new Response(JSON.stringify({ status: 'queued', jobId: `job-${scenario}` }), {
+            status: 202,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      }) as typeof fetch;
+      const store = setupAutoDownloadStore(h);
+      try {
+        const ep =
+          scenario === 'private_feed'
+            ? sampleDownloadInput(scenario, { feedUrl: 'https://members.example.com/feed.xml?token=secret' })
+            : sampleDownloadInput(scenario, { skipAdLookup: scenario === 'smart_skip_off' });
+        const res = await store.onEpisodeDownloaded(ep);
+        assert.equal(res.queued, false, `${scenario}: download must never start paid Notes`);
+        assert.equal(urls.some(isPaidNotesUrl), false, `${scenario}: no /notes/lookup or /notes/queue on download`);
+        if (scenario === 'clean_miss') {
+          assert.equal(
+            urls.filter((u) => u.endsWith('/ad-timestamps/lookup')).length,
+            1,
+            'free ad-timestamps lookup still runs on public Smart-Skip downloads'
+          );
+        } else {
+          assert.equal(
+            urls.filter((u) => u.endsWith('/ad-timestamps/lookup')).length,
+            0,
+            `${scenario}: no public ad-timestamps lookup when Smart Skip is off or feed is private`
+          );
+        }
+
+        // Listening still triggers Automatic Notes capture via onEpisodeListened.
+        const listened = await store.onEpisodeListened(ep);
+        assert.equal(listened?.status, 'queued', `${scenario}: onEpisodeListened still auto-queues`);
+        assert.equal(urls.some((u) => u.endsWith('/api/notes/queue')), true, `${scenario}: /queue runs on listen`);
+      } finally {
+        store.pauseJobPolling();
+        globalThis.fetch = origFetch;
+        h.cleanup();
+      }
+    }
+  });
+});
+
+describe('Caching fixes Round 1 — A2: captureEpisodeNow dedupe, failed auto-skip, and retry tap guard', () => {
+  const autoPrefs = { ...DEFAULT_NOTES_PREFERENCES, autoCaptureListened: true, skipPrivateFeeds: false };
+  const fundedWallet: NotesWalletState = {
+    ...EMPTY_NOTES_WALLET,
+    creditKey: SAMPLE_CREDIT_KEY,
+    balanceMicros: 500_000,
+    balanceUsd: 0.5,
+  };
+
+  it('shouldAutoQueueEpisodeForNotes skips failed notes for automatic capture', () => {
+    const decision = shouldAutoQueueEpisodeForNotes({
+      wallet: fundedWallet,
+      preferences: autoPrefs,
+      feedUrl: 'https://feeds.example.com/daily.xml',
+      mediaUrl: 'https://cdn.example.com/ep1.mp3',
+      existingNoteStatus: 'failed',
+    });
+    assert.deepEqual(decision, { action: 'skip', reason: 'previous_failure' });
+
+    const pendingDecision = shouldAutoQueueEpisodeForNotes({
+      wallet: fundedWallet,
+      preferences: autoPrefs,
+      feedUrl: 'https://feeds.example.com/daily.xml',
+      mediaUrl: 'https://cdn.example.com/ep1.mp3',
+      existingNoteStatus: 'pending_backfill',
+    });
+    assert.equal(pendingDecision.action, 'queue_now');
+  });
+
+  it('captureEpisodeNow deduplicates concurrent calls for the same episode key and allows a later retry after failure', async () => {
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    let lookupCalls = 0;
+    let queueCalls = 0;
+    let releaseLookup: (() => void) | null = null;
+    let failNext = false;
+
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/api/notes/lookup')) {
+        lookupCalls += 1;
+        if (failNext) {
+          return new Response(JSON.stringify({ error: 'SERVER_ERROR' }), {
+            status: 503,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        await new Promise<void>((resolve) => {
+          releaseLookup = resolve;
+        });
+        return new Response(JSON.stringify({ status: 'miss' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/notes/queue')) {
+        queueCalls += 1;
+        return new Response(JSON.stringify({ status: 'queued', jobId: `job-${queueCalls}` }), {
+          status: 202,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    const store = h.notesService.usePineNotesStore;
+    store.setState({ initialized: true, wallet: fundedWallet, preferences: autoPrefs });
+    const api = store.getState() as unknown as {
+      captureEpisodeNow: (input: Record<string, unknown>, opts?: Record<string, unknown>) => Promise<EpisodeNote>;
+      pauseJobPolling: () => void;
+    };
+    const ep = {
+      episodeId: 'ep-dedupe-1',
+      podcastId: 'pod-1',
+      podcastTitle: 'Daily Show',
+      episodeTitle: 'Dedupe Ep',
+      feedUrl: 'https://feeds.example.com/daily.xml',
+      episodeGuid: 'guid-dedupe-1',
+      mediaUrl: 'https://cdn.example.com/dedupe-1.mp3',
+      durationSec: 1800,
+    };
+
+    try {
+      const p1 = api.captureEpisodeNow(ep);
+      const p2 = api.captureEpisodeNow(ep);
+      // Wait for lookup to start
+      for (let i = 0; i < 50 && !releaseLookup; i += 1) {
+        await new Promise((r) => setImmediate(r));
+      }
+      assert.equal(lookupCalls, 1, 'second concurrent capture joins the first');
+      releaseLookup!();
+      const [n1, n2] = await Promise.all([p1, p2]);
+      assert.equal(lookupCalls, 1);
+      assert.equal(queueCalls, 1);
+      assert.equal(n1.jobId, 'job-1');
+      assert.equal(n2.jobId, 'job-1');
+
+      // Different episode key fails cleanly and releases its in-flight slot so a later retry runs.
+      const epFail = { ...ep, episodeId: 'ep-dedupe-2', episodeGuid: 'guid-dedupe-2', mediaUrl: 'https://cdn.example.com/dedupe-2.mp3' };
+      failNext = true;
+      await assert.rejects(() => api.captureEpisodeNow(epFail));
+      failNext = false;
+      releaseLookup = null;
+      const retryPromise = api.captureEpisodeNow(epFail);
+      for (let i = 0; i < 50 && !releaseLookup; i += 1) {
+        await new Promise((r) => setImmediate(r));
+      }
+      releaseLookup!();
+      const retried = await retryPromise;
+      assert.equal(retried.status, 'queued');
+      assert.equal(queueCalls, 2);
+    } finally {
+      api.pauseJobPolling();
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+
+  it('skips failed notes on automatic onEpisodeListened/onEpisodeDownloaded while manual retryNote still runs', async () => {
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    let paidCalls = 0;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/ad-timestamps/lookup')) {
+        return new Response(JSON.stringify({ hit: false, adSegments: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/notes/lookup')) {
+        paidCalls += 1;
+        return new Response(JSON.stringify({ status: 'miss' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/notes/queue')) {
+        paidCalls += 1;
+        return new Response(JSON.stringify({ status: 'queued', jobId: 'job-manual-retry' }), {
+          status: 202,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    const failedNote = makeSampleNote({ status: 'failed', errorMessage: 'Audio too long.' });
+    const store = h.notesService.usePineNotesStore;
+    store.setState({
+      initialized: true,
+      wallet: fundedWallet,
+      preferences: autoPrefs,
+      notes: [failedNote],
+      notesByKey: { [failedNote.episodeKey]: failedNote },
+    });
+    const api = store.getState() as unknown as {
+      onEpisodeListened: (input: Record<string, unknown>) => Promise<EpisodeNote | null>;
+      onEpisodeDownloaded: (input: Record<string, unknown>) => Promise<{ queued: boolean }>;
+      retryNote: (episodeKey: string) => Promise<EpisodeNote>;
+      pauseJobPolling: () => void;
+    };
+    const ep = {
+      episodeId: failedNote.episodeId,
+      podcastId: failedNote.podcastId,
+      podcastTitle: failedNote.podcastTitle,
+      episodeTitle: failedNote.episodeTitle,
+      feedUrl: failedNote.feedUrl,
+      episodeGuid: failedNote.episodeGuid,
+      mediaUrl: failedNote.mediaUrl,
+      durationSec: failedNote.durationSec,
+    };
+
+    try {
+      const listened = await api.onEpisodeListened(ep);
+      assert.equal(listened?.status, 'failed');
+      const downloaded = await api.onEpisodeDownloaded(ep);
+      assert.equal(downloaded.queued, false);
+      assert.equal(paidCalls, 0, 'automatic triggers must not re-queue a failed note');
+
+      const retried = await api.retryNote(failedNote.episodeKey);
+      assert.equal(retried.status, 'queued');
+      assert.equal(retried.jobId, 'job-manual-retry');
+      assert.equal(paidCalls, 2, 'manual Retry still runs /lookup + /queue');
+    } finally {
+      api.pauseJobPolling();
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+
+  it('useNoteActions.retryFailedNote guards against overlapping retry taps per episodeKey', () => {
+    const src = fs.readFileSync(
+      path.resolve(__dirname, '../../../src/components/notes/useNoteActions.ts'),
+      'utf8'
+    );
+    assert.ok(src.includes('retryingKeysRef'), 'tracks in-flight retries in a ref Set');
+    assert.ok(src.includes('if (retryingKeysRef.current.has(note.episodeKey)) return;'));
+    assert.ok(src.includes('retryingKeysRef.current.add(note.episodeKey);'));
+    assert.ok(src.includes('retryingKeysRef.current.delete(note.episodeKey);'));
+  });
+});
+
+describe('Caching fixes Round 1 — A4: Notes AI search 0-ready-notes guard', () => {
+  it('skips /search-expand and /search-rerank when there are 0 ready notes', async () => {
+    let calls = 0;
+    const mockFetch: NotesFetchLike = async () => {
+      calls += 1;
+      throw new Error('should not be called with 0 ready notes');
+    };
+    const emptyRes = await searchNotesHybridPure({
+      notes: [],
+      query: 'cutting knives',
+      nowMs: FIXED_NOW_MS,
+      useAi: true,
+      creditKey: SAMPLE_CREDIT_KEY,
+      hasCredits: true,
+      fetchImpl: mockFetch,
+    });
+    assert.equal(emptyRes.mode, 'local');
+    assert.equal(calls, 0);
+
+    const nonReadyRes = await searchNotesHybridPure({
+      notes: [makeSampleNote({ status: 'queued' }), makeSampleNote({ status: 'failed' })],
+      query: 'cutting knives',
+      nowMs: FIXED_NOW_MS,
+      useAi: true,
+      creditKey: SAMPLE_CREDIT_KEY,
+      hasCredits: true,
+      fetchImpl: mockFetch,
+    });
+    assert.equal(nonReadyRes.mode, 'local');
+    assert.equal(calls, 0);
+  });
+});
+
+describe('Caching fixes Round 1 — Carbon Batch 1 review fixes (A2)', () => {
+  const autoPrefs = { ...DEFAULT_NOTES_PREFERENCES, autoCaptureListened: true, skipPrivateFeeds: false };
+  const fundedWallet: NotesWalletState = {
+    ...EMPTY_NOTES_WALLET,
+    creditKey: SAMPLE_CREDIT_KEY,
+    balanceMicros: 500_000,
+    balanceUsd: 0.5,
+  };
+
+  it('A2 Carbon F1: manual capture joining an in-flight auto capture upgrades it so toggling autoCapture off never aborts it and 402 still saves pending_backfill', async () => {
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    let releaseLookup: (() => void) | null = null;
+    let mode: 'queue' | '402' = 'queue';
+    let queueCalls = 0;
+
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/api/notes/lookup')) {
+        await new Promise<void>((resolve) => {
+          releaseLookup = resolve;
+        });
+        if (mode === '402') {
+          return new Response(
+            JSON.stringify({ error: 'INSUFFICIENT_CREDITS', balanceMicros: 0 }),
+            { status: 402, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        return new Response(JSON.stringify({ status: 'miss' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/notes/queue')) {
+        queueCalls += 1;
+        return new Response(JSON.stringify({ status: 'queued', jobId: 'job-manual-join' }), {
+          status: 202,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    const store = h.notesService.usePineNotesStore;
+    store.setState({ initialized: true, wallet: fundedWallet, preferences: autoPrefs });
+    const api = store.getState() as unknown as {
+      captureEpisodeNow: (input: Record<string, unknown>, opts?: Record<string, unknown>) => Promise<EpisodeNote>;
+      pauseJobPolling: () => void;
+    };
+    const ep1 = {
+      episodeId: 'ep-join-1',
+      podcastId: 'pod-1',
+      podcastTitle: 'Show',
+      episodeTitle: 'Join 1',
+      feedUrl: 'https://feeds.example.com/join.xml',
+      episodeGuid: 'guid-join-1',
+      mediaUrl: 'https://cdn.example.com/join-1.mp3',
+      durationSec: 1800,
+    };
+
+    try {
+      // Scenario 1: Auto capture starts, manual capture joins, then autoCaptureListened is toggled off -> still queues!
+      const autoP = api.captureEpisodeNow(ep1, { isAutoCapture: true });
+      const manualP = api.captureEpisodeNow(ep1);
+      for (let i = 0; i < 50 && !releaseLookup; i += 1) await new Promise((r) => setImmediate(r));
+      store.setState({ preferences: { ...autoPrefs, autoCaptureListened: false } });
+      releaseLookup!();
+      const [r1, r2] = await Promise.all([autoP, manualP]);
+      assert.equal(queueCalls, 1);
+      assert.equal(r1.status, 'queued');
+      assert.equal(r2.status, 'queued');
+
+      // Scenario 2: Auto capture starts, manual capture joins, server returns 402 -> pending_backfill stub IS saved!
+      const ep2 = { ...ep1, episodeId: 'ep-join-2', episodeGuid: 'guid-join-2', mediaUrl: 'https://cdn.example.com/join-2.mp3' };
+      const ep2Key = computeEpisodeKey({ feedUrl: ep2.feedUrl, guid: ep2.episodeGuid });
+      store.setState({ preferences: autoPrefs, wallet: fundedWallet });
+      mode = '402';
+      releaseLookup = null;
+      const auto402 = api.captureEpisodeNow(ep2, { isAutoCapture: true });
+      const manual402 = api.captureEpisodeNow(ep2);
+      for (let i = 0; i < 50 && !releaseLookup; i += 1) await new Promise((r) => setImmediate(r));
+      releaseLookup!();
+      await assert.rejects(() => auto402);
+      await assert.rejects(() => manual402);
+      const saved = (store.getState() as unknown as { notesByKey: Record<string, EpisodeNote> }).notesByKey[ep2Key];
+      assert.equal(saved?.status, 'pending_backfill', 'manual caller joining auto capture still gets pending_backfill on 402');
+    } finally {
+      api.pauseJobPolling();
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+
+  it('A1 listen-only rule (ADR-056): offline listen stores nothing and never captures in background; later online listen captures once', async () => {
+    // Pure helper checks: transient error classification.
+    assert.equal(isTransientAutoCaptureError(new NotesApiError('NETWORK', 'offline')), true);
+    assert.equal(isTransientAutoCaptureError(new NotesApiError('RATE_LIMITED', '429', { statusCode: 429 })), true);
+    assert.equal(isTransientAutoCaptureError(new NotesApiError('SERVER_ERROR', '500', { statusCode: 500 })), true);
+    assert.equal(isTransientAutoCaptureError(new NotesApiError('SERVER_ERROR', '503', { statusCode: 503 })), true);
+    assert.equal(isTransientAutoCaptureError(new NotesApiError('SERVER_ERROR', '504', { statusCode: 504 })), true);
+    assert.equal(isTransientAutoCaptureError(new NotesApiError('SERVER_ERROR', '408', { statusCode: 408 })), true);
+    assert.equal(isTransientAutoCaptureError(new NotesApiError('INVALID_INPUT', '400', { statusCode: 400 })), false);
+    assert.equal(isTransientAutoCaptureError(new NotesApiError('NOT_CONFIGURED', '503', { statusCode: 503 })), false);
+    assert.equal(isTransientAutoCaptureError(new NotesApiError('SERVER_ERROR', '422', { statusCode: 422 })), false);
+
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    let lookupCalls = 0;
+    let queueCalls = 0;
+
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/api/notes/lookup')) {
+        lookupCalls += 1;
+        return new Response(JSON.stringify({ status: 'miss' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/notes/queue')) {
+        queueCalls += 1;
+        return new Response(JSON.stringify({ status: 'queued', jobId: `job-online-${queueCalls}` }), {
+          status: 202,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/notes/wallet/balance') || url.endsWith('/api/notes/health')) {
+        return new Response(JSON.stringify({ balanceMicros: 500_000, balanceUsd: 0.5, ready: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    const pod = {
+      id: 'pod-plane',
+      title: 'Plane Show',
+      feedUrl: 'https://feeds.example.com/plane.xml',
+      isImportedMedia: false,
+      settings: {},
+    };
+    const epRecord = {
+      id: 'ep-plane-1',
+      podcastId: pod.id,
+      title: 'Offline Flight Ep',
+      guid: 'guid-plane-1',
+      mediaUrl: 'https://cdn.example.com/plane-1.mp3',
+      durationMs: 1800_000,
+      downloadStatus: 'downloaded',
+      isArchived: false,
+    };
+    const captureInput = {
+      episodeId: epRecord.id,
+      podcastId: pod.id,
+      podcastTitle: pod.title,
+      episodeTitle: epRecord.title,
+      feedUrl: pod.feedUrl,
+      episodeGuid: epRecord.guid,
+      mediaUrl: epRecord.mediaUrl,
+      durationSec: 1800,
+      listenedAt: FIXED_NOW_MS,
+    };
+    const epKey = computeEpisodeKey({ feedUrl: pod.feedUrl, guid: epRecord.guid });
+
+    try {
+      h.pineStoreState.podcasts = [pod];
+      h.pineStoreState.episodes = [epRecord];
+      h.pineStoreState.networkBlockKind = 'offline';
+      await h.notesStorage.NotesStorage.saveWalletState(fundedWallet);
+      await h.notesStorage.NotesStorage.savePreferences(autoPrefs);
+      const store = h.notesService.usePineNotesStore;
+      await store.getState().initializeNotes();
+
+      const api = store.getState() as unknown as {
+        onEpisodeListened: (input: Record<string, unknown>) => Promise<EpisodeNote | null>;
+        pollPendingJobs: (opts?: Record<string, unknown>) => Promise<{ completed: number; failed: number }>;
+        pauseJobPolling: () => void;
+      };
+
+      // 1. Listen while offline: captures nothing, makes 0 network calls, stores nothing (no failed note, no deferral).
+      const offlineRes = await api.onEpisodeListened(captureInput);
+      assert.equal(offlineRes, null, 'offline auto capture stores nothing');
+      assert.equal(lookupCalls, 0, 'offline listen sends no lookup');
+      assert.equal(queueCalls, 0, 'offline listen sends no queue');
+      assert.equal(store.getState().notesByKey[epKey], undefined, 'no failed note stored in memory');
+      assert.equal(await h.notesStorage.NotesStorage.getNoteById(epKey), null, 'no failed note persisted to SQLite');
+      assert.equal(h.readKv('pine_notes_deferred_auto_v1'), null, 'no persistent deferred-capture record stored');
+
+      // 2. Coming back online (network recovery / pending job poll) NEVER captures in the background!
+      h.pineStoreState.networkBlockKind = 'none';
+      h.pineStoreState.emitChange?.({ networkBlockKind: 'offline' });
+      await api.pollPendingJobs();
+      await new Promise((r) => setImmediate(r));
+      assert.equal(lookupCalls, 0, 'reconnecting alone never captures in the background');
+      assert.equal(queueCalls, 0, 'reconnecting alone never queues in the background');
+      assert.equal(store.getState().notesByKey[epKey], undefined);
+
+      // 3. Later online listen of the same episode captures ONCE; replaying again skips cleanly.
+      const onlineRes = await api.onEpisodeListened(captureInput);
+      assert.equal(onlineRes?.status, 'queued', 'later online listen captures the episode');
+      assert.equal(store.getState().notesByKey[epKey]?.status, 'queued');
+      assert.equal(lookupCalls, 1);
+      assert.equal(queueCalls, 1);
+
+      const secondOnlineRes = await api.onEpisodeListened(captureInput);
+      assert.equal(secondOnlineRes?.status, 'queued');
+      assert.equal(lookupCalls, 1, 'second online listen does not re-lookup');
+      assert.equal(queueCalls, 1, 'second online listen does not re-queue');
+
+      // 4. Transient pre-queue 503/500/429 errors during online automatic capture also store nothing.
+      const origNow = Date.now;
+      let fakeNow = FIXED_NOW_MS;
+      Date.now = () => fakeNow;
+      try {
+        for (const status of [503, 500, 429]) {
+          fakeNow += 60_000;
+          const prevFetch = globalThis.fetch;
+          globalThis.fetch = (async () =>
+            new Response(JSON.stringify({ error: 'TRANSIENT' }), {
+              status,
+              headers: { 'content-type': 'application/json' },
+            })) as typeof fetch;
+          try {
+            const transientEp = {
+              ...captureInput,
+              episodeId: `ep-transient-${status}`,
+              episodeGuid: `guid-transient-${status}`,
+              mediaUrl: `https://cdn.example.com/transient-${status}.mp3`,
+            };
+            const transientKey = computeEpisodeKey({ feedUrl: pod.feedUrl, guid: transientEp.episodeGuid });
+            const res = await api.onEpisodeListened(transientEp);
+            assert.equal(res, null, `HTTP ${status} pre-queue must not persist a failed note`);
+            assert.equal(store.getState().notesByKey[transientKey], undefined, `HTTP ${status} leaves no failed note`);
+          } finally {
+            globalThis.fetch = prevFetch;
+          }
+        }
+      } finally {
+        Date.now = origNow;
+      }
+    } finally {
+      (h.notesService.usePineNotesStore.getState() as unknown as { pauseJobPolling?: () => void }).pauseJobPolling?.();
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+
+  it('A2 Astra F1: manual capture for a different subscription or wallet never joins/upgrades an in-flight auto capture and serializes separately', async () => {
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    let releasePublicLookup: (() => void) | null = null;
+    const queuedBodies: Record<string, unknown>[] = [];
+    const lookupKeys: string[] = [];
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      if (url.endsWith('/api/notes/lookup')) {
+        lookupKeys.push(String(body.episodeKey ?? ''));
+        if (lookupKeys.length === 1) {
+          await new Promise<void>((resolve) => {
+            releasePublicLookup = resolve;
+          });
+        }
+        return new Response(JSON.stringify({ status: 'miss' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/notes/queue')) {
+        queuedBodies.push(body);
+        return new Response(JSON.stringify({ status: 'queued', jobId: `job-${queuedBodies.length}` }), {
+          status: 202,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    const store = h.notesService.usePineNotesStore;
+    store.setState({ initialized: true, wallet: fundedWallet, preferences: autoPrefs });
+    const api = store.getState() as unknown as {
+      captureEpisodeNow: (input: Record<string, unknown>, opts?: Record<string, unknown>) => Promise<EpisodeNote>;
+      pauseJobPolling: () => void;
+    };
+
+    const publicEp = {
+      episodeId: 'ep-f1-pub',
+      podcastId: 'pod-pub',
+      podcastTitle: 'Show',
+      episodeTitle: 'Episode 1',
+      feedUrl: 'https://feeds.example.com/feed',
+      episodeGuid: 'shared-guid-f1',
+      mediaUrl: 'https://cdn.example.com/public-preview.mp3',
+      durationSec: 1800,
+    };
+    const memberEp = {
+      episodeId: 'ep-f1-mem',
+      podcastId: 'pod-mem',
+      podcastTitle: 'Show (Members)',
+      episodeTitle: 'Episode 1',
+      feedUrl: 'https://feeds.example.com/feed?token=member',
+      episodeGuid: 'shared-guid-f1',
+      mediaUrl: 'https://cdn.example.com/member-full.mp3',
+      durationSec: 3600,
+    };
+
+    try {
+      // 1. Public automatic capture starts lookup.
+      const autoPublicP = api.captureEpisodeNow(publicEp, { isAutoCapture: true });
+      for (let i = 0; i < 50 && !releasePublicLookup; i += 1) await new Promise((r) => setImmediate(r));
+      assert.ok(releasePublicLookup, 'public lookup started');
+
+      // 2. Listener turns off Automatic Notes and manually requests the subscriber edition (same local episodeKey).
+      store.setState({ preferences: { ...autoPrefs, autoCaptureListened: false } });
+      const manualMemberP = api.captureEpisodeNow(memberEp);
+
+      // 3. Release public lookup: autoPublicP MUST abort without queueing public audio!
+      releasePublicLookup!();
+      const [, memRes] = await Promise.all([autoPublicP, manualMemberP]);
+
+      assert.equal(queuedBodies.length, 1, 'only the subscriber edition should be queued');
+      assert.equal(
+        queuedBodies[0].mediaUrl,
+        memberEp.mediaUrl,
+        'manual subscriber capture must queue member audio, never public preview audio'
+      );
+      assert.ok(queuedBodies[0].sourceHash, 'queued under private v2 sourceHash identity');
+      assert.equal(queuedBodies[0].feedUrl, undefined, 'private feed URL must never be sent');
+      assert.equal(memRes.status, 'queued');
+      assert.equal(memRes.isPrivateFeed, true);
+    } finally {
+      api.pauseJobPolling();
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+
+  it('A2 Astra F1: wallet switch and blocked callers never join or upgrade an in-flight capture', async () => {
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    const keyA = SAMPLE_CREDIT_KEY;
+    const keyB = `pine_${'f'.repeat(64)}`;
+    let releaseFirstLookup: (() => void) | null = null;
+    const queuedAuthKeys: string[] = [];
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const auth = new Headers(init?.headers).get('authorization') ?? '';
+      if (url.endsWith('/api/notes/wallet/balance') || url.endsWith('/api/notes/wallet')) {
+        return new Response(JSON.stringify({ balanceMicros: 500_000, balanceUsd: 0.5 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/notes/archive/list')) {
+        return new Response(JSON.stringify({ items: [], totalBytes: 0, estimatedMonthlyMicros: 0 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/notes/lookup')) {
+        if (!releaseFirstLookup) {
+          await new Promise<void>((resolve) => {
+            releaseFirstLookup = resolve;
+          });
+        }
+        return new Response(JSON.stringify({ status: 'miss' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/notes/queue')) {
+        queuedAuthKeys.push(auth);
+        return new Response(JSON.stringify({ status: 'queued', jobId: `job-wallet-${queuedAuthKeys.length}` }), {
+          status: 202,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    const store = h.notesService.usePineNotesStore;
+    store.setState({
+      initialized: true,
+      wallet: { ...fundedWallet, creditKey: keyA },
+      preferences: { ...autoPrefs, skipPrivateFeeds: true },
+    });
+    const api = store.getState() as unknown as {
+      captureEpisodeNow: (input: Record<string, unknown>, opts?: Record<string, unknown>) => Promise<EpisodeNote>;
+      restoreCreditKey: (k: string) => Promise<NotesWalletState>;
+      pauseJobPolling: () => void;
+    };
+    const ep = {
+      episodeId: 'ep-wallet-f1',
+      podcastId: 'pod-w',
+      podcastTitle: 'Show',
+      episodeTitle: 'Wallet Switch Ep',
+      feedUrl: 'https://feeds.example.com/wallet-f1.xml',
+      episodeGuid: 'guid-wallet-f1',
+      mediaUrl: 'https://cdn.example.com/wallet-f1.mp3',
+      durationSec: 1800,
+    };
+
+    try {
+      // Start auto capture under wallet A.
+      const autoA = api.captureEpisodeNow(ep, { isAutoCapture: true });
+      for (let i = 0; i < 50 && !releaseFirstLookup; i += 1) await new Promise((r) => setImmediate(r));
+      assert.ok(releaseFirstLookup);
+
+      // A blocked private-feed caller on the same local key must fail immediately without upgrading autoA!
+      await assert.rejects(
+        () => api.captureEpisodeNow({ ...ep, feedUrl: `${ep.feedUrl}?token=priv` }),
+        (err: unknown) =>
+          typeof err === 'object' && err !== null && (err as { code?: string }).code === 'INVALID_INPUT'
+      );
+
+      // Switch to wallet B and manually request capture on the same episode.
+      await api.restoreCreditKey(keyB);
+      const manualB = api.captureEpisodeNow(ep);
+
+      // Release wallet A's lookup: autoA sees walletEpoch changed and aborts WITHOUT billing wallet A!
+      releaseFirstLookup!();
+      const [, resB] = await Promise.all([autoA, manualB]);
+      assert.equal(resB.status, 'queued');
+      assert.deepEqual(
+        queuedAuthKeys,
+        [`Bearer ${keyB}`],
+        'only wallet B is billed; wallet A auto capture aborts cleanly without joining'
+      );
+    } finally {
+      if (releaseFirstLookup) (releaseFirstLookup as () => void)();
+      api.pauseJobPolling();
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+});
+
+describe('Caching fixes Round 2 — Astra F1, F4, F5, F6, F11', () => {
+  const autoPrefs = { ...DEFAULT_NOTES_PREFERENCES, autoCaptureListened: true, skipPrivateFeeds: false };
+  const fundedWallet: NotesWalletState = {
+    ...EMPTY_NOTES_WALLET,
+    creditKey: SAMPLE_CREDIT_KEY,
+    balanceMicros: 500_000,
+    balanceUsd: 0.5,
+  };
+
+  it('Astra F1: lost automatic /queue response pins sentNote so rotated private audio probes original key first (ADR-034)', async () => {
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    const origDateNow = Date.now;
+    let fakeNow = 1_750_000_000_000;
+    Date.now = () => fakeNow;
+    const lookupKeys: string[] = [];
+    const queuedBodies: Record<string, unknown>[] = [];
+    let phase: 'lose_queue' | 'recover' = 'lose_queue';
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      if (url.endsWith('/api/notes/lookup')) {
+        lookupKeys.push(String(body.episodeKey ?? ''));
+        if (phase === 'lose_queue') {
+          return new Response(JSON.stringify({ status: 'miss' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        // Server still holds the job started by the lost `/queue` response under the original key!
+        return new Response(JSON.stringify({ status: 'processing', jobId: 'job-original-lost-res' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/notes/queue')) {
+        queuedBodies.push(body);
+        throw new TypeError('Network request failed');
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    const store = h.notesService.usePineNotesStore;
+    store.setState({ initialized: true, wallet: fundedWallet, preferences: autoPrefs });
+    const api = store.getState() as unknown as {
+      onEpisodeListened: (input: Record<string, unknown>) => Promise<EpisodeNote | null>;
+      pauseJobPolling: () => void;
+    };
+
+    const feedUrl = 'https://members.example.com/feed.xml?token=priv1';
+    const ep1 = {
+      episodeId: 'ep-r2-f1',
+      podcastId: 'pod-priv',
+      podcastTitle: 'Members Show',
+      episodeTitle: 'Secret Ep',
+      feedUrl,
+      episodeGuid: 'guid-r2-f1',
+      mediaUrl: 'https://cdn.example.com/sig-path-1/ep.mp3',
+      durationSec: 1800,
+    };
+    const localKey = computeEpisodeKey({ feedUrl, guid: ep1.episodeGuid });
+
+    try {
+      // 1. Automatic capture dispatches `/queue` under sig-path-1 and loses the response (NETWORK).
+      await api.onEpisodeListened(ep1);
+      assert.equal(queuedBodies.length, 1);
+      const pinned = store.getState().notesByKey[localKey];
+      assert.ok(pinned, 'uncertain /queue failure must persist sentNote instead of discarding it');
+      assert.equal(pinned?.status, 'pending_backfill', 'persisted as pending_backfill so next listen recovers automatically');
+      assert.equal(pinned?.mediaUrl, ep1.mediaUrl, 'original private media URL is pinned');
+      assert.ok(pinned?.privateSourceHash, 'privateSourceHash is pinned');
+
+      // 2. Feed refresh rotates the signed audio URL path while keeping GUID; next listen after the 15s NETWORK hold recovers.
+      fakeNow += 15_000;
+      phase = 'recover';
+      const rotated = { ...ep1, mediaUrl: 'https://cdn.example.com/sig-path-2/ep.mp3' };
+      const recovered = await api.onEpisodeListened(rotated);
+      assert.equal(recovered?.status, 'processing');
+      assert.equal(recovered?.jobId, 'job-original-lost-res');
+      assert.equal(lookupKeys.length, 2);
+      assert.equal(lookupKeys[1], lookupKeys[0], 'recovery /lookup MUST probe original private server key first');
+      assert.equal(queuedBodies.length, 1, 'must NOT queue a second paid job under rotated path');
+    } finally {
+      Date.now = origDateNow;
+      api.pauseJobPolling();
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+
+  it('Astra F4: wallet switch during automatic /lookup persists already-billed ready note while scoping balance to originating wallet', async () => {
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    const keyA = SAMPLE_CREDIT_KEY;
+    const keyB = `pine_${'e'.repeat(64)}`;
+    let releaseLookup: (() => void) | null = null;
+
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/api/notes/wallet/balance') || url.endsWith('/api/notes/wallet')) {
+        return new Response(JSON.stringify({ balanceMicros: 900_000, balanceUsd: 0.9 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/notes/archive/list')) {
+        return new Response(JSON.stringify({ items: [], totalBytes: 0, estimatedMonthlyMicros: 0 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/notes/lookup')) {
+        await new Promise<void>((resolve) => {
+          releaseLookup = resolve;
+        });
+        return new Response(
+          JSON.stringify({
+            status: 'ready',
+            balanceMicros: 123_000,
+            balanceUsd: 0.123,
+            note: {
+              summary: 'Already billed summary',
+              highlights: ['Point 1'],
+              tags: ['test'],
+              transcript: [{ startSec: 0, endSec: 10, text: 'Hello' }],
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    const store = h.notesService.usePineNotesStore;
+    store.setState({ initialized: true, wallet: { ...fundedWallet, creditKey: keyA }, preferences: autoPrefs });
+    const api = store.getState() as unknown as {
+      captureEpisodeNow: (input: Record<string, unknown>, opts?: Record<string, unknown>) => Promise<EpisodeNote>;
+      restoreCreditKey: (k: string) => Promise<NotesWalletState>;
+      pauseJobPolling: () => void;
+    };
+    const ep = {
+      episodeId: 'ep-r2-f4',
+      podcastId: 'pod-f4',
+      podcastTitle: 'Show',
+      episodeTitle: 'Billed Lookup Ep',
+      feedUrl: 'https://feeds.example.com/f4.xml',
+      episodeGuid: 'guid-r2-f4',
+      mediaUrl: 'https://cdn.example.com/f4.mp3',
+      durationSec: 1800,
+    };
+    const epKey = computeEpisodeKey({ feedUrl: ep.feedUrl, guid: ep.episodeGuid });
+
+    try {
+      const p = api.captureEpisodeNow(ep, { isAutoCapture: true });
+      for (let i = 0; i < 50 && !releaseLookup; i += 1) await new Promise((r) => setImmediate(r));
+      assert.ok(releaseLookup);
+
+      // Listener switches to wallet B while wallet A's lookup is in flight.
+      await api.restoreCreditKey(keyB);
+      assert.equal(store.getState().wallet.creditKey, keyB);
+      assert.equal(store.getState().wallet.balanceMicros, 900_000);
+
+      // Wallet A's already-billed ready lookup returns!
+      releaseLookup!();
+      const result = await p;
+      assert.equal(result.status, 'ready', 'already-billed ready lookup hit must NOT be discarded');
+      assert.equal(result.summary, 'Already billed summary');
+      assert.equal(store.getState().notesByKey[epKey]?.status, 'ready', 'ready note persisted in store');
+      assert.equal((await h.notesStorage.NotesStorage.getNoteById(epKey))?.status, 'ready', 'ready note persisted in SQLite');
+      assert.equal(store.getState().wallet.creditKey, keyB, 'active wallet stays wallet B');
+      assert.equal(store.getState().wallet.balanceMicros, 900_000, 'wallet B balance must NOT be overwritten by wallet A');
+    } finally {
+      if (releaseLookup) (releaseLookup as () => void)();
+      api.pauseJobPolling();
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+
+  it('Astra F5: waiting public caller with Skip Private Feeds enabled rejects failed member note instead of queueing private audio', async () => {
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    let releaseMemberLookup: (() => void) | null = null;
+    const queuedBodies: Record<string, unknown>[] = [];
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      if (url.endsWith('/api/notes/lookup')) {
+        if (!releaseMemberLookup) {
+          await new Promise<void>((resolve) => {
+            releaseMemberLookup = resolve;
+          });
+          return new Response(JSON.stringify({ error: 'INVALID_INPUT', message: 'Bad request' }), {
+            status: 400,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({ status: 'miss' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/notes/queue')) {
+        queuedBodies.push(body);
+        return new Response(JSON.stringify({ status: 'queued', jobId: 'job-leaked' }), {
+          status: 202,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    const store = h.notesService.usePineNotesStore;
+    store.setState({ initialized: true, wallet: fundedWallet, preferences: { ...autoPrefs, skipPrivateFeeds: false } });
+    const api = store.getState() as unknown as {
+      captureEpisodeNow: (input: Record<string, unknown>, opts?: Record<string, unknown>) => Promise<EpisodeNote>;
+      pauseJobPolling: () => void;
+    };
+
+    const memberEp = {
+      episodeId: 'ep-r2-f5-mem',
+      podcastId: 'pod-mem',
+      podcastTitle: 'Show (Members)',
+      episodeTitle: 'Shared Ep',
+      feedUrl: 'https://feeds.example.com/shared?token=member-secret',
+      episodeGuid: 'shared-guid-f5',
+      mediaUrl: 'https://cdn.example.com/private-member-audio.mp3',
+      durationSec: 3600,
+    };
+    const publicEp = {
+      episodeId: 'ep-r2-f5-pub',
+      podcastId: 'pod-pub',
+      podcastTitle: 'Show',
+      episodeTitle: 'Shared Ep',
+      feedUrl: 'https://feeds.example.com/shared',
+      episodeGuid: 'shared-guid-f5',
+      mediaUrl: 'https://cdn.example.com/public-preview.mp3',
+      durationSec: 1800,
+    };
+
+    try {
+      // 1. Member capture starts lookup.
+      const memberP = api.captureEpisodeNow(memberEp);
+      for (let i = 0; i < 50 && !releaseMemberLookup; i += 1) await new Promise((r) => setImmediate(r));
+      assert.ok(releaseMemberLookup);
+
+      // 2. Listener turns ON Skip Private Feeds and requests the public preview (same local episodeKey).
+      store.setState({ preferences: { ...autoPrefs, skipPrivateFeeds: true } });
+      const publicP = api.captureEpisodeNow(publicEp);
+
+      // 3. Member lookup fails with HTTP 400 (saves failed member note); public caller resumes.
+      releaseMemberLookup!();
+      await assert.rejects(() => memberP);
+      await assert.rejects(
+        () => publicP,
+        (err: unknown) =>
+          typeof err === 'object' && err !== null && (err as { code?: string }).code === 'INVALID_INPUT'
+      );
+      assert.equal(queuedBodies.length, 0, 'waiting public caller MUST NOT queue failed member note private audio');
+    } finally {
+      if (releaseMemberLookup) (releaseMemberLookup as () => void)();
+      api.pauseJobPolling();
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+
+  it('Astra F6: enabling Skip Private Feeds mid-lookup aborts private capture before /queue', async () => {
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    let releaseLookup: (() => void) | null = null;
+    let queueCalls = 0;
+
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/api/notes/lookup')) {
+        await new Promise<void>((resolve) => {
+          releaseLookup = resolve;
+        });
+        return new Response(JSON.stringify({ status: 'miss' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/notes/queue')) {
+        queueCalls += 1;
+        return new Response(JSON.stringify({ status: 'queued', jobId: 'job-priv-leaked' }), {
+          status: 202,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    const store = h.notesService.usePineNotesStore;
+    store.setState({ initialized: true, wallet: fundedWallet, preferences: { ...autoPrefs, skipPrivateFeeds: false } });
+    const api = store.getState() as unknown as {
+      captureEpisodeNow: (input: Record<string, unknown>, opts?: Record<string, unknown>) => Promise<EpisodeNote>;
+      pauseJobPolling: () => void;
+    };
+    const privEp = {
+      episodeId: 'ep-r2-f6',
+      podcastId: 'pod-priv-f6',
+      podcastTitle: 'Members',
+      episodeTitle: 'Private Ep',
+      feedUrl: 'https://feeds.example.com/members?token=secret',
+      episodeGuid: 'guid-r2-f6',
+      mediaUrl: 'https://cdn.example.com/member-f6.mp3',
+      durationSec: 1800,
+    };
+
+    try {
+      // Automatic capture: enabling skipPrivateFeeds mid-lookup aborts cleanly before /queue.
+      const autoP = api.captureEpisodeNow(privEp, { isAutoCapture: true });
+      for (let i = 0; i < 50 && !releaseLookup; i += 1) await new Promise((r) => setImmediate(r));
+      assert.ok(releaseLookup);
+      store.setState({ preferences: { ...autoPrefs, skipPrivateFeeds: true } });
+      releaseLookup!();
+      await autoP;
+      assert.equal(queueCalls, 0, 'automatic private capture MUST NOT call /queue after skipPrivateFeeds enabled');
+
+      // Manual capture (without allowPrivateOverride): enabling skipPrivateFeeds mid-lookup blocks before /queue without saving failed.
+      releaseLookup = null;
+      store.setState({ preferences: { ...autoPrefs, skipPrivateFeeds: false } });
+      const manualP = api.captureEpisodeNow(privEp);
+      for (let i = 0; i < 50 && !releaseLookup; i += 1) await new Promise((r) => setImmediate(r));
+      assert.ok(releaseLookup);
+      store.setState({ preferences: { ...autoPrefs, skipPrivateFeeds: true } });
+      releaseLookup!();
+      await assert.rejects(
+        () => manualP,
+        (err: unknown) =>
+          typeof err === 'object' && err !== null && (err as { code?: string }).code === 'INVALID_INPUT'
+      );
+      assert.equal(queueCalls, 0, 'manual capture without override MUST NOT call /queue after skipPrivateFeeds enabled');
+      const key = computeEpisodeKey({ feedUrl: privEp.feedUrl, guid: privEp.episodeGuid });
+      assert.equal(store.getState().notesByKey[key], undefined, 'privacy block before dispatch does not persist a failed note');
+    } finally {
+      if (releaseLookup) (releaseLookup as () => void)();
+      api.pauseJobPolling();
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+
+  it('Astra F11: automatic capture honors server Retry-After (numeric and HTTP-date) without blocking manual capture', async () => {
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    const origNow = Date.now;
+    let fakeNow = FIXED_NOW_MS;
+    Date.now = () => fakeNow;
+    let lookupCalls = 0;
+    let queueCalls = 0;
+    let mode: '429_numeric' | '429_date' | 'ok' = '429_numeric';
+
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/api/notes/lookup')) {
+        lookupCalls += 1;
+        return new Response(JSON.stringify({ status: 'miss' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/notes/queue')) {
+        queueCalls += 1;
+        if (mode === '429_numeric') {
+          return new Response(JSON.stringify({ error: 'RATE_LIMITED' }), {
+            status: 429,
+            headers: { 'content-type': 'application/json', 'retry-after': '120' },
+          });
+        }
+        if (mode === '429_date') {
+          const futureDate = new Date(fakeNow + 45_000).toUTCString();
+          return new Response(JSON.stringify({ error: 'RATE_LIMITED' }), {
+            status: 429,
+            headers: { 'content-type': 'application/json', 'retry-after': futureDate },
+          });
+        }
+        return new Response(JSON.stringify({ status: 'queued', jobId: `job-f11-${queueCalls}` }), {
+          status: 202,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    const store = h.notesService.usePineNotesStore;
+    store.setState({ initialized: true, wallet: fundedWallet, preferences: autoPrefs });
+    const api = store.getState() as unknown as {
+      onEpisodeListened: (input: Record<string, unknown>) => Promise<EpisodeNote | null>;
+      captureEpisodeNow: (input: Record<string, unknown>, opts?: Record<string, unknown>) => Promise<EpisodeNote>;
+      pauseJobPolling: () => void;
+    };
+    const ep1 = {
+      episodeId: 'ep-r2-f11-1',
+      podcastId: 'pod-f11',
+      podcastTitle: 'Show',
+      episodeTitle: 'Ep 1',
+      feedUrl: 'https://feeds.example.com/f11.xml',
+      episodeGuid: 'guid-r2-f11-1',
+      mediaUrl: 'https://cdn.example.com/f11-1.mp3',
+      durationSec: 1800,
+    };
+    const ep2 = {
+      ...ep1,
+      episodeId: 'ep-r2-f11-2',
+      episodeGuid: 'guid-r2-f11-2',
+      mediaUrl: 'https://cdn.example.com/f11-2.mp3',
+    };
+
+    try {
+      // 1. 429 with numeric Retry-After: 120 holds automatic capture for 120s (and stores no note).
+      assert.equal(await api.onEpisodeListened(ep1), null);
+      assert.equal(lookupCalls, 1);
+      assert.equal(queueCalls, 1);
+      assert.equal(store.getState().notesByKey[computeEpisodeKey({ feedUrl: ep1.feedUrl, guid: ep1.episodeGuid })], undefined);
+
+      // Immediate replay of ep1 and ep2 during cooldown sends ZERO requests.
+      mode = 'ok';
+      assert.equal(await api.onEpisodeListened(ep1), null);
+      assert.equal(await api.onEpisodeListened(ep2), null);
+      assert.equal(lookupCalls, 1, 'automatic replays must honor Retry-After: 120');
+      assert.equal(queueCalls, 1);
+
+      // Manual tap during cooldown STILL runs!
+      const manual = await api.captureEpisodeNow(ep2);
+      assert.equal(manual.status, 'queued');
+      assert.equal(lookupCalls, 2);
+      assert.equal(queueCalls, 2);
+
+      // 119s later: still held for automatic capture.
+      fakeNow += 119_000;
+      assert.equal(await api.onEpisodeListened(ep1), null);
+      assert.equal(lookupCalls, 2);
+
+      // 120s elapsed: hold expired; test HTTP-date Retry-After (+45s)!
+      fakeNow += 1_000;
+      mode = '429_date';
+      assert.equal(await api.onEpisodeListened(ep1), null);
+      assert.equal(lookupCalls, 3);
+      assert.equal(queueCalls, 3);
+
+      mode = 'ok';
+      fakeNow += 44_000;
+      assert.equal(await api.onEpisodeListened(ep1), null);
+      assert.equal(lookupCalls, 3, 'HTTP-date Retry-After holds for 45s');
+
+      fakeNow += 1_000;
+      const captured = await api.onEpisodeListened(ep1);
+      assert.equal(captured?.status, 'queued');
+      assert.equal(lookupCalls, 4);
+      assert.equal(queueCalls, 4);
+
+      // Verify per-episode 500 hold (default 15s) blocks that episode without blocking another episode,
+      // and disconnectCreditKey clears active holds cleanly.
+      const ep3 = { ...ep1, episodeId: 'ep-r2-f11-3', episodeGuid: 'guid-r2-f11-3', mediaUrl: 'https://cdn.example.com/f11-3.mp3' };
+      const ep4 = { ...ep1, episodeId: 'ep-r2-f11-4', episodeGuid: 'guid-r2-f11-4', mediaUrl: 'https://cdn.example.com/f11-4.mp3' };
+      const prevFetch = globalThis.fetch;
+      let f500Lookups = 0;
+      globalThis.fetch = (async (input: string | URL | Request) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.endsWith('/api/notes/lookup')) {
+          f500Lookups += 1;
+          if (f500Lookups === 1) {
+            return new Response(JSON.stringify({ error: 'SERVER_ERROR' }), {
+              status: 500,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          return new Response(JSON.stringify({ status: 'miss' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (url.endsWith('/api/notes/queue')) {
+          return new Response(JSON.stringify({ status: 'queued', jobId: 'job-f11-ep4' }), {
+            status: 202,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      }) as typeof fetch;
+      try {
+        assert.equal(await api.onEpisodeListened(ep3), null);
+        assert.equal(f500Lookups, 1);
+        // Immediate replay of ep3 is held for default 15s.
+        assert.equal(await api.onEpisodeListened(ep3), null);
+        assert.equal(f500Lookups, 1, 'HTTP 500 without Retry-After holds failing episode for default 15s');
+        // Different episode ep4 is NOT blocked by ep3's per-episode 500 hold!
+        const ep4Res = await api.onEpisodeListened(ep4);
+        assert.equal(ep4Res?.status, 'queued');
+        assert.equal(f500Lookups, 2, 'per-episode 500 hold does not block other episodes');
+      } finally {
+        globalThis.fetch = prevFetch;
+      }
+    } finally {
+      Date.now = origNow;
+      api.pauseJobPolling();
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+
+  it('Carbon Phase 2 Blocker 1: offline 120s trigger does not burn notesNotifiedEpisodeIds and in-place resume retries online', async () => {
+    const storeSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../../src/store/usePineStore.ts'),
+      'utf8'
+    );
+    const triggerStart = storeSrc.indexOf('const triggerPineNotesCapture = ');
+    const triggerEnd = storeSrc.indexOf('const flushSmartSpeedSaved = ', triggerStart);
+    assert.ok(triggerStart !== -1 && triggerEnd > triggerStart);
+    const triggerFn = storeSrc.slice(triggerStart, triggerEnd);
+    const offlineGuardIdx = triggerFn.indexOf("if (get().networkBlockKind === 'offline') return;");
+    const addNotifiedIdx = triggerFn.indexOf('notesNotifiedEpisodeIds.add(episode.id);');
+    assert.ok(
+      offlineGuardIdx !== -1 && addNotifiedIdx !== -1 && offlineGuardIdx < addNotifiedIdx,
+      'triggerPineNotesCapture must check offline BEFORE adding to notesNotifiedEpisodeIds'
+    );
+
+    // In-place resume (`togglePlayPause` both local-switch and direct play) and `external_resume` clear `notesNotifiedEpisodeIds`.
+    const extStart = storeSrc.indexOf("if (transition !== 'external_resume') return;");
+    const extEnd = storeSrc.indexOf('audioController.setSmartSpeedListener', extStart);
+    assert.ok(extStart !== -1 && extEnd > extStart);
+    assert.ok(
+      storeSrc.slice(extStart, extEnd).includes('notesNotifiedEpisodeIds.delete(ep.id);'),
+      'external_resume must clear notesNotifiedEpisodeIds so online resume retries Automatic Notes'
+    );
+
+    const toggleStart = storeSrc.indexOf("if (switchResult === 'switched') {");
+    const toggleEnd = storeSrc.indexOf('audioController.play();', toggleStart);
+    assert.ok(toggleStart !== -1 && toggleEnd > toggleStart);
+    const toggleSlice = storeSrc.slice(toggleStart, toggleEnd);
+    assert.equal(
+      toggleSlice.split('notesNotifiedEpisodeIds.delete(epId);').length - 1,
+      2,
+      'togglePlayPause must clear notesNotifiedEpisodeIds on both local-switch resume and standard in-place resume'
+    );
+
+    // Also verify onEpisodeListened returns null (not an unpersisted baseNote) when aborted mid-flight.
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    let releaseLookup: (() => void) | null = null;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/api/notes/lookup')) {
+        await new Promise<void>((resolve) => {
+          releaseLookup = resolve;
+        });
+        return new Response(JSON.stringify({ status: 'miss' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    const store = h.notesService.usePineNotesStore;
+    store.setState({ initialized: true, wallet: fundedWallet, preferences: autoPrefs });
+    const api = store.getState() as unknown as {
+      onEpisodeListened: (input: Record<string, unknown>) => Promise<EpisodeNote | null>;
+      pauseJobPolling: () => void;
+    };
+    const ep = {
+      episodeId: 'ep-r2-b1',
+      podcastId: 'pod-b1',
+      podcastTitle: 'Show',
+      episodeTitle: 'Abort Null Ep',
+      feedUrl: 'https://feeds.example.com/b1.xml',
+      episodeGuid: 'guid-r2-b1',
+      mediaUrl: 'https://cdn.example.com/b1.mp3',
+      durationSec: 1800,
+    };
+
+    try {
+      const p = api.onEpisodeListened(ep);
+      for (let i = 0; i < 50 && !releaseLookup; i += 1) await new Promise((r) => setImmediate(r));
+      assert.ok(releaseLookup);
+      store.setState({ preferences: { ...autoPrefs, autoCaptureListened: false } });
+      releaseLookup!();
+      const res = await p;
+      assert.equal(res, null, 'mid-flight aborted onEpisodeListened must return null, never a phantom unpersisted baseNote');
+    } finally {
+      if (releaseLookup) (releaseLookup as () => void)();
+      api.pauseJobPolling();
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+
+  it('Carbon Phase 2 Blocker 2: wallet switch mid-/queue never stores Wallet A jobId or polls/bills Wallet B', async () => {
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    const keyA = SAMPLE_CREDIT_KEY;
+    const keyB = `pine_${'d'.repeat(64)}`;
+    let releaseQueue: (() => void) | null = null;
+    const polledUrls: { url: string; auth: string }[] = [];
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const auth = new Headers(init?.headers).get('authorization') ?? '';
+      if (url.endsWith('/api/notes/wallet/balance') || url.endsWith('/api/notes/wallet')) {
+        return new Response(JSON.stringify({ balanceMicros: 800_000, balanceUsd: 0.8 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/notes/archive/list')) {
+        return new Response(JSON.stringify({ items: [], totalBytes: 0, estimatedMonthlyMicros: 0 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/notes/lookup')) {
+        return new Response(JSON.stringify({ status: 'miss' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/notes/queue')) {
+        await new Promise<void>((resolve) => {
+          releaseQueue = resolve;
+        });
+        return new Response(JSON.stringify({ status: 'queued', jobId: 'job-owned-by-wallet-A' }), {
+          status: 202,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/notes/jobs/')) {
+        polledUrls.push({ url, auth });
+        return new Response(JSON.stringify({ status: 'processing', jobId: 'job-owned-by-wallet-A' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    const store = h.notesService.usePineNotesStore;
+    store.setState({ initialized: true, wallet: { ...fundedWallet, creditKey: keyA }, preferences: autoPrefs });
+    const api = store.getState() as unknown as {
+      captureEpisodeNow: (input: Record<string, unknown>, opts?: Record<string, unknown>) => Promise<EpisodeNote>;
+      restoreCreditKey: (k: string) => Promise<NotesWalletState>;
+      pollPendingJobs: () => Promise<{ completed: number; failed: number }>;
+      pauseJobPolling: () => void;
+    };
+    const ep = {
+      episodeId: 'ep-r2-b2',
+      podcastId: 'pod-b2',
+      podcastTitle: 'Members Show',
+      episodeTitle: 'Wallet Switch Queue Ep',
+      feedUrl: 'https://members.example.com/b2.xml?token=secret',
+      episodeGuid: 'guid-r2-b2',
+      mediaUrl: 'https://cdn.example.com/sig-a/b2.mp3',
+      durationSec: 1800,
+    };
+    const epKey = computeEpisodeKey({ feedUrl: ep.feedUrl, guid: ep.episodeGuid });
+
+    try {
+      // 1. Wallet A starts capture -> lookup misses -> `/queue` is dispatched under Wallet A.
+      const p = api.captureEpisodeNow(ep, { isAutoCapture: true });
+      for (let i = 0; i < 50 && !releaseQueue; i += 1) await new Promise((r) => setImmediate(r));
+      assert.ok(releaseQueue, '/queue dispatched under Wallet A');
+
+      // 2. While Wallet A's `/queue` is in flight, listener switches to Wallet B.
+      await api.restoreCreditKey(keyB);
+      assert.equal(store.getState().wallet.creditKey, keyB);
+
+      // 3. Wallet A's `/queue` responds `{ status: 'queued', jobId: 'job-owned-by-wallet-A' }`.
+      releaseQueue!();
+      await p;
+
+      const saved = store.getState().notesByKey[epKey];
+      assert.ok(saved, 'pinned note persisted as pending_backfill to preserve original server key');
+      assert.equal(saved?.status, 'pending_backfill', 'must NOT save status queued under Wallet B');
+      assert.equal(saved?.jobId, undefined, 'must NOT save Wallet A jobId under Wallet B');
+      assert.equal(saved?.mediaUrl, ep.mediaUrl, 'original private mediaUrl stays pinned');
+      assert.ok(saved?.privateSourceHash, 'original privateSourceHash stays pinned');
+
+      // 4. Polling under Wallet B MUST NOT touch Wallet A's jobId!
+      await api.pollPendingJobs();
+      assert.equal(polledUrls.length, 0, 'pollPendingJobs under Wallet B must NEVER poll Wallet A jobId');
+    } finally {
+      if (releaseQueue) (releaseQueue as () => void)();
+      api.pauseJobPolling();
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+
+  it('Final-check Neon F1 (HIGH): manual or manual-joined capture aborts before /queue and fallback /lookup after mid-lookup wallet switch or disconnect', async () => {
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    const keyA = SAMPLE_CREDIT_KEY;
+    const keyB = `pine_${'e'.repeat(64)}`;
+    let releaseLookup: (() => void) | null = null;
+    const lookupAuths: string[] = [];
+    const queueAuths: string[] = [];
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const auth = new Headers(init?.headers).get('authorization') ?? '';
+      if (url.endsWith('/api/notes/wallet/balance') || url.endsWith('/api/notes/wallet')) {
+        return new Response(JSON.stringify({ balanceMicros: 800_000, balanceUsd: 0.8 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/notes/archive/list')) {
+        return new Response(JSON.stringify({ items: [], totalBytes: 0, estimatedMonthlyMicros: 0 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/notes/lookup')) {
+        lookupAuths.push(auth);
+        await new Promise<void>((resolve) => {
+          releaseLookup = resolve;
+        });
+        return new Response(JSON.stringify({ status: 'miss' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/notes/queue')) {
+        queueAuths.push(auth);
+        return new Response(JSON.stringify({ status: 'queued', jobId: 'job-billed-old-wallet' }), {
+          status: 202,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    const store = h.notesService.usePineNotesStore;
+    store.setState({ initialized: true, wallet: { ...fundedWallet, creditKey: keyA }, preferences: autoPrefs, lastError: null });
+    const api = store.getState() as unknown as {
+      captureEpisodeNow: (input: Record<string, unknown>, opts?: Record<string, unknown>) => Promise<EpisodeNote>;
+      runBackfillForPending: () => Promise<{ readyCount: number; queuedCount: number; stoppedForCredits: boolean; stoppedForOutage: boolean; failedCount: number }>;
+      restoreCreditKey: (k: string) => Promise<NotesWalletState>;
+      disconnectCreditKey: () => Promise<void>;
+      pauseJobPolling: () => void;
+    };
+    const ep = {
+      episodeId: 'ep-fc-f1',
+      podcastId: 'pod-fc-f1',
+      podcastTitle: 'Show',
+      episodeTitle: 'Manual Switch Mid-Lookup',
+      feedUrl: 'https://feeds.example.com/fc-f1.xml',
+      episodeGuid: 'guid-fc-f1',
+      mediaUrl: 'https://cdn.example.com/fc-f1.mp3',
+      durationSec: 1800,
+    };
+    const epKey1 = computeEpisodeKey({ feedUrl: ep.feedUrl, guid: ep.episodeGuid });
+
+    try {
+      // Case 1: Manual capture starts /lookup under Wallet A; listener switches to Wallet B before /lookup misses.
+      const manualP = api.captureEpisodeNow(ep);
+      for (let i = 0; i < 50 && !releaseLookup; i += 1) await new Promise((r) => setImmediate(r));
+      assert.ok(releaseLookup, 'initial /lookup dispatched');
+      await api.restoreCreditKey(keyB);
+      releaseLookup!();
+      releaseLookup = null;
+      await assert.rejects(manualP, /wallet changed/i, 'manual abort must reject cleanly instead of resolving a phantom baseNote');
+
+      assert.equal(queueAuths.length, 0, 'manual capture MUST NOT bill old Wallet A on /queue after wallet switch');
+      assert.equal(lookupAuths.length, 1, 'no fallback /lookup under old wallet');
+      assert.equal(store.getState().notesByKey[epKey1], undefined, 'manual wallet-change abort must NOT persist a failed note');
+      assert.equal(store.getState().lastError, null, 'manual wallet-change abort must NOT pollute lastError');
+
+      // Case 2: Auto capture joined by manual tap under Wallet B; listener disconnects Wallet B before /lookup misses.
+      const ep2 = { ...ep, episodeId: 'ep-fc-f1-2', episodeGuid: 'guid-fc-f1-2' };
+      const epKey2 = computeEpisodeKey({ feedUrl: ep2.feedUrl, guid: ep2.episodeGuid });
+      const autoP = api.captureEpisodeNow(ep2, { isAutoCapture: true });
+      const joinedManualP = api.captureEpisodeNow(ep2);
+      for (let i = 0; i < 50 && !releaseLookup; i += 1) await new Promise((r) => setImmediate(r));
+      assert.ok(releaseLookup);
+      await api.disconnectCreditKey();
+      releaseLookup!();
+      releaseLookup = null;
+      await assert.rejects(autoP, /wallet changed/i);
+      await assert.rejects(joinedManualP, /wallet changed/i);
+
+      assert.equal(queueAuths.length, 0, 'manual-joined capture MUST NOT bill disconnected Wallet B on /queue');
+      assert.equal(store.getState().notesByKey[epKey2], undefined, 'manual-joined wallet-change abort must NOT persist a failed note');
+
+      // Case 3: runBackfillForPending stops cleanly without incrementing failedCount on mid-lookup wallet switch.
+      store.setState({ wallet: { ...fundedWallet, creditKey: keyA }, lastError: null });
+      const pending1 = createLocalEpisodeNoteStub({ ...ep, episodeId: 'ep-bf-1', episodeGuid: 'guid-bf-1', status: 'pending_backfill' });
+      const pending2 = createLocalEpisodeNoteStub({ ...ep, episodeId: 'ep-bf-2', episodeGuid: 'guid-bf-2', status: 'pending_backfill' });
+      await h.notesStorage.NotesStorage.upsertNote(pending1);
+      await h.notesStorage.NotesStorage.upsertNote(pending2);
+      store.setState({
+        notes: [pending1, pending2],
+        notesByKey: { [pending1.episodeKey]: pending1, [pending2.episodeKey]: pending2 },
+      });
+      const bfP = api.runBackfillForPending();
+      for (let i = 0; i < 50 && !releaseLookup; i += 1) await new Promise((r) => setImmediate(r));
+      assert.ok(releaseLookup);
+      await api.restoreCreditKey(keyB);
+      releaseLookup!();
+      releaseLookup = null;
+      const bfRes = await bfP;
+      assert.equal(bfRes.failedCount, 0, 'runBackfillForPending must break without incrementing failedCount on wallet change');
+      assert.equal(lookupAuths.length, 3, 'runBackfillForPending must not continue looping to pending2 after wallet switch');
+      assert.equal(queueAuths.length, 0);
+    } finally {
+      if (releaseLookup) (releaseLookup as () => void)();
+      api.pauseJobPolling();
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+
+  it('Final-check Neon F2 (HIGH): wallet switch during computeLocalFileAudioHash binds Wallet B atomically and keeps Wallet B paid jobId', async () => {
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    const keyA = SAMPLE_CREDIT_KEY;
+    const keyB = `pine_${'f'.repeat(64)}`;
+    let releaseHash: (() => void) | null = null;
+    const queueAuths: string[] = [];
+
+    const notesStorageMod = h.notesStorage as unknown as {
+      computeLocalFileAudioHash: (path: string) => Promise<string | undefined>;
+    };
+    const origHash = notesStorageMod.computeLocalFileAudioHash;
+    notesStorageMod.computeLocalFileAudioHash = async () => {
+      await new Promise<void>((resolve) => {
+        releaseHash = resolve;
+      });
+      return `spruce-audio-fp-v1:${'a'.repeat(64)}`;
+    };
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const auth = new Headers(init?.headers).get('authorization') ?? '';
+      if (url.endsWith('/api/notes/wallet/balance') || url.endsWith('/api/notes/wallet')) {
+        return new Response(JSON.stringify({ balanceMicros: 900_000, balanceUsd: 0.9 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/notes/archive/list')) {
+        return new Response(JSON.stringify({ items: [], totalBytes: 0, estimatedMonthlyMicros: 0 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/notes/lookup')) {
+        return new Response(JSON.stringify({ status: 'miss' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/notes/queue')) {
+        queueAuths.push(auth);
+        return new Response(JSON.stringify({ status: 'queued', jobId: 'job-wallet-B' }), {
+          status: 202,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    const store = h.notesService.usePineNotesStore;
+    store.setState({ initialized: true, wallet: { ...fundedWallet, creditKey: keyA }, preferences: autoPrefs });
+    const api = store.getState() as unknown as {
+      captureEpisodeNow: (input: Record<string, unknown>, opts?: Record<string, unknown>) => Promise<EpisodeNote>;
+      restoreCreditKey: (k: string) => Promise<NotesWalletState>;
+      pauseJobPolling: () => void;
+    };
+    const ep = {
+      episodeId: 'ep-fc-f2',
+      podcastId: 'pod-fc-f2',
+      podcastTitle: 'Show',
+      episodeTitle: 'Switch During Hash Ep',
+      feedUrl: 'https://feeds.example.com/fc-f2.xml',
+      episodeGuid: 'guid-fc-f2',
+      mediaUrl: 'https://cdn.example.com/fc-f2.mp3',
+      localFilePath: 'file:///tmp/ep-fc-f2.mp3',
+      durationSec: 1800,
+    };
+    const epKey = computeEpisodeKey({ feedUrl: ep.feedUrl, guid: ep.episodeGuid });
+
+    try {
+      const p = api.captureEpisodeNow(ep);
+      for (let i = 0; i < 50 && !releaseHash; i += 1) await new Promise((r) => setImmediate(r));
+      assert.ok(releaseHash, 'capture paused inside computeLocalFileAudioHash');
+
+      // Switch to Wallet B while local audio hashing is in flight.
+      await api.restoreCreditKey(keyB);
+      assert.equal(store.getState().wallet.creditKey, keyB);
+
+      releaseHash!();
+      releaseHash = null;
+      const result = await p;
+
+      assert.equal(queueAuths.length, 1);
+      assert.equal(queueAuths[0], `Bearer ${keyB}`, '/queue billed active Wallet B');
+      const saved = store.getState().notesByKey[epKey];
+      assert.equal(result.status, 'queued');
+      assert.equal(result.jobId, 'job-wallet-B');
+      assert.equal(saved?.status, 'queued', 'Wallet B paid job must stay queued (not falsely stripped to pending_backfill)');
+      assert.equal(saved?.jobId, 'job-wallet-B', 'Wallet B paid jobId must be preserved for polling');
+    } finally {
+      if (releaseHash) (releaseHash as () => void)();
+      notesStorageMod.computeLocalFileAudioHash = origHash;
+      api.pauseJobPolling();
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+
+  it('Final-check Neon F3 / Carbon F1 (MEDIUM): NETWORK auto-capture records cooldown hold, onEpisodeListened reports transient deferral, and completion retries', async () => {
+    const storeSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../../src/store/usePineStore.ts'),
+      'utf8'
+    );
+    const triggerStart = storeSrc.indexOf('const triggerPineNotesCapture = ');
+    const triggerEnd = storeSrc.indexOf('const flushSmartSpeedSaved = ', triggerStart);
+    assert.ok(triggerStart !== -1 && triggerEnd > triggerStart);
+    const triggerFn = storeSrc.slice(triggerStart, triggerEnd);
+    assert.ok(
+      triggerFn.includes('onTransientDefer'),
+      'triggerPineNotesCapture must pass onTransientDefer so transient auto-capture deferral releases notesNotifiedEpisodeIds gated by cooldown'
+    );
+
+    const finishedStart = storeSrc.indexOf('const recordEpisodeFinished = ');
+    const finishedEnd = storeSrc.indexOf('const handleEpisodeCompleted = ', finishedStart);
+    assert.ok(finishedStart !== -1 && finishedEnd > finishedStart);
+    const finishedFn = storeSrc.slice(finishedStart, finishedEnd);
+    const deleteIdx = finishedFn.indexOf('notesNotifiedEpisodeIds.delete(episode.id);');
+    const triggerCallIdx = finishedFn.indexOf('triggerPineNotesCapture(episode, podcast);');
+    assert.ok(
+      deleteIdx !== -1 && triggerCallIdx !== -1 && deleteIdx < triggerCallIdx,
+      'recordEpisodeFinished must clear notesNotifiedEpisodeIds before calling triggerPineNotesCapture'
+    );
+
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    let lookupCalls = 0;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/api/notes/lookup')) {
+        lookupCalls += 1;
+        throw new TypeError('Network request failed');
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    const store = h.notesService.usePineNotesStore;
+    store.setState({ initialized: true, wallet: fundedWallet, preferences: autoPrefs });
+    const api = store.getState() as unknown as {
+      onEpisodeListened: (
+        input: Record<string, unknown>,
+        opts?: { onTransientDefer?: (retryAfterMs: number) => void }
+      ) => Promise<EpisodeNote | null>;
+      pauseJobPolling: () => void;
+    };
+    const ep = {
+      episodeId: 'ep-fc-f3',
+      podcastId: 'pod-fc-f3',
+      podcastTitle: 'Show',
+      episodeTitle: 'Transient Network Ep',
+      feedUrl: 'https://feeds.example.com/fc-f3.xml',
+      episodeGuid: 'guid-fc-f3',
+      mediaUrl: 'https://cdn.example.com/fc-f3.mp3',
+      durationSec: 1800,
+    };
+
+    try {
+      const deferTimes: number[] = [];
+      const before = Date.now();
+      const first = await api.onEpisodeListened(ep, {
+        onTransientDefer: (ms) => deferTimes.push(ms),
+      });
+      assert.equal(first, null);
+      assert.equal(lookupCalls, 1);
+      assert.equal(deferTimes.length, 1, 'NETWORK failure must report transient deferral');
+      assert.ok(
+        deferTimes[0] >= before + 10_000,
+        `NETWORK failure must record bounded per-episode hold (~15s), got ${deferTimes[0] - before}ms`
+      );
+
+      // Immediate retry while held must NOT issue another fetch and must still report the hold timestamp.
+      const second = await api.onEpisodeListened(ep, {
+        onTransientDefer: (ms) => deferTimes.push(ms),
+      });
+      assert.equal(second, null);
+      assert.equal(lookupCalls, 1, 'active NETWORK hold must suppress busy-loop fetches');
+      assert.equal(deferTimes.length, 2, 'active hold must report transient deferral');
+      assert.ok(deferTimes[1] >= before + 10_000);
+    } finally {
+      api.pauseJobPolling();
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+
+  it('Final-check Carbon F2 (LOW): manual capture arriving during error-persistence SQLite write does not join the dying rejection', async () => {
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    let lookupCalls = 0;
+    let releaseUpsert: (() => void) | null = null;
+    let pausedOnce = false;
+
+    const origUpsert = h.notesStorage.NotesStorage.upsertNote.bind(h.notesStorage.NotesStorage);
+    h.notesStorage.NotesStorage.upsertNote = async (note, others) => {
+      if (!pausedOnce && note.status === 'failed') {
+        pausedOnce = true;
+        await new Promise<void>((resolve) => {
+          releaseUpsert = resolve;
+        });
+      }
+      return origUpsert(note, others);
+    };
+
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/api/notes/lookup')) {
+        lookupCalls += 1;
+        if (lookupCalls === 1) {
+          return new Response(JSON.stringify({ error: 'Bad request' }), {
+            status: 400,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            status: 'ready',
+            note: {
+              summary: 'Recovered summary',
+              keyTakeaways: ['Takeaway 1'],
+              notesMarkdown: '# Recovered',
+              transcriptText: 'Transcript',
+              adSegments: [],
+              possibleAdSegments: [],
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    const store = h.notesService.usePineNotesStore;
+    store.setState({ initialized: true, wallet: fundedWallet, preferences: autoPrefs });
+    const api = store.getState() as unknown as {
+      captureEpisodeNow: (input: Record<string, unknown>, opts?: Record<string, unknown>) => Promise<EpisodeNote>;
+      pauseJobPolling: () => void;
+    };
+    const ep = {
+      episodeId: 'ep-fc-c2',
+      podcastId: 'pod-fc-c2',
+      podcastTitle: 'Show',
+      episodeTitle: 'Dying Catch Join Ep',
+      feedUrl: 'https://feeds.example.com/fc-c2.xml',
+      episodeGuid: 'guid-fc-c2',
+      mediaUrl: 'https://cdn.example.com/fc-c2.mp3',
+      durationSec: 1800,
+    };
+
+    try {
+      const autoP = api.captureEpisodeNow(ep, { isAutoCapture: true });
+      for (let i = 0; i < 50 && !releaseUpsert; i += 1) await new Promise((r) => setImmediate(r));
+      assert.ok(releaseUpsert, 'auto capture suspended in catch while persisting failed note');
+
+      // Manual tap arrives with identical joinKey while auto capture is persisting its failure!
+      const manualP = api.captureEpisodeNow(ep);
+
+      releaseUpsert!();
+      releaseUpsert = null;
+
+      await assert.rejects(autoP, /Bad request/);
+      const manualResult = await manualP;
+      assert.equal(manualResult.status, 'ready', 'manual capture must serialize behind dying failure and run a fresh lookup');
+      assert.equal(lookupCalls, 2);
+    } finally {
+      if (releaseUpsert) (releaseUpsert as () => void)();
+      h.notesStorage.NotesStorage.upsertNote = origUpsert;
+      api.pauseJobPolling();
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
 });

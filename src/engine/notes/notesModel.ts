@@ -795,6 +795,22 @@ export function isRetryableNotesError(err: unknown): boolean {
   );
 }
 
+/**
+ * Whether an Automatic Notes capture failure is transient (offline/network/timeout, HTTP 429,
+ * HTTP 408, or HTTP 5xx except NOT_CONFIGURED) and should not persist a terminal `failed` note
+ * before any paid `/queue` request is dispatched (ADR-056).
+ */
+export function isTransientAutoCaptureError(err: unknown): boolean {
+  if (isRetryableNotesError(err)) return true;
+  if (!(err instanceof NotesApiError)) return false;
+  if (err.code === 'NOT_CONFIGURED') return false;
+  if (err.statusCode === 408) return true;
+  if (err.code === 'SERVER_ERROR') {
+    return err.statusCode === undefined || err.statusCode >= 500;
+  }
+  return false;
+}
+
 export type NotesFetchLike = (
   input: string,
   init?: {
@@ -1399,6 +1415,9 @@ export function shouldAutoQueueEpisodeForNotes(params: {
 } {
   if (params.existingNoteStatus === 'ready' || params.existingNoteStatus === 'queued' || params.existingNoteStatus === 'processing') {
     return { action: 'skip', reason: 'already_captured' };
+  }
+  if (params.existingNoteStatus === 'failed') {
+    return { action: 'skip', reason: 'previous_failure' };
   }
 
   if (isPodcastExcludedFromNotes(params.feedUrl, params.preferences.excludedFeedUrls)) {
@@ -2940,10 +2959,18 @@ export function searchNotesLocally(
           )
         : [];
 
-  const hits: NoteSearchHit[] = [];
+  const primaryTokenSet = new Set(primaryTokens);
+  interface ScoredNoteCandidate {
+    doc: (typeof fieldDocs)[number];
+    score: number;
+    matchedFields: Set<string>;
+    matchedDateRange?: boolean;
+  }
+  const scoredCandidates: ScoredNoteCandidate[] = [];
 
   for (let i = 0; i < fieldDocs.length; i++) {
-    const { note, fields } = fieldDocs[i];
+    const doc = fieldDocs[i];
+    const { note, fields } = doc;
     const { len: docLen } = docTokenCounts[i];
 
     let score = 0;
@@ -2952,7 +2979,7 @@ export function searchNotesLocally(
 
     // Score each query token across weighted fields with BM25 TF saturation + IDF
     for (const token of allQueryTokens) {
-      const isPrimary = primaryTokens.includes(token);
+      const isPrimary = primaryTokenSet.has(token);
       const tokenWeight = isPrimary ? 1.0 : 0.48;
       const docFreq = df.get(token) ?? 0;
       const idf = Math.log(1 + (docCount - docFreq + 0.5) / (docFreq + 0.5));
@@ -3023,11 +3050,29 @@ export function searchNotesLocally(
       }
     }
 
+    scoredCandidates.push({ doc, score, matchedFields, matchedDateRange });
+  }
+
+  scoredCandidates.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    return (
+      (b.doc.note.listenedAt || b.doc.note.publishedAt) -
+      (a.doc.note.listenedAt || a.doc.note.publishedAt)
+    );
+  });
+
+  // Extract snippets, transcript slices, and topics ONLY for the winning top-K hits.
+  const winners = scoredCandidates.slice(0, options?.limit ?? 30);
+  const hits: NoteSearchHit[] = [];
+
+  for (let i = 0; i < winners.length; i++) {
+    const { doc, score, matchedFields, matchedDateRange } = winners[i];
+    const { note, bookmarks } = doc;
     const snippet = findBestSnippetAndTimestamp(
       note,
       allQueryTokens,
       phraseLower,
-      fieldDocs[i].bookmarks
+      bookmarks
     );
     const localExtracted =
       wantsClips || topicFilters.length > 0
@@ -3067,12 +3112,7 @@ export function searchNotesLocally(
     });
   }
 
-  hits.sort((a, b) => {
-    if (b.score !== a.score) return b.score - a.score;
-    return (b.note.listenedAt || b.note.publishedAt) - (a.note.listenedAt || a.note.publishedAt);
-  });
-
-  return hits.slice(0, options?.limit ?? 30);
+  return hits;
 }
 
 /**
@@ -3695,6 +3735,32 @@ export function normalizeServerNotePayload(
   };
 }
 
+const MIN_RETRY_AFTER_SEC = 1;
+const MAX_RETRY_AFTER_SEC = 3600;
+
+/**
+ * Parses an HTTP `Retry-After` header (delta-seconds or HTTP-date), clamped to `[1, 3600]` s.
+ * Returns `undefined` when absent, malformed, or already in the past.
+ */
+export function parseRetryAfterSec(
+  header: string | null | undefined,
+  nowMs = Date.now()
+): number | undefined {
+  if (!header) return undefined;
+  const trimmed = header.trim();
+  if (!trimmed) return undefined;
+  const numeric = Number(trimmed);
+  if (Number.isFinite(numeric)) {
+    if (numeric <= 0) return undefined;
+    return Math.min(MAX_RETRY_AFTER_SEC, Math.max(MIN_RETRY_AFTER_SEC, Math.ceil(numeric)));
+  }
+  const parsedMs = Date.parse(trimmed);
+  if (!Number.isFinite(parsedMs)) return undefined;
+  const deltaSec = Math.ceil((parsedMs - nowMs) / 1000);
+  if (deltaSec <= 0) return undefined;
+  return Math.min(MAX_RETRY_AFTER_SEC, Math.max(MIN_RETRY_AFTER_SEC, deltaSec));
+}
+
 async function fetchNotesJson(
   url: string,
   init: {
@@ -3747,15 +3813,13 @@ async function fetchNotesJson(
       }
     }
 
-    const retryHeader = res.headers?.get('retry-after');
-    const retryAfterSec = retryHeader ? Number(retryHeader) : undefined;
+    const retryAfterSec = parseRetryAfterSec(res.headers?.get('retry-after'));
 
     return {
       ok: res.ok,
       status: res.status,
       json,
-      retryAfterSec:
-        retryAfterSec && Number.isFinite(retryAfterSec) ? retryAfterSec : undefined,
+      retryAfterSec,
     };
   } catch (err) {
     if (err instanceof NotesApiError) throw err;
@@ -4889,8 +4953,9 @@ export async function searchNotesHybridPure(params: {
   });
 
   const localAllTopics = aggregateTopicsFromHits(localHits);
+  const hasReadyNotes = params.notes.some((n) => n.status === 'ready');
 
-  if (!trimmed || !params.useAi || !params.creditKey || !params.hasCredits) {
+  if (!trimmed || !hasReadyNotes || !params.useAi || !params.creditKey || !params.hasCredits) {
     return {
       query: trimmed,
       mode: 'local',

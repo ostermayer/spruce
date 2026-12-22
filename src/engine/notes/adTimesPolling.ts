@@ -46,7 +46,8 @@ export function isAdPollAudience(a: AdPollAudienceInput): boolean {
 export interface AdPollView {
   currentEpisodeId?: string | null;
   isPlaying: boolean;
-  nextEpisodeId?: string | null;
+  /** What Next would play; a thunk is evaluated lazily at most once, only when needed. */
+  nextEpisodeId?: string | null | (() => string | null | undefined);
   appInBackground: boolean;
   /**
    * The episode as it is now: whether it may be asked for at all (Smart Skip on, public,
@@ -57,15 +58,33 @@ export interface AdPollView {
 
 /** Whether someone is about to hear one of these episodes now, each read as it is now. */
 export function anyAdPollAudience(episodeIds: ReadonlySet<string>, view: AdPollView): boolean {
+  if (episodeIds.size === 0) return false;
+  let nextResolved = false;
+  let cachedNextId: string | null | undefined = null;
+  const resolveNextId = (): string | null | undefined => {
+    if (!nextResolved) {
+      nextResolved = true;
+      cachedNextId =
+        typeof view.nextEpisodeId === 'function' ? view.nextEpisodeId() : view.nextEpisodeId;
+    }
+    return cachedNextId;
+  };
+
   for (const episodeId of episodeIds) {
     const episode = view.episode(episodeId);
-    if (!episode) continue;
+    if (!episode || !episode.eligible) continue;
+    const plays = view.currentEpisodeId === episodeId && view.isPlaying;
+    if (view.appInBackground) {
+      if (plays) return true;
+      continue;
+    }
+    if (plays || episode.downloading) return true;
     const heard = isAdPollAudience({
       episodeId,
       currentEpisodeId: view.currentEpisodeId,
       isPlaying: view.isPlaying,
       downloading: episode.downloading,
-      nextEpisodeId: view.nextEpisodeId,
+      nextEpisodeId: resolveNextId(),
       appInBackground: view.appInBackground,
       smartSkipOn: episode.eligible,
     });
@@ -85,15 +104,37 @@ export interface AdAudienceSnapshot {
   playlists: readonly unknown[];
 }
 
+/** Direct Zustand store slice shape for zero-allocation `adAudienceChanged` comparisons. */
+export interface AdAudienceStoreSlice {
+  playback: {
+    currentEpisodeId: string | null;
+    isPlaying: boolean;
+    queueEpisodeIds: readonly string[];
+  };
+  episodes: readonly unknown[];
+  podcasts: readonly unknown[];
+  settings: unknown;
+  playlists: readonly unknown[];
+}
+
 /**
  * Whether a store change can move the audience: what plays, play or pause, the queue (Play
  * Next, edits), a download, Smart Skip or a show's privacy. The store replaces what changed.
  */
-export function adAudienceChanged(prev: AdAudienceSnapshot, next: AdAudienceSnapshot): boolean {
+export function adAudienceChanged(
+  prev: AdAudienceSnapshot | AdAudienceStoreSlice,
+  next: AdAudienceSnapshot | AdAudienceStoreSlice
+): boolean {
+  const prevCur = 'playback' in prev ? prev.playback.currentEpisodeId : prev.currentEpisodeId;
+  const nextCur = 'playback' in next ? next.playback.currentEpisodeId : next.currentEpisodeId;
+  if (prevCur !== nextCur) return true;
+  const prevPlaying = 'playback' in prev ? prev.playback.isPlaying : prev.isPlaying;
+  const nextPlaying = 'playback' in next ? next.playback.isPlaying : next.isPlaying;
+  if (prevPlaying !== nextPlaying) return true;
+  const prevQueue = 'playback' in prev ? prev.playback.queueEpisodeIds : prev.queueEpisodeIds;
+  const nextQueue = 'playback' in next ? next.playback.queueEpisodeIds : next.queueEpisodeIds;
+  if (prevQueue !== nextQueue) return true;
   return (
-    prev.currentEpisodeId !== next.currentEpisodeId ||
-    prev.isPlaying !== next.isPlaying ||
-    prev.queueEpisodeIds !== next.queueEpisodeIds ||
     prev.episodes !== next.episodes ||
     prev.podcasts !== next.podcasts ||
     prev.settings !== next.settings ||
@@ -139,6 +180,10 @@ export class AdTimesPollers {
 
   isPolling(episodeKey: string): boolean {
     return this.entries.has(episodeKey);
+  }
+
+  hasActive(): boolean {
+    return this.entries.size > 0;
   }
 
   /**

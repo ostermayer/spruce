@@ -9,6 +9,8 @@ import { createVideoLookup } from './videoLookup';
 export const sharedVideoLookup = createVideoLookup({
   loadCache: () => PineDatabase.loadVideoAlignCache(),
   saveCache: (cache) => PineDatabase.saveVideoAlignCache(cache),
+  loadShowMisses: () => PineDatabase.loadVideoShowMisses(),
+  saveShowMisses: (misses) => PineDatabase.saveVideoShowMisses(misses),
   fetchAlignment: (request) => fetchVideoAlignment(request),
   now: () => Date.now(),
 });
