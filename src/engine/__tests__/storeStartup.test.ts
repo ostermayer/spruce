@@ -5408,6 +5408,79 @@ describe('Hidden shows in the store', () => {
     });
   }
 
+  it('Carbon blocker 1: runRetentionCleanupAll sweeps hidden preview shows after purging their last download', async () => {
+    const f = fixture();
+    const expiredPlayedEp = {
+      ...f.parsed.episodes[0],
+      isPlayed: true,
+      playedAt: Date.now() - 48 * 3600_000,
+      downloadStatus: 'downloaded',
+      downloadedAutomatically: true,
+      localFileUri: 'file:///one',
+      isStarred: false,
+      bookmarks: [],
+    };
+    const settings = f.store.getState().settings as Record<string, unknown>;
+    f.store.setState({
+      podcasts: [f.hidden],
+      episodes: [expiredPlayedEp],
+      settings: { ...settings, autoDeletePlayed: 'after_24h' },
+    });
+    f.db.clearDownloadsBatch = async () => {};
+    const deleted = await (f.store.getState().runRetentionCleanupAll as () => Promise<number>)();
+    assert.equal(deleted, 1);
+    assert.equal(f.state().podcasts.length, 0, 'hidden show must be swept after runRetentionCleanupAll clears its last download');
+    assert.ok(f.saved.includes('delete'));
+  });
+
+  it('Carbon blocker 2: toggleEpisodeStarred never auto-downloads a hidden preview episode for an unlimited smart playlist', async () => {
+    const f = fixture();
+    const streamedPreviewEp = {
+      ...f.parsed.episodes[0],
+      isPlayed: false,
+      isArchived: false,
+      isStarred: false,
+      downloadStatus: 'not_downloaded',
+    };
+    const downloadCalls: string[] = [];
+    f.store.setState({
+      podcasts: [f.hidden],
+      episodes: [streamedPreviewEp],
+      playlists: [
+        {
+          id: 'pl_starred_auto',
+          name: 'Starred Auto',
+          icon: 'star',
+          isSmart: true,
+          sortOrder: 'newest_first',
+          continuousPlay: true,
+          rules: {
+            playStatus: 'any',
+            downloadStatus: 'any',
+            mediaType: 'any',
+            starred: 'starred',
+            podcastScope: 'all',
+            podcastIds: [],
+            age: 'any',
+            duration: 'any',
+            maxEpisodes: 0,
+            autoDownloadMatching: true,
+          },
+          manualEpisodeIds: [],
+          displayOrder: 0,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+      downloadEpisode: async (id: string) => {
+        downloadCalls.push(id);
+      },
+    });
+    f.db.updateEpisodeStarred = async () => {};
+    await (f.store.getState().toggleEpisodeStarred as (id: string) => Promise<void>)('one');
+    assert.deepEqual(downloadCalls, [], 'starring a hidden preview episode must NEVER trigger automatic download');
+  });
+
   it('final preview – declining cellular while the alert is up releases the new row', async () => {
     let buttons: { onPress?: () => void }[] = [];
     const [app, actions, storage] = loadInOrder([STORE, 'components/previewEpisodeAction.ts', 'engine/storage/database.ts'],

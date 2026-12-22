@@ -7515,7 +7515,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           !updatedEp.isArchived &&
           !updatedEp.isPlayed &&
           updatedEp.downloadStatus === 'not_downloaded' &&
-          !pod?.isImportedMedia
+          Boolean(pod && syncsAsSubscription(pod))
         ) {
           const autoPlaylists = latest.playlists.filter(
             (pl) => pl.isSmart && pl.rules?.autoDownloadMatching
@@ -8454,6 +8454,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         ),
       }));
       await PineDatabase.clearDownloadsBatch(idsToDelete);
+      await get().sweepHiddenShows();
       recordLog(
         'info',
         'Retention',
