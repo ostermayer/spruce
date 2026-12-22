@@ -3,7 +3,7 @@
 ## Current state
 
 - **Versions.** The last release is 1.0.4 (2026-12-16). `app.json` on `main` still says 1.0.4 (iOS build `2`, Android `versionCode` `12`). The next release is 1.0.6. There is no 1.0.5 release: finished work that was planned for 1.0.5 ships in 1.0.6. `release/1.0.6` sets version 1.0.6 with iOS build `13` and Android `versionCode` `13`. From 1.0.6 on, the iOS build number equals the Android `versionCode`. Bundle id and package `com.spruceapp.player`.
-- **Where 1.0.4 is.** The GitHub release `v1.0.4` carries the Android APK, build 11. It replaced build 10, which closed at launch. Build 2 for iOS and `versionCode` 12 for Android were prepared on 2026-12-17. The repo does not show which iOS version after 1.0.0 (build 4) is live on the App Store, or which Android build Zapstore serves (both unverified).
+- **Where 1.0.4 is.** The GitHub release `v1.0.4` carries the Android APK, build 11. It replaced build 10, which closed at launch. Build 2 for iOS and `versionCode` 12 for Android were prepared on 2026-12-17. The Zapstore release record for 1.0.4 still names build 10 (checked on its relay, 2026-12-22). The repo does not show which iOS version after 1.0.0 (build 4) is live on the App Store (unverified).
 - **Platforms.** iOS, the Android APK and Zapstore ship the same version and features together (ADR-036).
 - **SDK.** Expo SDK 58, React Native 0.88, React 19.3, TypeScript 6.0 (`package.json`).
 - **Released features (up to 1.0.4):** subscriptions and adaptive background refresh, audio and video playback, Smart Speed, Voice Boost, Smart Skip (with manual Skip Ad for possible ads and free ad finding for downloads), custom 0.05x playback speeds, chapters, smart and manual playlists, show priority levels, Continuous Play, downloads with retention rules, swipe-to-unsubscribe, discovery (search, Top Podcasts, Browse by Category), Watch Video with inline YouTube, clip links with a web page, Notes Library (Folders and Tree views), free My Notes editor, Notes & Transcripts with Credits & Spending history, Archive Mode with an Archive view, Value-for-Value zaps with unified Lightning wallet links and keysend amount confirmation, Pear P2P sync, optional gPodder/Nextcloud sync, OS cloud backup, Siri Shortcuts deep links, Apple CarPlay Audio (off until Apple approves the entitlement), appearance themes.
@@ -57,9 +57,9 @@ The standing device checks are under "Open platform threads".
 
 ### Owner actions, in order
 
-1. [ ] Approve the push of app `main`, and the push and deploy of the server's `main`. Server work is tracked in the private server repo.
+1. [ ] Point the Zapstore 1.0.4 release at build 11, or let 1.0.6 replace it. Pushes and server deploys need no separate approval once the multi-model review and all tests pass (owner, 2026-12-22).
 2. [ ] Run or approve the device checks above.
-3. [ ] **Check the published search price.** `DEFAULT_NOTES_PRICING` matches `/health` for Notes, transcripts and Archive (2026-12-22). The search price does not: the app's fallback is $0.002982, and `/health` returns $0.327109. Find out which one is right before release. `NOMINAL_CREDIT_USD` matches the packs in ADR-045.
+3. [x] **Published prices checked (2026-12-22).** `DEFAULT_NOTES_PRICING` matches `/health` for Notes, transcripts and Archive, and `NOMINAL_CREDIT_USD` matches the packs in ADR-045. `searchUsd` differs on purpose: `/health` publishes the most a search can hold at the admission limits, the listener pays the metered cost, and no screen shows the number.
 4. [ ] Finish the release branch: take in later `main` changes, set `package.json` to 1.0.6 (it still says 1.0.4), date the `[1.0.6]` changelog entry, and merge.
 5. [ ] Update the store texts for 1.0.6: `zapstore.yaml` (it still says "a dark player"), [app-store-submission.md](app-store-submission.md) (What's New, build number, and App Review notes for the new first player open, GLM F4) and [google-play-submission.md](google-play-submission.md) if Google Play is used.
 6. [ ] Build and sign both platforms from the same commit. Check the Bare Kit symbols before the iOS upload ([app-store-submission.md](app-store-submission.md), section 9).
