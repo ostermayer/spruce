@@ -8,8 +8,12 @@ import type { IconLayer, IconPalette, IconPicture } from './palettes';
 const SVG_OPEN = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">';
 const SVG_CLOSE = '</svg>';
 
-/** Android adaptive icon 66% safe-zone wrapper, matching assets/pine-logo-adaptive-fg.svg. */
-const SAFE_ZONE_OPEN = '<g transform="translate(512 512) scale(0.76) translate(-512 -512)">';
+// Classic's waves and Pixel's corners reach farther from the center.
+// Keep every visible pixel inside the Android 66 dp safe circle (108 dp layer).
+function safeZoneOpen(picture: IconPicture): string {
+  const scale = picture === 'classic' || picture === 'pixel' ? 0.70 : 0.76;
+  return '<g transform="translate(512 512) scale(' + scale + ') translate(-512 -512)">';
+}
 const SAFE_ZONE_CLOSE = '</g>';
 
 /** Exact feathered wild spruce silhouette from assets/pine-logo.svg. */
@@ -690,7 +694,7 @@ export function renderIconSvg(
         monoSubject = renderRetroSubject(picture, layer, palette, true).body;
         break;
     }
-    return assembleSvg([], `${SAFE_ZONE_OPEN}${monoSubject}${SAFE_ZONE_CLOSE}`);
+    return assembleSvg([], `${safeZoneOpen(picture)}${monoSubject}${SAFE_ZONE_CLOSE}`);
   }
 
   const defs: string[] = [];
@@ -752,7 +756,7 @@ export function renderIconSvg(
     }
 
     if (layer === 'foreground') {
-      parts.push(`${SAFE_ZONE_OPEN}${subjectBody}${SAFE_ZONE_CLOSE}`);
+      parts.push(`${safeZoneOpen(picture)}${subjectBody}${SAFE_ZONE_CLOSE}`);
     } else {
       parts.push(subjectBody);
     }

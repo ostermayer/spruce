@@ -119,39 +119,40 @@ export type AppIconSwitchOutcome =
 
 export interface SingleFlightIconSwitcher {
   isApplying: () => boolean;
+  subscribe: (listener: () => void) => () => void;
   apply: (choice: IconChoice) => Promise<AppIconSwitchOutcome>;
 }
 
-function normalizeObservedNativeName(raw: string | null | undefined): string | null {
-  if (typeof raw !== 'string') return null;
-  if (raw === '' || raw === 'Default') return null;
-  return raw;
-}
-
-/**
- * Enforces single-flight icon switching (two quick taps trigger one native call) and
- * verifies `getAppIconName()` after resolution so Android's silent catch block in
- * `expo-alternate-app-icons` cannot report a failed switch as success.
- */
+/** The native read must confirm the target, including the default alias. */
 export function createSingleFlightIconSwitcher(
   adapter: NativeAppIconAdapter
 ): SingleFlightIconSwitcher {
   let inFlight = false;
+  const listeners = new Set<() => void>();
+  function setApplying(value: boolean) {
+    inFlight = value;
+    for (const listener of listeners) listener();
+  }
 
   return {
     isApplying: () => inFlight,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
     apply: async (choice: IconChoice): Promise<AppIconSwitchOutcome> => {
       if (inFlight) return { status: 'ignored' };
-      inFlight = true;
+      setApplying(true);
       const targetNative = nativeIconName(choice);
       try {
         await adapter.setAlternateAppIcon(targetNative);
-        const observed = normalizeObservedNativeName(adapter.getAppIconName());
-        return observed === targetNative ? { status: 'ok' } : { status: 'failed' };
+        const observed = adapter.getAppIconName();
+        const active = observed === 'Default' ? null : observed;
+        return active === targetNative ? { status: 'ok' } : { status: 'failed' };
       } catch {
         return { status: 'failed' };
       } finally {
-        inFlight = false;
+        setApplying(false);
       }
     },
   };

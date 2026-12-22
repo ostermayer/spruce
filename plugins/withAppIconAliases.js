@@ -62,6 +62,16 @@ function stripAppIconAliasIntentFilters(androidManifest) {
     );
   }
 
+  // PackageManager.getLaunchIntentForPackage prefers MAIN/INFO. Existing
+  // playback and other notification intents then survive every alias change.
+  const info = 'android.intent.category.INFO';
+  if (!mainFilters.some(filter => filter.category?.some(c => c.$?.['android:name'] === info))) {
+    mainActivity['intent-filter'] = [...mainFilters, {
+      action: [{ $: { 'android:name': ACTION_MAIN } }],
+      category: [{ $: { 'android:name': info } }],
+    }];
+  }
+
   const aliases = mainApplication['activity-alias'];
   if (!Array.isArray(aliases) || aliases.length === 0) {
     throw new Error(

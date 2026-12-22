@@ -226,11 +226,6 @@ describe('App icon SVG templates', () => {
             );
           } else {
             assert.equal(fullBleedMatch, null, `${label} must have a transparent background`);
-            assert.match(
-              svg,
-              /transform="translate\(512 512\) scale\(0\.76\) translate\(-512 -512\)"/,
-              `${label} must wrap subject inside Android adaptive 66% safe-zone transform`
-            );
           }
         }
       }
@@ -307,4 +302,30 @@ describe('App icon SVG templates', () => {
       );
     }
   });
+});
+
+it('keeps the visible Android artwork inside the 66 dp circle on a 108 dp layer', () => {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const { PNG } = require('pngjs');
+  const dir = path.join(ROOT, 'assets/app-icons/android');
+  const files = fs.readdirSync(dir).filter(name => name.startsWith('mono-') || name.endsWith('-fg.png'));
+  assert.equal(files.length, 34);
+  for (const name of files) {
+    const { width, height, data } = PNG.sync.read(fs.readFileSync(path.join(dir, name)));
+    assert.equal(width, height);
+    const radius = width * 33 / 108;
+    let maxSquared = 0;
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        if (!data[4 * (y * width + x) + 3]) continue;
+        maxSquared = Math.max(maxSquared, (x + 0.5 - width / 2) ** 2 + (y + 0.5 - height / 2) ** 2);
+      }
+    }
+    assert.ok(maxSquared > 0 && maxSquared <= radius ** 2, name + ' radius ' + Math.sqrt(maxSquared));
+  }
+});
+
+it('leaves unrecognized drafts alone when regenerating icons', () => {
+  const script = fs.readFileSync(path.join(ROOT, 'scripts/app-icons/generate.ts'), 'utf8');
+  assert.doesNotMatch(script, /fs\.(rmSync|unlinkSync|rmdirSync)\(/);
 });

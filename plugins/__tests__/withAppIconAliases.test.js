@@ -62,7 +62,8 @@ describe('withAppIconAliases Android manifest plugin (Review Focus 2)', () => {
     config = AndroidConfig.Scheme.withScheme(config);
 
     const compiled = await compileModsAsync(config, {
-      projectRoot: REPO_ROOT,
+      // Use a clean fixture root even if the developer has a prebuilt android/.
+      projectRoot: __dirname,
       platforms: ['android'],
       introspect: true,
     });
@@ -74,6 +75,12 @@ describe('withAppIconAliases Android manifest plugin (Review Focus 2)', () => {
     // MainActivity keeps no launcher filter, exactly one OPML filter, and one spruce/pine scheme filter.
     const mainFilters = mainActivity['intent-filter'] || [];
     assert.equal(mainFilters.filter(isLauncherIntentFilter).length, 0);
+
+    // PackageManager prefers MAIN/INFO over MAIN/LAUNCHER for notification taps.
+    const info = mainFilters.filter(f =>
+      f.category?.some(c => c.$['android:name'] === 'android.intent.category.INFO'));
+    assert.equal(info.length, 1);
+    assert.deepEqual(info[0].action, [{ $: { 'android:name': 'android.intent.action.MAIN' } }]);
 
     const opmlFilters = mainFilters.filter((f) =>
       collectDataAttr([f], 'android:mimeType').includes('text/x-opml')
@@ -156,7 +163,8 @@ describe('withAppIconAliases Android manifest plugin (Review Focus 2)', () => {
     config = withAppIconAliases(config);
 
     const compiled = await compileModsAsync(config, {
-      projectRoot: REPO_ROOT,
+      // Use a clean fixture root even if the developer has a prebuilt android/.
+      projectRoot: __dirname,
       platforms: ['android'],
       introspect: true,
     });

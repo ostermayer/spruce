@@ -271,15 +271,6 @@ function renderSvgToPng(
   return res.stdout;
 }
 
-function removeStaleFiles(dir: string, keepNames: Set<string>): void {
-  if (!fs.existsSync(dir)) return;
-  for (const entry of fs.readdirSync(dir)) {
-    if (!keepNames.has(entry)) {
-      fs.rmSync(path.join(dir, entry), { force: true });
-    }
-  }
-}
-
 interface AlternateIconPluginEntry {
   name: string;
   ios: string;
@@ -416,8 +407,7 @@ function main(): void {
     });
   }
 
-  removeStaleFiles(IOS_DIR, expectedIosFiles);
-  removeStaleFiles(ANDROID_DIR, expectedAndroidFiles);
+  // Only overwrite catalog outputs. Artists may keep other work in these folders.
   updateAppJsonPlugins(pluginEntries);
 
   const mb = (totalBytes / (1024 * 1024)).toFixed(2);

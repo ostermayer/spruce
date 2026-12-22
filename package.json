@@ -62,7 +62,7 @@
     "typescript": "~6.0.3"
   },
   "scripts": {
-    "postinstall": "node scripts/patch-expo-jsi-swift62.js && node scripts/patch-expo-audio-voice-boost.js",
+    "postinstall": "node scripts/patch-expo-jsi-swift62.js && node scripts/patch-expo-audio-voice-boost.js && node scripts/patch-expo-alternate-app-icons.js",
     "start": "expo start",
     "android": "expo run:android",
     "ios": "expo run:ios",

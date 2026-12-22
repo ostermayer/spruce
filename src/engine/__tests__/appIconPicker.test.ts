@@ -210,3 +210,40 @@ describe('App icon storage & copy invariants', () => {
     assert.doesNotMatch(read('src/models/types.ts'), /appIcon/i);
   });
 });
+
+it('fails a reset when verification is unavailable or ambiguous', async () => {
+  for (const readName of [() => undefined, () => '', () => { throw Error('two aliases'); }]) {
+    const switcher = createSingleFlightIconSwitcher({
+      setAlternateAppIcon: async () => null,
+      getAppIconName: readName,
+    });
+    assert.equal((await switcher.apply(DEFAULT_ICON_CHOICE)).status, 'failed');
+  }
+});
+
+it('shares the switch across navigation and refreshes the returning screen at completion', async () => {
+  let finish!: () => void;
+  let name: string | null = null;
+  const pending = new Promise<void>(resolve => { finish = resolve; });
+  const switcher = createSingleFlightIconSwitcher({
+    getAppIconName: () => name,
+    setAlternateAppIcon: async next => { await pending; name = next; return next; },
+  });
+  const seen: (string | null)[] = [];
+  const unsubscribe = switcher.subscribe(() => seen.push(name));
+  const first = switcher.apply({ picture: 'nightSky', color: 'ember' });
+  unsubscribe();
+  const returned: (string | null)[] = [];
+  switcher.subscribe(() => returned.push(name));
+  assert.equal(switcher.isApplying(), true);
+  assert.equal((await switcher.apply(DEFAULT_ICON_CHOICE)).status, 'ignored');
+  finish();
+  assert.equal((await first).status, 'ok');
+  assert.deepEqual(seen, [null]);
+  assert.deepEqual(returned, ['NightSkyEmber']);
+});
+
+it('marks the Use This Icon button selected for the current icon', () => {
+  assert.match(read('src/app/settings/app-icon.tsx'),
+    /accessibilityLabel="Use This Icon"\s+accessibilityState=\{\{[^}]*selected: isCurrent/);
+});

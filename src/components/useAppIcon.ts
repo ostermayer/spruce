@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import * as Haptics from 'expo-haptics';
 import { requireOptionalNativeModule } from 'expo-modules-core';
 import { useFocusEffect } from 'expo-router';
@@ -20,7 +20,6 @@ import {
   selectPicture,
   syncCurrentIcon,
   type AppIconPickerState,
-  type SingleFlightIconSwitcher,
 } from '../engine/appIcons/pickerModel';
 import { hapticNotification, hapticSelection } from '../engine/utils/haptics';
 
@@ -36,6 +35,25 @@ function getNativeAppIconsModule(): ExpoAlternateAppIconsNative | null {
   } catch {
     return null;
   }
+}
+
+// The OS may finish after the initiating screen unmounts. Both screens
+// observe the same lock and read the current icon again when it clears.
+const switcher = createSingleFlightIconSwitcher({
+  getAppIconName: () => getNativeAppIconsModule()?.getAppIconName?.(),
+  setAlternateAppIcon: async (name) => {
+    const mod = getNativeAppIconsModule();
+    if (!mod?.setAlternateAppIcon) throw new Error('Alternate app icons are unavailable.');
+    return mod.setAlternateAppIcon(name);
+  },
+});
+
+function useIconRefresh(refresh: () => void) {
+  const applying = useSyncExternalStore(switcher.subscribe, switcher.isApplying, () => false);
+  useFocusEffect(useCallback(() => {
+    if (!applying) refresh();
+  }, [applying, refresh]));
+  return applying;
 }
 
 export function isAlternateAppIconSupported(): boolean {
@@ -84,11 +102,7 @@ export function useCurrentAppIcon(): {
     setCurrent((prev) => (iconChoicesEqual(prev, next) ? prev : next));
   }, [supported]);
 
-  useFocusEffect(
-    useCallback(() => {
-      refresh();
-    }, [refresh])
-  );
+  useIconRefresh(refresh);
 
   return { supported, current, refresh };
 }
@@ -110,23 +124,6 @@ export function useAppIconPicker(): {
   const [state, setState] = useState<AppIconPickerState>(() =>
     initialPickerState(supported ? readCurrentAppIconChoice() : DEFAULT_ICON_CHOICE)
   );
-  const [switcher] = useState<SingleFlightIconSwitcher>(() =>
-    createSingleFlightIconSwitcher({
-      getAppIconName: () => {
-        const mod = getNativeAppIconsModule();
-        if (!mod || typeof mod.getAppIconName !== 'function') return null;
-        return mod.getAppIconName();
-      },
-      setAlternateAppIcon: async (name) => {
-        const mod = getNativeAppIconsModule();
-        if (!mod || typeof mod.setAlternateAppIcon !== 'function') {
-          throw new Error('Alternate app icons are unavailable.');
-        }
-        return mod.setAlternateAppIcon(name);
-      },
-    })
-  );
-
   const stateRef = useRef(state);
   useEffect(() => {
     stateRef.current = state;
@@ -140,17 +137,14 @@ export function useAppIconPicker(): {
     };
   }, []);
 
-  useFocusEffect(
-    useCallback(() => {
-      if (!supported) return;
-      const live = readCurrentAppIconChoice();
-      const synced = syncCurrentIcon(stateRef.current, live);
-      if (synced !== stateRef.current) {
-        stateRef.current = synced;
-        setState(synced);
-      }
-    }, [supported])
-  );
+  const applying = useIconRefresh(useCallback(() => {
+    if (!supported) return;
+    const synced = syncCurrentIcon(stateRef.current, readCurrentAppIconChoice());
+    if (synced !== stateRef.current) {
+      stateRef.current = synced;
+      setState(synced);
+    }
+  }, [supported]));
 
   const pickPicture = useCallback((picture: IconPicture) => {
     const prev = stateRef.current;
@@ -193,12 +187,12 @@ export function useAppIconPicker(): {
     const finished = applyFinished(stateRef.current, ok);
     stateRef.current = finished;
     setState(finished);
-  }, [supported, switcher]);
+  }, [supported]);
 
   return {
     supported,
-    state,
-    canApplySelection: supported && canApply(state),
+    state: applying ? { ...state, applying: true } : state,
+    canApplySelection: supported && !applying && canApply(state),
     pickPicture,
     pickColor,
     apply,

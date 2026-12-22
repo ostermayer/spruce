@@ -261,6 +261,7 @@ export default function AppIconSettingsScreen() {
           accessibilityLabel="Use This Icon"
           accessibilityState={{
             disabled: !canApplySelection,
+            selected: isCurrent,
             busy: state.applying,
           }}
           disabled={!canApplySelection}
