@@ -22,7 +22,7 @@ type Dependencies = {
   cacheImages: (chapters: Id3Chapter[], held: Set<string>) => Promise<Chapter[]>;
   releaseImages?: (held: Set<string>) => void;
   missingImage: (uri?: string) => boolean;
-  save: (id: string, chapters: Chapter[], source: ChapterSource | undefined, previous: Chapter[]) => Promise<void>;
+  save: (id: string, chapters: Chapter[], source: ChapterSource | undefined, previous: Chapter[], requestedUrl?: string) => Promise<void>;
 };
 type Job =
   | { kind: 'json'; url: string; key: string }
@@ -88,7 +88,7 @@ async function apply(deps: Dependencies, id: string, job: Job, outcome: Outcome)
   const chapters = outcome.chapters;
   if (!live || !chapters) return;
   if (job.kind === 'json') {
-    if (chapters.length) await deps.save(id, chapters, { kind: 'json' }, live.chapters);
+    if (chapters.length) await deps.save(id, chapters, { kind: 'json' }, live.chapters, job.url);
   } else if (chapters.length || live.chapters.length) {
     // The list must match the file, also when the file has no chapters.
     await deps.save(id, chapters, chapters.length ? outcome.source : undefined, live.chapters);

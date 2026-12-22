@@ -3288,6 +3288,24 @@ describe('embedded chapters in the playback store', () => {
     assert.deepEqual(f.saved, []);
   });
 
+  it('chapter final – the live merge recovers timestamps using playback duration learned during refresh', async () => {
+    const [app, parser, storage] = loadInOrder([STORE, 'engine/parser/feedParser.ts', 'engine/storage/database.ts']);
+    const store = app.usePineStore as StoreLike;
+    const podcast = { ...podcastFixture('show'), artworkUrl: 'https://example.org/art',
+      settings: { ...DEFAULT_PODCAST_SETTINGS, hasPassword: true, username: 'user' } };
+    const item = episodeFixture('listed', { durationMs: 300000, description: '00:00 Intro\n10:00 Interview' });
+    store.setState({ podcasts: [podcast], episodes: [item] });
+    parser.fetchAndParseFeed = async () => ({ parsed: { podcast, episodes: [item] } });
+    Object.assign(storage.PineDatabase as object, {
+      upsertPodcast: async () => store.setState({ episodes: [{ ...item, durationMs: 3600000 }] }),
+      upsertRefreshedEpisodesBatch: async () => {},
+    });
+    await (store.getState().refreshPodcast as (id: string, force: boolean) => Promise<unknown>)('show', true);
+    const live = (store.getState().episodes as Episode[])[0];
+    assert.equal(live.durationMs, 3600000);
+    assert.deepEqual(live.chapters.map(c => c.title), ['Intro', 'Interview']);
+  });
+
   it('a feed refresh clears dropped inline chapters only for listed episodes and keeps a late JSON read', async () => {
     const [app, parser, storage] = loadInOrder([STORE, 'engine/parser/feedParser.ts', 'engine/storage/database.ts']);
     const store = app.usePineStore as StoreLike;
@@ -3407,11 +3425,11 @@ describe('1.0.3 review: Smart Skip trusts only the measured length of the file p
   const ownFile = { kind: 'file', uri: fileUri, sizeBytes: 5000, downloadedAt: 7 };
 
   async function withdrawingChapters() {
-    const chapters = [{ id: 'psc_0', title: 'Sponsor', startMs: 0 }, { id: 'psc_1', title: 'Show', startMs: 60000 }];
+    const chapters = [{ id: 'psc_0', title: 'Opening', startMs: 0 }, { id: 'psc_1', title: 'Show', startMs: 60000 }];
     const r = await streaming(() => ({}), { chapters });
     const podcast = { ...podcastFixture('show'), artworkUrl: 'https://example.org/art',
       settings: { ...DEFAULT_PODCAST_SETTINGS, hasPassword: true, username: 'user' } };
-    r.store.setState({ podcasts: [podcast], settings: { ...r.store.getState().settings as object, smartSkipMode: 'manual' } });
+    r.store.setState({ podcasts: [podcast] });
     r.parser.fetchAndParseFeed = async () => ({ parsed: { podcast, episodes: [episodeFixture(EP)] } });
     r.database.upsertPodcast = async () => {};
     r.database.upsertRefreshedEpisodesBatch = async () => {};
@@ -3423,6 +3441,22 @@ describe('1.0.3 review: Smart Skip trusts only the measured length of the file p
     return { ...r, refresh };
   }
 
+  it('chapter final – an armed timer follows a replacement list after withdrawal', async () => {
+    const r = await withdrawingChapters();
+    r.tick(45000, 3600000);
+    (r.store.getState().setSleepTimer as (mode: object) => void)({ type: 'end_of_chapter' });
+    await r.refresh();
+    const ep = (r.store.getState().episodes as Episode[])[0];
+    r.store.setState({ episodes: [{ ...ep, chaptersUrl: 'https://example.org/list' }] });
+    r.parser.fetchExternalChapters = async () => [{ id: 'p20_0', startMs: 0 }, { id: 'p20_1', startMs: 53000 }];
+    let savedUrl: unknown;
+    r.database.updateEpisodeChapters = async (...args: unknown[]) => { savedUrl = args[4]; };
+    await (r.store.getState().loadChaptersForEpisode as (id: string) => Promise<void>)(EP);
+    assert.equal(savedUrl, 'https://example.org/list');
+    r.tick(53100, 3600000);
+    assert.equal((r.store.getState().playback as { sleepTimer: { type: string } }).sleepTimer.type, 'off');
+  });
+
   it('chapter review retains the armed sleep boundary after chapter withdrawal', async () => {
     const r = await withdrawingChapters();
     r.tick(55000, 3600000);
@@ -3433,19 +3467,6 @@ describe('1.0.3 review: Smart Skip trusts only the measured length of the file p
     r.tick(60100, 3600000);
     assert.equal((r.store.getState().playback as { sleepTimer: { type: string } }).sleepTimer.type, 'off');
     assert.ok(r.calls.includes('pause'));
-  });
-
-  it('chapter review clears a paused sponsor button and rejects a stale press', async () => {
-    const r = await withdrawingChapters();
-    const pb = () => r.store.getState().playback as { activeAdSegment: unknown };
-    r.tick(8000, 3600000, false);
-    const old = pb().activeAdSegment;
-    assert.ok(old);
-    await r.refresh();
-    assert.equal(pb().activeAdSegment, null);
-    r.store.setState({ playback: { ...pb(), activeAdSegment: old } });
-    await (r.store.getState().skipActiveAdSegment as () => Promise<void>)();
-    assert.deepEqual(r.seeks, []);
   });
 
   it('recomputes Smart Skip when downloaded chapter times move without changing the count', async () => {

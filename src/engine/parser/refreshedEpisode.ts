@@ -5,6 +5,7 @@
  */
 
 import type { ChapterSource, Episode } from '../../models/types';
+import { isSameMediaSource } from '../downloads/transferPolicy';
 import { extractChaptersFromShowNotes } from './chapterTimes';
 
 export type RefreshedFeedFields = Pick<
@@ -21,9 +22,14 @@ export type RefreshedFeedFields = Pick<
 
 type ChapterFields = Pick<Episode, 'chapters' | 'chaptersSource' | 'chaptersUrl'>;
 
-// The parser filtered note timestamps using the feed duration. Use the same duration we keep.
+export function refreshedDuration(existing: Pick<Episode, 'mediaUrl' | 'mediaType' | 'durationMs'>, incoming: Episode) {
+  return existing.durationMs > 0 && isSameMediaSource(existing, incoming) ? existing.durationMs : incoming.durationMs;
+}
+
+// A longer known recording can recover timestamps the feed duration filtered out.
+// A shorter (possibly stale) duration must never remove a chapter the parser kept.
 export function inlineChaptersForRefresh(ep: Episode, durationMs: number) {
-  if (durationMs > 0 && durationMs !== ep.durationMs &&
+  if (durationMs > ep.durationMs && ep.durationMs > 0 &&
     (!ep.chapters.length || ep.chapters[0].id.startsWith('note_')) && ep.description?.includes(':')) {
     return extractChaptersFromShowNotes(ep.description, durationMs);
   }
@@ -60,9 +66,7 @@ export function refreshedChapters(saved: ChapterFields, incoming: ChapterFields)
  * keeps the stored one, and a known duration stays unless the media source changed.
  */
 export function refreshedFeedFields(existing: Episode, incoming: Episode, inlineOnly = false): RefreshedFeedFields {
-  const sourceChanged =
-    existing.mediaUrl !== incoming.mediaUrl || existing.mediaType !== incoming.mediaType;
-  const durationMs = sourceChanged || existing.durationMs <= 0 ? incoming.durationMs : existing.durationMs;
+  const durationMs = refreshedDuration(existing, incoming);
   const chapters = inlineChaptersForRefresh(incoming, durationMs);
   return {
     pubDate: incoming.pubDate > 0 ? incoming.pubDate : existing.pubDate,

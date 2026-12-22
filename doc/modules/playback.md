@@ -282,7 +282,7 @@ Exports: `VOICE_BOOST_SPECS`, `BiquadCoefficients`, `designHighPassBiquad`, `des
 
 ## Smart Skip (`smartSkip.ts`)
 
-Sponsor chapters retain their millisecond boundaries through detection and button generation. Every positive gap between sponsor chapters stays audible, even without a show marker. When a cached whole-second ad matches a group of sponsors separated by short gaps, their precise chapter times take precedence. The break limit counts the group once. An armed chapter sleep timer keeps its boundary if a refresh withdraws those chapters. The player refreshes its Skip controls and checks the target again on a press.
+An armed chapter sleep timer keeps its boundary if a refresh withdraws the chapters. When replacement chapters arrive, the timer follows the next boundary in that list.
 
 Pure module. Modes are `auto`, `manual`, `off` (`SmartSkipMode`), set globally or per podcast.
 

@@ -150,7 +150,7 @@ import {
   shouldStopTransfersOnNetworkChange,
   TransferStopReason,
 } from '../engine/downloads/transferPolicy';
-import { refreshedChapters, refreshedFeedFields } from '../engine/parser/refreshedEpisode';
+import { refreshedFeedFields } from '../engine/parser/refreshedEpisode';
 import {
   appendQueueEditLog,
   applyQueueEdit,
@@ -3660,7 +3660,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     }
   };
 
-  const syncSmartSkipPlaybackState = (onlyPodcastId?: string, lookup = true) => {
+  const syncSmartSkipPlaybackState = (onlyPodcastId?: string) => {
     const st = get();
     const curEp = st.episodes.find((e) => e.id === st.playback.currentEpisodeId);
     if (!curEp) return;
@@ -3706,7 +3706,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         },
       }));
     }
-    if (lookup && rules.smartSkipMode !== 'off') {
+    if (rules.smartSkipMode !== 'off') {
       const isLocal =
         curEp.downloadStatus === 'downloaded' && localFileExists(curEp.localFileUri);
       usePineNotesStore
@@ -3763,16 +3763,15 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     releaseImages: releaseChapterImages,
     missingImage: isChapterImageMissing,
     file: (uri) => readLocalId3Chapters(uri, (path) => new File(path).open(FileMode.ReadOnly)),
-    save: async (id, chapters, source, previous) => {
+    save: async (id, chapters, source, previous, requestedUrl) => {
       set((s) => ({
         episodes: s.episodes.map((e) => e.id === id ? { ...e, chapters, chaptersSource: source } : e),
       }));
       if (get().playback.currentEpisodeId === id) {
         const position = getLivePlaybackPosition(get().playback).positionMs;
-        if (chapterSleepArmed) chapterSleepBoundaryMs ??= nextChapterStart(chapters, position);
-        syncSmartSkipPlaybackState(undefined, false);
+        if (chapterSleepArmed && chapters.length) chapterSleepBoundaryMs = nextChapterStart(chapters, position);
       }
-      await PineDatabase.updateEpisodeChapters(id, chapters, source, previous);
+      await PineDatabase.updateEpisodeChapters(id, chapters, source, previous, requestedUrl);
     },
   });
 
@@ -6132,7 +6131,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           /** Downloads kept although the enclosure URL changed (same media, or protected). */
           const downloadKeptIds = new Set<string>();
           // A missing episode says nothing about its chapters. A listed one may withdraw them.
-          const listedIds = new Set(res.parsed.episodes.map(e => e.id));
+          const listed = new Map(res.parsed.episodes.map(e => [e.id, e]));
 
           for (const incoming of res.parsed.episodes) {
             const existing = latestById.get(incoming.id);
@@ -6292,8 +6291,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             const mergedShowEps = allShowEps.map((ep) => {
               const live = liveById.get(ep.id);
               if (!live) return ep;
-              const sourceChanged =
-                live.mediaUrl !== ep.mediaUrl || live.mediaType !== ep.mediaType;
+              // Playback may have learned a longer duration during the database writes.
+              const parsed = listed.get(ep.id);
+              const fields = parsed ? refreshedFeedFields(live, parsed) : live;
               const isCurrent = s.playback.currentEpisodeId === ep.id;
               // Only a re-queued or reset download takes the refreshed fields; kept ones stay live.
               const downloadReset = downloadResetIds.has(ep.id);
@@ -6302,10 +6302,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
                 positionMs: isCurrent
                   ? Math.max(live.positionMs, getLivePlaybackPosition(s.playback).positionMs)
                   : live.positionMs,
-                durationMs:
-                  live.durationMs > 0 && !sourceChanged ? live.durationMs : ep.durationMs,
-                ...(listedIds.has(ep.id) ? refreshedChapters(live, ep)
-                  : { chapters: live.chapters, chaptersSource: live.chaptersSource }),
+                durationMs: fields.durationMs,
+                chapters: fields.chapters,
+                chaptersSource: fields.chaptersSource,
                 isPlayed: live.isPlayed,
                 playedAt: live.playedAt,
                 isStarred: live.isStarred,
@@ -6340,10 +6339,10 @@ export const usePineStore = create<PineStoreState>((set, get) => {
                   : s.artworkCacheEpoch,
             };
           });
-          if (playing && listedIds.has(playing.id) && get().playback.currentEpisodeId === playing.id) {
+          if (playing && listed.has(playing.id) && get().playback.currentEpisodeId === playing.id) {
             const current = get().episodes.find(e => e.id === playing.id);
-            if (current && current.chapters !== playing.chapters && (current.chapters.length || playing.chapters.length)) {
-              syncSmartSkipPlaybackState(podcastId, false);
+            if (chapterSleepArmed && current?.chapters.length && current.chapters !== playing.chapters) {
+              chapterSleepBoundaryMs = nextChapterStart(current.chapters, getLivePlaybackPosition(get().playback).positionMs);
             }
             if (current && ((!current.chapters.length && playing.chapters.length) ||
               current.chaptersUrl !== playing.chaptersUrl)) {
@@ -9408,10 +9407,12 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       const livePos = getLivePlaybackPosition(state.playback);
       const effectiveDur = livePos.durationMs || ep.durationMs;
       const posSec = livePos.positionMs / 1000;
-      const target = findActiveManualAdSegment(
-        posSec,
-        getSmartSkipSegmentsForEpisode(ep, podcast, effectiveDur)
-      );
+      const target =
+        state.playback.activeAdSegment ??
+        findActiveManualAdSegment(
+          posSec,
+          getSmartSkipSegmentsForEpisode(ep, podcast, effectiveDur)
+        );
       if (!target) return;
 
       dismissedSmartSkipKeys.add(target.key);

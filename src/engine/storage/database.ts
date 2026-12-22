@@ -28,7 +28,7 @@ import {
 } from '../../models/types';
 import { normalizeSmartSpeedLevel } from '../playback/smartSpeedProfiles';
 import { parseChapterSource } from '../parser/chapterSource';
-import { inlineChaptersForRefresh, retainedChapters } from '../parser/refreshedEpisode';
+import { inlineChaptersForRefresh, refreshedDuration, retainedChapters } from '../parser/refreshedEpisode';
 import { parseStoredArchiveProgress, StoredArchiveProgress } from '../notes/archiveProgress';
 import type { DirectoryShowIdentity } from '../discovery/showIdentity';
 import { readSavedIdentitiesJson } from '../discovery/savedShowIdentities';
@@ -471,7 +471,7 @@ interface RefreshedEpisodeSnapshotRow extends DownloadStateRow {
   pub_date: number;
   duration_ms: number;
   media_url: string;
-  media_type: string;
+  media_type: Episode['mediaType'];
   mime_type: string;
   file_size_bytes: number;
   alternate_media_url: string | null;
@@ -1378,8 +1378,9 @@ export const PineDatabase = {
         // Reads and writes run on the same serialized queue. Compare exactly what we
         // will write, even when the only change is removal of the last inline chapter.
         const existing = existingById.get(ep.id);
-        const duration = existing && existing.media_url === ep.mediaUrl && existing.media_type === ep.mediaType
-          ? existing.duration_ms : ep.durationMs;
+        const duration = existing ? refreshedDuration({
+          mediaUrl: existing.media_url, mediaType: existing.media_type, durationMs: existing.duration_ms,
+        }, ep) : ep.durationMs;
         const inline = inlineChaptersForRefresh(ep, duration);
         let chaptersJson = JSON.stringify(inline);
         let sourceJson: string | null = null;
@@ -1399,7 +1400,7 @@ export const PineDatabase = {
           continue;
         }
         toWrite.push({
-          ep,
+          ep: duration === ep.durationMs ? ep : { ...ep, durationMs: duration },
           chaptersJson,
           sourceJson,
           valueJson,
@@ -1716,14 +1717,20 @@ export const PineDatabase = {
     episodeId: string,
     chapters: Chapter[],
     source: ChapterSource | undefined,
-    previous: Chapter[]
+    previous: Chapter[],
+    requestedUrl?: string
   ): Promise<void> {
     await runSerialized(async () => {
       const db = await getDb();
       await db.runAsync(
         // A refresh can commit publisher chapters before its in-memory merge.
-        'UPDATE episodes SET chapters_json = ?, chapters_source_json = ? WHERE id = ? AND chapters_json = ?',
-        [JSON.stringify(chapters), source ? JSON.stringify(source) : null, episodeId, JSON.stringify(previous)]
+        // A URL change alone leaves the old list in place. Keep that answer available
+        // offline but never let it mark the new URL as already fetched.
+        `UPDATE episodes SET chapters_json = ?, chapters_source_json =
+           CASE WHEN chapters_url <> ? THEN ? ELSE ? END
+         WHERE id = ? AND chapters_json = ?`,
+        [JSON.stringify(chapters), requestedUrl ?? null, JSON.stringify({ kind: 'json', needsRefresh: true }),
+          source ? JSON.stringify(source) : null, episodeId, JSON.stringify(previous)]
       );
     });
   },

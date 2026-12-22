@@ -80,6 +80,7 @@
 - **More chapter formats.** Read MP4 and M4A chapters from Nero `chpl` atoms and QuickTime chapter tracks.
 - **Chapters inside a streamed MP3 (ranged reads):** needs its own design (ad-cut splicing, native buffering, cancellation, resume); 1.0.6 reads downloads and imports only (ADR-050).
 - **Chapters inside the audio file, known gaps (review rounds 1 and 2 of `feat/embedded-chapters`, 2026-12-17; ADR-050):**
+  - **Smart Skip across a show chapter needs its own design.** Preserve show audio between sponsors across corrected durations (Astra F1), fractional end clamps (F2), exact hash hits (F3), button-only chapters (F4) and overlapping results (F5). Keep the twelfth break without exceeding the segment limit (Astra F9, GLM F2, chapter gaps round 2).
   - Feed chapters (Podlove, JSON) still auto-skip on alternate video, as on main; only ID3 chapters wait for their own file.
 - **Reuse results across feed changes.** A moved feed, a new GUID or different ads should not force a listener to regenerate Notes, transcripts, chapters and ad times for the same recording. Match the content before reusing results and adjust times to the current file. A materially different edit needs new results.
 
