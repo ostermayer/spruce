@@ -13,6 +13,7 @@ import { Text } from '../../components/ScaledText';
 import { router, useIsFocused, useNavigation } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { selectPodcastsById, usePineStore } from '../../store/usePineStore';
+import { useFocusGatedStore } from '../../components/focusGatedStore';
 import { PineTheme, PINE_TYPOGRAPHY, usePineTheme } from '../../theme/theme';
 import { GroupedSection, SettingsRow, useAppActive } from '../../components/DowncastUI';
 import { PodcastArtwork } from '../../components/PodcastArtwork';
@@ -137,8 +138,8 @@ export default function DownloadsTabScreen() {
   const navigation = useNavigation();
   const isFocused = useIsFocused();
   const appActive = useAppActive();
-  const episodes = usePineStore((s) => s.episodes);
-  const podcasts = usePineStore((s) => s.podcasts);
+  const episodes = useFocusGatedStore(isFocused, (s) => s.episodes);
+  const podcasts = useFocusGatedStore(isFocused, (s) => s.podcasts);
   const downloadQueuePaused = usePineStore((s) => s.settings.downloadQueuePaused);
   const wifiOnlyDownloads = usePineStore((s) => s.settings.wifiOnlyDownloads);
   const concurrentDownloads = usePineStore((s) => s.settings.concurrentDownloads);
@@ -148,9 +149,9 @@ export default function DownloadsTabScreen() {
   // Only what the rows need: the status tick replaces the whole playback slice 4x per second.
   const currentEpisodeId = usePineStore((s) => s.playback.currentEpisodeId);
   const isPlaying = usePineStore((s) => s.playback.isPlaying);
-  const downloadProgressById = usePineStore((s) => s.downloadProgressById);
-  const downloadMetricsById = usePineStore((s) => s.downloadMetricsById);
-  const silentStreamCacheById = usePineStore((s) => s.silentStreamCacheById);
+  const downloadProgressById = useFocusGatedStore(isFocused, (s) => s.downloadProgressById);
+  const downloadMetricsById = useFocusGatedStore(isFocused, (s) => s.downloadMetricsById);
+  const silentStreamCacheById = useFocusGatedStore(isFocused, (s) => s.silentStreamCacheById);
   const networkBlockKind = usePineStore((s) => s.networkBlockKind);
 
   const playEpisode = usePineStore((s) => s.playEpisode);

@@ -1,6 +1,6 @@
 import { showRoute } from '../../engine/discovery/previewModel';
 import { isSubscribedShow } from '../../engine/library/hiddenShows';
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -20,6 +20,7 @@ import { Redirect, router, useIsFocused, useLocalSearchParams, useNavigation } f
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { usePineStore } from '../../store/usePineStore';
+import { useFocusGatedStore } from '../../components/focusGatedStore';
 import { PineTheme, usePineTheme } from '../../theme/theme';
 import {
   Episode,
@@ -166,9 +167,11 @@ function SubscribedPodcast({ podcastId }: { podcastId: string }) {
   const isFocused = useIsFocused();
   const appActive = useAppActive();
 
-  const podcast = usePineStore((s) => findPodcastById(s.podcasts, podcastId));
-  const episodes = usePineStore((s) => s.episodes);
-  const backlog: BacklogIndex = usePineStore((s) => getBacklogIndex(s.podcasts, s.episodes));
+  const podcast = useFocusGatedStore(isFocused, (s) => findPodcastById(s.podcasts, podcastId));
+  const episodes = useFocusGatedStore(isFocused, (s) => s.episodes);
+  const backlog: BacklogIndex = useFocusGatedStore(isFocused, (s) =>
+    getBacklogIndex(s.podcasts, s.episodes)
+  );
   const currentEpisodeId = usePineStore((s) => s.playback.currentEpisodeId);
   const isPlaying = usePineStore((s) => s.playback.isPlaying);
   const localEpisodesSort = usePineStore((s) => s.settings.localEpisodesSort);
@@ -201,6 +204,7 @@ function SubscribedPodcast({ podcastId }: { podcastId: string }) {
 
   const [filterTab, setFilterTab] = useState<EpisodeFilterTab>('unplayed');
   const [searchQuery, setSearchQuery] = useState('');
+  const deferredSearchQuery = useDeferredValue(searchQuery);
   const [selectedEpisodeId, setSelectedEpisodeId] = useState<string | null>(null);
   const [actionsModalVisible, setActionsModalVisible] = useState(false);
   const [sortSheetVisible, setSortSheetVisible] = useState(false);
@@ -261,10 +265,12 @@ function SubscribedPodcast({ podcastId }: { podcastId: string }) {
 
   const directEpisodeMatches = useMemo(
     () =>
-      searchQuery.trim()
-        ? searchShowEpisodes(inTabEpisodes, searchQuery, { order: 'original' }).map((h) => h.item)
+      deferredSearchQuery.trim()
+        ? searchShowEpisodes(inTabEpisodes, deferredSearchQuery, { order: 'original' }).map(
+            (h) => h.item
+          )
         : inTabEpisodes,
-    [inTabEpisodes, searchQuery]
+    [inTabEpisodes, deferredSearchQuery]
   );
 
   const superSearchTerms = useSuperSearchTerms(
@@ -274,14 +280,36 @@ function SubscribedPodcast({ podcastId }: { podcastId: string }) {
 
   // Direct matches drive counts and batch actions; Super Search matches are only listed.
   const episodeMatches = useMemo(() => {
-    if (!searchQuery.trim() || superSearchTerms.length === 0) {
+    if (!deferredSearchQuery.trim() || superSearchTerms.length === 0) {
       return { direct: directEpisodeMatches, related: [] as Episode[] };
     }
     return splitHits(
-      searchShowEpisodes(inTabEpisodes, searchQuery, { extraTerms: superSearchTerms, order: 'original' })
+      searchShowEpisodes(inTabEpisodes, deferredSearchQuery, {
+        extraTerms: superSearchTerms,
+        order: 'original',
+      })
     );
-  }, [inTabEpisodes, directEpisodeMatches, searchQuery, superSearchTerms]);
+  }, [inTabEpisodes, directEpisodeMatches, deferredSearchQuery, superSearchTerms]);
   const filteredEpisodes: Episode[] = episodeMatches.direct;
+  // Bulk actions always scope to the live `searchQuery`, never a lagging `deferredSearchQuery`.
+  const getLiveFilteredEpisodes = useCallback((): Episode[] => {
+    const trimmedLive = searchQuery.trim();
+    if (trimmedLive === deferredSearchQuery.trim()) return filteredEpisodes;
+    if (!trimmedLive) return inTabEpisodes;
+    return splitHits(searchShowEpisodes(inTabEpisodes, searchQuery, { order: 'original' })).direct;
+  }, [searchQuery, deferredSearchQuery, filteredEpisodes, inTabEpisodes]);
+  const batchScopeEpisodes = useMemo(
+    () => (batchActionsSheetVisible ? getLiveFilteredEpisodes() : filteredEpisodes),
+    [batchActionsSheetVisible, getLiveFilteredEpisodes, filteredEpisodes]
+  );
+  const hasDownloadable = useMemo(
+    () =>
+      !podcast?.isImportedMedia &&
+      batchScopeEpisodes.some(
+        (e) => e.downloadStatus === 'not_downloaded' || e.downloadStatus === 'failed'
+      ),
+    [podcast?.isImportedMedia, batchScopeEpisodes]
+  );
   const listedEpisodes = useMemo(
     () => [...episodeMatches.direct, ...episodeMatches.related],
     [episodeMatches]
@@ -491,27 +519,22 @@ function SubscribedPodcast({ podcastId }: { podcastId: string }) {
   };
 
   const isBacklog = (ep: Episode) => isBacklogEpisode(ep, backlog);
-  const visibleIds = filteredEpisodes.map((e) => e.id);
-  const downloadableIds = podcast.isImportedMedia
-    ? []
-    : filteredEpisodes
-        .filter((e) => e.downloadStatus === 'not_downloaded' || e.downloadStatus === 'failed')
-        .map((e) => e.id);
-  const hasDownloadable = downloadableIds.length > 0;
 
   const confirmMarkVisible = (played: boolean) => {
+    const targets = getLiveFilteredEpisodes();
     confirmMarkEpisodes(
-      filteredEpisodes,
+      targets,
       played,
-      () => batchMarkEpisodesPlayed(visibleIds, played),
+      () => batchMarkEpisodesPlayed(targets.map((e) => e.id), played),
       isBacklog
     );
   };
 
   const runDeleteAllDownloads = () => {
+    const targets = getLiveFilteredEpisodes();
     const deletableIds = podcast.isImportedMedia
       ? []
-      : filteredEpisodes
+      : targets
           .filter(
             (e) =>
               e.downloadStatus === 'downloaded' &&
@@ -772,7 +795,7 @@ function SubscribedPodcast({ podcastId }: { podcastId: string }) {
 
         <TouchableOpacity
           onPress={() => {
-            if (filteredEpisodes.length === 0) {
+            if (getLiveFilteredEpisodes().length === 0) {
               Alert.alert('No Episodes', 'No episodes in the current view.');
               return;
             }
@@ -923,7 +946,7 @@ function SubscribedPodcast({ podcastId }: { podcastId: string }) {
         visible={batchActionsSheetVisible}
         title="Episode Actions"
         subtitle={episodeBatchScopeLabel(
-          filteredEpisodes.length,
+          batchScopeEpisodes.length,
           filterTab,
           searchQuery.trim().length > 0
         )}
@@ -951,19 +974,38 @@ function SubscribedPodcast({ podcastId }: { podcastId: string }) {
           {
             label: 'Star All',
             icon: 'star',
-            onPress: () => batchSetEpisodesLocked(visibleIds, true).catch(() => {}),
+            onPress: () =>
+              batchSetEpisodesLocked(
+                getLiveFilteredEpisodes().map((e) => e.id),
+                true
+              ).catch(() => {}),
           },
           {
             label: 'Unstar All',
             icon: 'star-outline',
-            onPress: () => batchSetEpisodesLocked(visibleIds, false).catch(() => {}),
+            onPress: () =>
+              batchSetEpisodesLocked(
+                getLiveFilteredEpisodes().map((e) => e.id),
+                false
+              ).catch(() => {}),
           },
           ...(hasDownloadable
             ? [
                 {
                   label: 'Download All',
                   icon: 'cloud-download-outline' as const,
-                  onPress: () => batchDownloadEpisodes(downloadableIds, false).catch(() => {}),
+                  onPress: () => {
+                    const downloadableIds = podcast.isImportedMedia
+                      ? []
+                      : getLiveFilteredEpisodes()
+                          .filter(
+                            (e) =>
+                              e.downloadStatus === 'not_downloaded' ||
+                              e.downloadStatus === 'failed'
+                          )
+                          .map((e) => e.id);
+                    batchDownloadEpisodes(downloadableIds, false).catch(() => {});
+                  },
                 },
               ]
             : []),

@@ -35,7 +35,7 @@ On current iPhones and iPads held upright the side insets are 0 and every iPhone
 | `horizontalSafePadding(insets, base = 0)` | `layoutMath.ts` | Pure form of the hook, for components that already call `useSafeAreaInsets()` or need several bases. Negative insets count as 0. |
 | `READABLE_COLUMN`, `READABLE_CONTENT_MAX_WIDTH` | `layoutMath.ts` | `{ width: '100%', maxWidth: 700, alignSelf: 'center' }`. Sized against the container, so it is also right inside a page sheet. |
 | `fullScreenTopPadding(insetTop, hasVerticalBar, isIOS)` | `layoutMath.ts` | Player top bar padding: inset + 4; 24 pt when the status bar is in a vertical bar (the same offset UIKit and Expo Router use for navigation bars); otherwise the old 54 / 10 pt fallbacks. |
-| `swipeDragLimits(rowWidth, actionWidth, allowFullSwipe)` | `swipeMath.ts` | Drag range from the row's measured width; the full-swipe threshold stays a fixed distance (176 pt, or 2.05 × the button). Where a row spans the window (phones, upright iPads) the values are exactly the old ones. |
+| `swipeDragLimits(rowWidth, actionWidth, allowFullSwipe)`, `nextMeasuredRowWidth(current, measured)` | `swipeMath.ts` | Drag range from the row's measured width; `nextMeasuredRowWidth` skips redundant state updates when rounded layout width matches the window width so mounted rows avoid a post-mount double render. |
 
 ## Where it is applied
 
@@ -55,7 +55,9 @@ On current iPhones and iPads held upright the side insets are 0 and every iPhone
 | Player Video tab | The player has no Artwork tab since ADR-048 (the top-right artwork opens the full artwork). The poster (`VideoPosterStage`) and the inline YouTube player (`InlineYoutubeStage`) are 16:9 across the tab's width and at least 200 pt tall (YouTube's minimum player size), centered in the tab (`styles.videoContainer`); the feed's video keeps `VideoPodcastStage`'s own layout. |
 | Player speed sheet | Preset cells are a third of the row each, with half a gap of padding and a negative grid margin, so the chips line up with the slider and cards at any width |
 | Podcasts tab welcome (no shows) | `READABLE_COLUMN` on the logo, text and buttons |
-| `SwipeToDeleteRow` | Measures the row with `onLayout`; the window width stands in until the first layout |
+| `SwipeToDeleteRow` | Measures the row with `onLayout` (guarded by `nextMeasuredRowWidth` to eliminate post-mount double renders) and shares one module-level `Dimensions` resize subscription via `useSyncExternalStore` |
+| Off-screen tabs & covered stack screens | `useFocusGatedStore` / `useFocusGatedNotesStore` (`activeGatedSelector.ts`) freeze heavy tab and detail screen store subscriptions while unfocused and snap back to live state on focus (ADR-057) |
+| `PodcastArtwork` | Uses epoch-scoped bounded FIFO `ArtworkReloadTracker` (`artwork.ts`, 4,000 URLs) so `artworkCacheEpoch` cache-busting never wipes mid-scroll |
 | CarPlay artwork | Rendered at the car display's scale, capped at 2x; cached per scale and URI |
 
 ## Now-playing bar

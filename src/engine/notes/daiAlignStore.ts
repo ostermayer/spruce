@@ -27,6 +27,7 @@ import {
 } from '../../../modules/spruce-audio-align';
 import { usePineStore } from '../../store/usePineStore';
 import { resolveEffectivePlaybackRules } from '../downloads/retentionRules';
+import { findEpisodeById, findPodcastById } from '../library/lookupIndex';
 import { createInsertionAdVerifier } from '../playback/daiAdLibrary';
 import { encodeFrames, encodeQuietMask } from '../playback/daiFingerprint';
 import { DAI_SEARCH_PHASES, decodedWindowFrom } from '../playback/daiSearch';
@@ -71,7 +72,8 @@ const ANDROID_MAX_DECODE_MS_PER_AUDIO_SEC = 18;
 const ANDROID_V2_WALL_MS = 90_000;
 const IOS_V2_WALL_MS = 120_000;
 
-const downloadOf = (episodeId: string) => usePineStore.getState().episodes.find((e) => e.id === episodeId);
+const downloadOf = (episodeId: string) =>
+  findEpisodeById(usePineStore.getState().episodes, episodeId);
 
 /** The file is still the episode's download (not deleted, not replaced at another address). */
 function isStillLocal(file: { episodeId: string; fileUri: string }): boolean {
@@ -82,9 +84,9 @@ function isStillLocal(file: { episodeId: string; fileUri: string }): boolean {
 /** Smart Skip is still enabled and the episode's show is still public (not private/imported/archive). */
 function isEligibleForDaiTrack(file: DaiLocalFile): boolean {
   const st = usePineStore.getState();
-  const episode = st.episodes.find((e) => e.id === file.episodeId);
+  const episode = findEpisodeById(st.episodes, file.episodeId);
   if (!episode || isArchivePlaybackEpisode(episode)) return false;
-  const podcast = st.podcasts.find((p) => p.id === episode.podcastId);
+  const podcast = findPodcastById(st.podcasts, episode.podcastId);
   const { smartSkipMode } = resolveEffectivePlaybackRules(podcast, st.settings, episode.mediaType);
   if (smartSkipMode === 'off') return false;
   return !isPrivateEpisodeForNotes({

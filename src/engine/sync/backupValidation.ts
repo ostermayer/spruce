@@ -114,6 +114,22 @@ export function normalizeBackupSettings(incoming: unknown): RestoredSettings {
   };
 }
 
+/** Valid JS Date timestamp range (0 .. 8.64e15 ms) so Intl date formatters never throw. */
+const MAX_JS_DATE_MS = 8_640_000_000_000_000;
+
+function isValidTimestamp(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isFinite(value) &&
+    value >= 0 &&
+    value <= MAX_JS_DATE_MS
+  );
+}
+
+function timestampOr(value: unknown, fallback: number): number {
+  return isValidTimestamp(value) ? value : fallback;
+}
+
 function numberOr(value: unknown, fallback: number): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
 }
@@ -165,7 +181,7 @@ export function normalizeBackupPodcast(raw: unknown, nowMs = Date.now()): Podcas
   }
   const feedUrl = raw.feedUrl;
   if (!normalizeFeedUrl(feedUrl)) return null;
-  const subscribedAt = numberOr(raw.subscribedAt, 0);
+  const subscribedAt = timestampOr(raw.subscribedAt, 0);
   const { notSubscribed, restoredPlaylistRefs, ...shared } = raw;
   return {
     ...(shared as unknown as Podcast),
@@ -178,10 +194,12 @@ export function normalizeBackupPodcast(raw: unknown, nowMs = Date.now()): Podcas
     categories: stringList(raw.categories),
     explicit: raw.explicit === true,
     isImportedMedia: raw.isImportedMedia === true,
-    lastRefreshedAt: numberOr(raw.lastRefreshedAt, 0),
+    lastRefreshedAt: timestampOr(raw.lastRefreshedAt, 0),
+    artworkUpdatedAt: isValidTimestamp(raw.artworkUpdatedAt) ? raw.artworkUpdatedAt : undefined,
+    nextRefreshAt: isValidTimestamp(raw.nextRefreshAt) ? raw.nextRefreshAt : undefined,
     subscribedAt,
     peerSubscribedAt: restoredPeerSubscribedAt(raw.peerSubscribedAt, subscribedAt, nowMs),
-    updatedAt: numberOr(raw.updatedAt, 0),
+    updatedAt: timestampOr(raw.updatedAt, 0),
     settings: normalizeAgainstDefaults(DEFAULT_PODCAST_SETTINGS, raw.settings),
   };
 }
@@ -203,8 +221,8 @@ export function normalizeBackupPlaylist(raw: unknown, index: number): Playlist |
     rules: isSmart ? normalizeAgainstDefaults(DEFAULT_SMART_RULES, raw.rules) : undefined,
     manualEpisodeIds: stringList(raw.manualEpisodeIds),
     displayOrder: numberOr(raw.displayOrder, index),
-    createdAt: numberOr(raw.createdAt, 0),
-    updatedAt: numberOr(raw.updatedAt, 0),
+    createdAt: timestampOr(raw.createdAt, 0),
+    updatedAt: timestampOr(raw.updatedAt, 0),
   };
 }
 
@@ -217,7 +235,7 @@ function normalizeBookmark(raw: unknown): EpisodeBookmark | null {
     episodeId: stringOr(raw.episodeId, ''),
     positionMs: raw.positionMs,
     note: stringOr(raw.note, ''),
-    createdAt: numberOr(raw.createdAt, 0),
+    createdAt: timestampOr(raw.createdAt, 0),
   };
 }
 
@@ -254,7 +272,7 @@ export function normalizeBackupEpisodeState(raw: unknown): BackupEpisodeState | 
     positionMs: Math.max(0, raw.positionMs),
     durationMs: typeof raw.durationMs === 'number' ? raw.durationMs : undefined,
     isPlayed: raw.isPlayed === true,
-    playedAt: typeof raw.playedAt === 'number' ? raw.playedAt : undefined,
+    playedAt: isValidTimestamp(raw.playedAt) ? raw.playedAt : undefined,
     isStarred: raw.isStarred === true,
     bookmarks,
   };

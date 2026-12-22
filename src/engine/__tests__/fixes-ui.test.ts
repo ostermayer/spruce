@@ -3,6 +3,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseTranscript } from '../parser/feedParser';
+import { ArtworkReloadTracker } from '../utils/artwork';
+import { formatDateTimeShort, formatRelativeDate, localCalendarDayKey } from '../utils/formatters';
+import { normalizeBackupEpisodeState, normalizeBackupPlaylist, normalizeBackupPodcast } from '../sync/backupValidation';
+import {
+  shouldScheduleCloudBackupForSettingsChange,
+} from '../storage/cloudBackupModel';
+import { showNotesVideosSharedInFeed } from '../playback/videoSources';
 import { createIncomingUrlBus } from '../utils/incomingFileBus';
 import { isUntimedTranscript, resolveScrubberDurationMs } from '../utils/playbackDisplay';
 import { posterFrameSize, videoFrameSize } from '../playback/playerTabs';
@@ -34,12 +41,20 @@ import {
 import {
   buildBacklogIndex,
   countsAsUnplayed,
+  getBacklogIndex,
   isBacklogEpisode,
   isConfirmedPlaybackStart,
   nextPlayedForToggle,
   withPlayTouch,
   withQueueTouch,
 } from '../library/backlog';
+import {
+  buildPodcastsMap,
+  findEpisodeById,
+  findPodcastById,
+  getEpisodesByIdMap,
+  podcastHasVideoEpisodes,
+} from '../library/lookupIndex';
 import { applyBulkPlayedState } from '../library/libraryEdits';
 import { createBuiltInPlaylists, evaluatePlaylist } from '../playlists/smartPlaylistEngine';
 import { selectEpisodesForAutoDownload } from '../downloads/retentionRules';
@@ -130,6 +145,7 @@ import {
 } from '../../components/layoutMath';
 import {
   clampSwipeTranslation,
+  nextMeasuredRowWidth,
   resolveSwipeOutcome,
   swipeDragLimits,
 } from '../../components/swipeMath';
@@ -1860,6 +1876,27 @@ describe('DUO swipe limits follow the row width', () => {
     assert.equal(swipeDragLimits(390, ACTION, false).maxLeftDrag, ACTION + 28);
     assert.equal(swipeDragLimits(1024, ACTION, false).maxLeftDrag, ACTION + 28);
   });
+
+  it('skips post-mount rowWidth state churn when measured width matches windowWidth', () => {
+    // Full-width phone row: prev=0 (meaning "use windowWidth") stays 0 on matching layout
+    assert.equal(nextMeasuredRowWidth(0, 390, 390), 0);
+    assert.equal(nextMeasuredRowWidth(0, 390.33, 390), 0);
+    assert.equal(nextMeasuredRowWidth(0, 389.6, 390), 0);
+
+    // Narrower iPad READABLE_COLUMN row: updates once from 0 -> 680, then stays stable
+    assert.equal(nextMeasuredRowWidth(0, 680, 1024), 680);
+    assert.equal(nextMeasuredRowWidth(680, 680.2, 1024), 680);
+    assert.equal(nextMeasuredRowWidth(680, 679.7, 1024), 680);
+
+    // Resizing back to full window width resets to 0 so future window resizes track automatically
+    assert.equal(nextMeasuredRowWidth(680, 375, 375), 0);
+    assert.equal(nextMeasuredRowWidth(680, 375.2, 375), 0);
+
+    // Invalid or zero measurements never clobber previous state
+    assert.equal(nextMeasuredRowWidth(0, 0, 390), 0);
+    assert.equal(nextMeasuredRowWidth(680, 0, 1024), 680);
+    assert.equal(nextMeasuredRowWidth(680, Number.NaN, 1024), 680);
+  });
 });
 
 describe('episodeBatchScopeLabel', () => {
@@ -2126,5 +2163,407 @@ describe('MiniPlayerBar redesign, TabsLayout WeakMap cache, and RichNotesEditor 
     );
     assert.equal(paywall.includes('0.028'), false);
     assert.ok(paywall.includes('DEFAULT_NOTES_PRICING.estPerHourAudioUsd'));
+  });
+});
+
+describe('lookupIndex WeakMap caches (buildPodcastsMap, findEpisodeById, findPodcastById, videoPodcastIds)', () => {
+  const makePod = (id: string, title: string): Podcast => ({
+    id,
+    feedUrl: `https://example.com/${id}.xml`,
+    title,
+    author: 'Author',
+    description: '',
+    artworkUrl: '',
+    categories: [],
+    explicit: false,
+    subscribedAt: 1_000,
+    lastRefreshedAt: 1_000,
+    settings: { ...DEFAULT_PODCAST_SETTINGS },
+  });
+
+  const makeEp = (id: string, podcastId: string, mediaType: 'audio' | 'video' = 'audio'): Episode => ({
+    id,
+    podcastId,
+    guid: id,
+    title: id,
+    description: '',
+    pubDate: 2_000,
+    durationMs: 600_000,
+    mediaUrl: `https://example.com/${id}.mp3`,
+    mediaType,
+    mimeType: mediaType === 'video' ? 'video/mp4' : 'audio/mpeg',
+    fileSizeBytes: 0,
+    isPlayed: false,
+    positionMs: 0,
+    isStarred: false,
+    isArchived: false,
+    downloadStatus: 'not_downloaded',
+    downloadProgress: 0,
+    chapters: [],
+    bookmarks: [],
+    addedAt: 2_000,
+  });
+
+  it('memoizes buildPodcastsMap per podcasts array so getBacklogIndex shares its WeakMap entry', () => {
+    const podsA = [makePod('p1', 'Show 1'), makePod('p2', 'Show 2')];
+    const eps = [makeEp('e1', 'p1'), makeEp('e2', 'p2')];
+    const map1 = buildPodcastsMap(podsA);
+    const map2 = buildPodcastsMap(podsA);
+    assert.equal(map1, map2);
+    assert.equal(map1.p1?.title, 'Show 1');
+    assert.equal(getBacklogIndex(map1, eps), getBacklogIndex(map2, eps));
+
+    const podsB = [...podsA, makePod('p3', 'Show 3')];
+    const map3 = buildPodcastsMap(podsB);
+    assert.notEqual(map3, map1);
+    assert.equal(map3.p3?.title, 'Show 3');
+  });
+
+  it('provides O(1) WeakMap lookups for episodes, podcasts, and videoPodcastIds', () => {
+    const pods = [makePod('p1', 'Audio Show'), makePod('p2', 'Video Show')];
+    const eps1 = [makeEp('e1', 'p1', 'audio'), makeEp('e2', 'p2', 'video')];
+
+    assert.equal(findPodcastById(pods, 'p2')?.title, 'Video Show');
+    assert.equal(findPodcastById(pods, 'missing'), undefined);
+    assert.equal(findPodcastById(pods, null), undefined);
+
+    assert.equal(findEpisodeById(eps1, 'e2')?.id, 'e2');
+    assert.equal(findEpisodeById(eps1, 'missing'), undefined);
+    assert.equal(getEpisodesByIdMap(eps1), getEpisodesByIdMap(eps1));
+
+    assert.equal(podcastHasVideoEpisodes(eps1, 'p1'), false);
+    assert.equal(podcastHasVideoEpisodes(eps1, 'p2'), true);
+    assert.equal(podcastHasVideoEpisodes(eps1, null), false);
+
+    // Updating the episodes array invalidates the WeakMap cache cleanly
+    const eps2 = [...eps1, makeEp('e3', 'p1', 'video')];
+    assert.equal(podcastHasVideoEpisodes(eps2, 'p1'), true);
+    assert.equal(findEpisodeById(eps2, 'e3')?.id, 'e3');
+  });
+});
+
+describe('Item 12 quick wins: Cloud Backup gating, ArtworkReloadTracker, cached date formatters, videoSources WeakMap', () => {
+  it('shouldScheduleCloudBackupForSettingsChange skips sync timestamps/cursors & no-ops while catching real setting edits', () => {
+    const prev = DEFAULT_GLOBAL_SETTINGS;
+
+    // Pure gPodder sync cursor/timestamp updates -> false
+    const gpodderTick = {
+      ...prev,
+      gpodder: {
+        ...prev.gpodder,
+        lastSyncedAt: 123456,
+        lastSubscriptionsTimestamp: 100,
+        lastActionsTimestamp: 200,
+        hasPassword: true,
+      },
+    };
+    assert.equal(
+      shouldScheduleCloudBackupForSettingsChange(prev, gpodderTick, { gpodder: gpodderTick.gpodder }),
+      false
+    );
+
+    // Pure Pear sync timestamp/runtime updates -> false
+    const pearTick = {
+      ...prev,
+      pearSync: { ...prev.pearSync, enabled: true, hasSyncKey: true, lastSyncedAt: 999999 },
+    };
+    assert.equal(
+      shouldScheduleCloudBackupForSettingsChange(prev, pearTick, { pearSync: pearTick.pearSync }),
+      false
+    );
+
+    // Cloud backup category toggle -> false (handled separately)
+    assert.equal(
+      shouldScheduleCloudBackupForSettingsChange(prev, prev, { cloudBackup: prev.cloudBackup }),
+      false
+    );
+
+    // No-op write -> false
+    assert.equal(
+      shouldScheduleCloudBackupForSettingsChange(prev, prev, { theme: prev.theme }),
+      false
+    );
+
+    // Real gPodder config edit -> true
+    const gpodderServer = {
+      ...prev,
+      gpodder: { ...prev.gpodder, enabled: true, serverUrl: 'https://gpodder.example.test' },
+    };
+    assert.equal(
+      shouldScheduleCloudBackupForSettingsChange(prev, gpodderServer, {
+        gpodder: gpodderServer.gpodder,
+      }),
+      true
+    );
+
+    // Real Pear deviceName edit -> true
+    const pearName = {
+      ...prev,
+      pearSync: { ...prev.pearSync, deviceName: 'iPad Pro' },
+    };
+    assert.equal(
+      shouldScheduleCloudBackupForSettingsChange(prev, pearName, { pearSync: pearName.pearSync }),
+      true
+    );
+
+    // Real preference edits -> true
+    const nextTheme = { ...prev, theme: 'dark' as const };
+    assert.equal(
+      shouldScheduleCloudBackupForSettingsChange(prev, nextTheme, { theme: 'dark' }),
+      true
+    );
+    const nextTextSizes = { ...prev, textSizes: { ...prev.textSizes, notes: 120 } };
+    assert.equal(
+      shouldScheduleCloudBackupForSettingsChange(prev, nextTextSizes, {
+        textSizes: nextTextSizes.textSizes,
+      }),
+      true
+    );
+    const nextAllTextSize = { ...prev, textSizes: { ...prev.textSizes, all: 135 } };
+    assert.equal(
+      shouldScheduleCloudBackupForSettingsChange(prev, nextAllTextSize, {
+        textSizes: nextAllTextSize.textSizes,
+      }),
+      true
+    );
+    assert.equal(
+      shouldScheduleCloudBackupForSettingsChange(prev, { ...prev, textSizes: { ...prev.textSizes } }, {
+        textSizes: { ...prev.textSizes },
+      }),
+      false
+    );
+  });
+
+  it('ArtworkReloadTracker evicts FIFO without wiping mid-scroll and resets cleanly on epoch bump', () => {
+    const tracker = new ArtworkReloadTracker(3);
+    // Epoch 0 never bypasses cache
+    assert.equal(tracker.hasReloaded('https://a.test/1.jpg', 0), true);
+
+    assert.equal(tracker.hasReloaded('https://a.test/1.jpg', 1), false);
+    tracker.markReloaded('https://a.test/1.jpg', 1);
+    tracker.markReloaded('https://a.test/2.jpg', 1);
+    tracker.markReloaded('https://a.test/3.jpg', 1);
+    assert.equal(tracker.size, 3);
+
+    // 4th URL evicts ONLY the oldest (#1), keeping #2 and #3 (never .clear()!)
+    tracker.markReloaded('https://a.test/4.jpg', 1);
+    assert.equal(tracker.size, 3);
+    assert.equal(tracker.hasReloaded('https://a.test/1.jpg', 1), false);
+    assert.equal(tracker.hasReloaded('https://a.test/2.jpg', 1), true);
+    assert.equal(tracker.hasReloaded('https://a.test/3.jpg', 1), true);
+    assert.equal(tracker.hasReloaded('https://a.test/4.jpg', 1), true);
+
+    // Epoch bump resets tracked URLs; stale epoch-1 mark is ignored
+    assert.equal(tracker.hasReloaded('https://a.test/4.jpg', 2), false);
+    tracker.markReloaded('https://a.test/5.jpg', 2);
+    tracker.markReloaded('https://a.test/stale.jpg', 1);
+    assert.equal(tracker.size, 1);
+    assert.equal(tracker.hasReloaded('https://a.test/5.jpg', 2), true);
+    assert.equal(tracker.hasReloaded('https://a.test/stale.jpg', 2), false);
+  });
+
+  it('formatRelativeDate cached Intl.DateTimeFormat matches Date.toLocaleDateString across all ranges', () => {
+    const now = new Date(2026, 6, 15, 14, 0, 0).getTime(); // Wed Jul 15, 2026
+    const dayMs = 86_400_000;
+
+    assert.equal(formatRelativeDate(0, now), '');
+    assert.equal(formatRelativeDate(Number.NaN, now), '');
+    assert.equal(formatRelativeDate(now - 1000, now), 'Today');
+    assert.equal(formatRelativeDate(now - dayMs, now), 'Yesterday');
+
+    const threeDaysAgo = now - 3 * dayMs;
+    assert.equal(
+      formatRelativeDate(threeDaysAgo, now),
+      new Date(threeDaysAgo).toLocaleDateString(undefined, { weekday: 'short' })
+    );
+
+    const sameYearOlder = new Date(2026, 2, 10, 12, 0, 0).getTime();
+    assert.equal(
+      formatRelativeDate(sameYearOlder, now),
+      new Date(sameYearOlder).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
+    );
+
+    const priorYear = new Date(2024, 10, 5, 12, 0, 0).getTime();
+    assert.equal(
+      formatRelativeDate(priorYear, now),
+      new Date(priorYear).toLocaleDateString(undefined, {
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric',
+      })
+    );
+
+    // F12: finite but out-of-range Date timestamps must not throw in Intl.DateTimeFormat
+    assert.equal(formatRelativeDate(9_000_000_000_000_000, now), '');
+    assert.equal(formatRelativeDate(priorYear, 9_000_000_000_000_000), '');
+    assert.equal(formatDateTimeShort(9_000_000_000_000_000), '');
+    const pod = normalizeBackupPodcast({
+      feedUrl: 'https://feeds.example.test/show.xml',
+      title: 'Out of Range',
+      subscribedAt: 9_000_000_000_000_000,
+      lastRefreshedAt: 9_000_000_000_000_000,
+      updatedAt: -50,
+    });
+    assert.ok(pod);
+    assert.equal(pod.subscribedAt, 0);
+    assert.equal(pod.lastRefreshedAt, 0);
+    assert.equal(pod.updatedAt, 0);
+    const pl = normalizeBackupPlaylist(
+      { id: 'pl_1', name: 'Test', createdAt: 9_000_000_000_000_000, updatedAt: 9_000_000_000_000_000 },
+      0
+    );
+    assert.ok(pl);
+    assert.equal(pl.createdAt, 0);
+    assert.equal(pl.updatedAt, 0);
+    const epState = normalizeBackupEpisodeState({
+      podcastFeedUrl: 'https://feeds.example.test/show.xml',
+      guid: 'g1',
+      positionMs: 1000,
+      isPlayed: true,
+      playedAt: 9_000_000_000_000_000,
+      isStarred: false,
+      bookmarks: [{ id: 'b1', episodeId: 'e1', positionMs: 500, note: 'hi', createdAt: 9_000_000_000_000_000 }],
+    });
+    assert.ok(epState);
+    assert.equal(epState.playedAt, undefined);
+    assert.equal(epState.bookmarks[0]?.createdAt, 0);
+
+    // F14: localCalendarDayKey changes cleanly across local midnight for row invalidation
+    const beforeMidnight = new Date(2026, 5, 14, 23, 59, 59).getTime();
+    const afterMidnight = new Date(2026, 5, 15, 0, 0, 1).getTime();
+    assert.equal(localCalendarDayKey(beforeMidnight), 20260614);
+    assert.equal(localCalendarDayKey(afterMidnight), 20260615);
+    assert.notEqual(localCalendarDayKey(beforeMidnight), localCalendarDayKey(afterMidnight));
+    assert.equal(localCalendarDayKey(9_000_000_000_000_000), 0);
+  });
+
+  it('showNotesVideosSharedInFeed caches per Episode past 32 siblings and updates if notes mutate', () => {
+    const sharedId = 'dQw4w9WgXcQ';
+    const ownId = 'abcdefghijk';
+    const target = {
+      mediaType: 'audio' as const,
+      mediaUrl: 'https://cdn.example.test/target.mp3',
+      descriptionHtml: `<p>Promo https://youtu.be/${sharedId} and clip https://youtu.be/${ownId}</p>`,
+      description: '',
+    };
+    const siblings = Array.from({ length: 50 }, (_, i) => ({
+      mediaType: 'audio' as const,
+      mediaUrl: `https://cdn.example.test/ep${i}.mp3`,
+      descriptionHtml:
+        i === 49
+          ? `<p>Watch https://youtu.be/${sharedId}</p>`
+          : `<p>Percent https://youtu.be/other%30%31%32%33%34%35%36</p>`,
+      description: '',
+    }));
+
+    const first = showNotesVideosSharedInFeed(target, siblings);
+    assert.deepEqual([...first], [`yt:${sharedId}`]);
+    const second = showNotesVideosSharedInFeed(target, siblings);
+    assert.deepEqual([...second], [`yt:${sharedId}`]);
+
+    // If an object's descriptionHtml changes in-place, WeakMap cache verifies text equality
+    target.descriptionHtml = `<p>Only https://youtu.be/${ownId}</p>`;
+    const afterMutation = showNotesVideosSharedInFeed(target, [...siblings]);
+    assert.deepEqual([...afterMutation], []);
+  });
+});
+
+describe('Perf quick wins R2: timezone formatter invalidation (GLM F3), 7-day row label updates (F10), and live bulk-action scope (DS F1)', () => {
+  const repoRoot = path.resolve(__dirname, '..', '..', '..');
+
+  it('GLM F3: formatRelativeDate invalidates cached Intl.DateTimeFormat immediately when timezone offset changes within 60s', () => {
+    // 2026-07-12T22:00:00Z is Sunday in America/New_York (UTC-4) and Monday in Asia/Tokyo (UTC+9).
+    const ts = Date.UTC(2026, 6, 12, 22, 0, 0);
+    const now = Date.UTC(2026, 6, 15, 14, 0, 0);
+    const origIntlDtf = Intl.DateTimeFormat;
+    const dateProto = Object.getPrototypeOf(new Date()) as { getTimezoneOffset: () => number };
+    const origGetTzOffset = dateProto.getTimezoneOffset;
+    let activeZone = 'America/New_York';
+    let activeOffsetMin = 240;
+
+    function MockDateTimeFormat(
+      locales?: Intl.LocalesArgument,
+      options?: Intl.DateTimeFormatOptions
+    ) {
+      return new origIntlDtf(locales, { ...options, timeZone: activeZone });
+    }
+    MockDateTimeFormat.supportedLocalesOf = origIntlDtf.supportedLocalesOf;
+
+    try {
+      dateProto.getTimezoneOffset = () => activeOffsetMin;
+      (Intl as { DateTimeFormat: unknown }).DateTimeFormat = MockDateTimeFormat;
+
+      const nyWeekday = formatRelativeDate(ts, now);
+      const expectedNy = new origIntlDtf(undefined, {
+        weekday: 'short',
+        timeZone: 'America/New_York',
+      }).format(new Date(ts));
+      assert.equal(nyWeekday, expectedNy);
+
+      // Immediately flip timezone without waiting LOCALE_CACHE_TTL_MS (60 s).
+      activeZone = 'Asia/Tokyo';
+      activeOffsetMin = -540;
+      const tokyoWeekday = formatRelativeDate(ts, now);
+      const expectedTokyo = new origIntlDtf(undefined, {
+        weekday: 'short',
+        timeZone: 'Asia/Tokyo',
+      }).format(new Date(ts));
+      assert.notEqual(expectedNy, expectedTokyo);
+      assert.equal(
+        tokyoWeekday,
+        expectedTokyo,
+        'cached Intl.DateTimeFormat must rebuild immediately when timezone offset changes'
+      );
+    } finally {
+      dateProto.getTimezoneOffset = origGetTzOffset;
+      (Intl as { DateTimeFormat: unknown }).DateTimeFormat = origIntlDtf;
+      // Refresh module formatter cache back to the real host timezone.
+      formatRelativeDate(ts, now);
+    }
+  });
+
+  it('F10: PodcastsTabScreen passes computed dateLabel on foreground minute tick so memoized rows update at the 7-day elapsed-ms boundary', () => {
+    // Verify the exact 7-day elapsed-ms boundary shares one calendar dayKey.
+    const pub = new Date(2026, 11, 14, 12, 0, 0).getTime();
+    const beforeCutoff = new Date(2026, 11, 21, 11, 59, 0).getTime();
+    const afterCutoff = new Date(2026, 11, 21, 12, 1, 0).getTime();
+    assert.equal(localCalendarDayKey(beforeCutoff), localCalendarDayKey(afterCutoff));
+    assert.notEqual(formatRelativeDate(pub, beforeCutoff), formatRelativeDate(pub, afterCutoff));
+
+    const src = fs.readFileSync(path.join(repoRoot, 'src/app/(tabs)/podcasts.tsx'), 'utf8');
+    assert.ok(src.includes('dateLabel: string;'), 'PodcastShowRowProps must accept computed dateLabel string');
+    assert.ok(!src.includes('dayKey: number;'), 'PodcastShowRowProps must not rely on calendar-only dayKey');
+    assert.ok(
+      src.includes('dateLabel={formatRelativeDate(item.latestEpisodeDate)}'),
+      'renderPodcastItem must compute fresh dateLabel for memoized PodcastShowRow'
+    );
+  });
+
+  it('DS F1: PodcastDetailScreen scopes all bulk actions to live searchQuery instead of lagging deferredSearchQuery', () => {
+    const src = fs.readFileSync(path.join(repoRoot, 'src/app/podcast/[id].tsx'), 'utf8');
+    assert.ok(src.includes('const getLiveFilteredEpisodes = useCallback('), 'must define getLiveFilteredEpisodes helper');
+    assert.ok(src.includes('const batchScopeEpisodes = useMemo('), 'must define batchScopeEpisodes for open sheet UI');
+
+    // Toolbar Episode Actions check, confirmMarkVisible, runDeleteAllDownloads, Star All, Unstar All, Download All
+    const confirmIdx = src.indexOf('const confirmMarkVisible =');
+    const confirmEnd = src.indexOf('const runDeleteAllDownloads =');
+    assert.ok(confirmIdx > 0 && confirmEnd > confirmIdx);
+    const confirmBlock = src.slice(confirmIdx, confirmEnd);
+    assert.ok(confirmBlock.includes('getLiveFilteredEpisodes()'), 'confirmMarkVisible must scope to live searchQuery');
+    assert.ok(!confirmBlock.includes('filteredEpisodes'), 'confirmMarkVisible must not use deferred filteredEpisodes');
+
+    const deleteEnd = src.indexOf('const handleShareShow =');
+    assert.ok(deleteEnd > confirmEnd);
+    const deleteBlock = src.slice(confirmEnd, deleteEnd);
+    assert.ok(deleteBlock.includes('getLiveFilteredEpisodes()'), 'runDeleteAllDownloads must scope to live searchQuery');
+    assert.ok(!deleteBlock.includes('filteredEpisodes'), 'runDeleteAllDownloads must not use deferred filteredEpisodes');
+
+    const sheetIdx = src.indexOf('title="Episode Actions"');
+    const sheetEnd = src.indexOf('onClose={() => setBatchActionsSheetVisible(false)}', sheetIdx);
+    assert.ok(sheetIdx > 0 && sheetEnd > sheetIdx);
+    const sheetBlock = src.slice(sheetIdx, sheetEnd);
+    assert.ok(sheetBlock.includes('batchScopeEpisodes.length'), 'Episode Actions subtitle must use live count');
+    assert.ok(sheetBlock.includes('getLiveFilteredEpisodes()'), 'Episode Actions handlers must use live filtered episodes');
+    assert.ok(!sheetBlock.includes('filteredEpisodes'), 'Episode Actions sheet must not reference deferred filteredEpisodes');
   });
 });

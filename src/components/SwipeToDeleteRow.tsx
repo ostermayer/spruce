@@ -1,12 +1,20 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import {
   Animated,
+  Dimensions,
   Easing,
   type LayoutChangeEvent,
   Pressable,
+  type ScaledSize,
   StyleSheet,
   TouchableOpacity,
-  useWindowDimensions,
   View,
 } from 'react-native';
 import { Text } from './ScaledText';
@@ -18,10 +26,53 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import { usePineStore } from '../store/usePineStore';
-import { clampSwipeTranslation, resolveSwipeOutcome, swipeDragLimits } from './swipeMath';
+import {
+  clampSwipeTranslation,
+  nextMeasuredRowWidth,
+  resolveSwipeOutcome,
+  swipeDragLimits,
+} from './swipeMath';
 import { TapSlopGuard } from './TapSlopGuard';
 
 const IOS_DESTRUCTIVE_RED = '#FF3B30';
+
+// Single shared Dimensions listener across all mounted SwipeToDeleteRow cells instead of
+// registering an individual `useWindowDimensions()` listener per list row.
+let sharedWindowWidth = Dimensions.get('window').width;
+const windowWidthListeners = new Set<() => void>();
+let windowWidthSub: ReturnType<typeof Dimensions.addEventListener> | null = null;
+
+function getSharedWindowWidth(): number {
+  return sharedWindowWidth;
+}
+
+function subscribeSharedWindowWidth(listener: () => void): () => void {
+  windowWidthListeners.add(listener);
+  if (!windowWidthSub) {
+    sharedWindowWidth = Dimensions.get('window').width;
+    windowWidthSub = Dimensions.addEventListener('change', ({ window }: { window: ScaledSize }) => {
+      if (window.width !== sharedWindowWidth) {
+        sharedWindowWidth = window.width;
+        for (const fn of windowWidthListeners) fn();
+      }
+    });
+  }
+  return () => {
+    windowWidthListeners.delete(listener);
+    if (windowWidthListeners.size === 0 && windowWidthSub) {
+      windowWidthSub.remove();
+      windowWidthSub = null;
+    }
+  };
+}
+
+function useSharedWindowWidth(): number {
+  return useSyncExternalStore(
+    subscribeSharedWindowWidth,
+    getSharedWindowWidth,
+    getSharedWindowWidth
+  );
+}
 
 // Single-open-row coordinator so only one swipe row is open at a time and scrolling closes it.
 let activeCloseRowFn: (() => void) | null = null;
@@ -62,23 +113,29 @@ const SwipeableRowInner = React.memo(function SwipeableRowInner({
   onAction,
   children,
 }: SwipeableRowInnerProps) {
-  const baseOffsetX = useRef(new Animated.Value(0)).current;
-  const dragX = useRef(new Animated.Value(0)).current;
+  const [baseOffsetX] = useState(() => new Animated.Value(0));
+  const [dragX] = useState(() => new Animated.Value(0));
   const baseOffsetRef = useRef(0);
   const didDeactivateRef = useRef(false);
   const [isOpen, setIsOpen] = useState(false);
 
   const onActionRef = useRef(onAction);
-  onActionRef.current = onAction;
+  useEffect(() => {
+    onActionRef.current = onAction;
+  }, [onAction]);
 
   // The window resizes (iPhone Duo, iPad), so the limits follow the row's measured width.
   // Until the first layout the window width stands in: list rows span it, so on a phone the
-  // measurement changes nothing and the native interpolations are not rebuilt.
-  const { width: windowWidth } = useWindowDimensions();
+  // guarded setter leaves `rowWidth` at 0 and avoids a post-mount second render + interpolation rebuild.
+  const windowWidth = useSharedWindowWidth();
   const [rowWidth, setRowWidth] = useState(0);
-  const handleRowLayout = useCallback((e: LayoutChangeEvent) => {
-    setRowWidth(e.nativeEvent.layout.width);
-  }, []);
+  const handleRowLayout = useCallback(
+    (e: LayoutChangeEvent) => {
+      const w = e.nativeEvent.layout.width;
+      setRowWidth((prev) => nextMeasuredRowWidth(prev, w, windowWidth));
+    },
+    [windowWidth]
+  );
   const { actionWidth: safeAction, fullSwipeThreshold, maxLeftDrag, maxRawDrag } = useMemo(
     () => swipeDragLimits(rowWidth || windowWidth, actionWidth, allowFullSwipe),
     [rowWidth, windowWidth, actionWidth, allowFullSwipe]
@@ -105,9 +162,11 @@ const SwipeableRowInner = React.memo(function SwipeableRowInner({
     [baseOffsetX]
   );
 
+  const closeRowRef = useRef<((velocityX?: number) => void) | null>(null);
+
   const closeRow = useCallback(
     (velocityX = 0) => {
-      if (activeCloseRowFn === closeRow) {
+      if (activeCloseRowFn === closeRowRef.current) {
         activeCloseRowFn = null;
       }
       baseOffsetRef.current = 0;
@@ -117,6 +176,10 @@ const SwipeableRowInner = React.memo(function SwipeableRowInner({
     },
     [dragX, springTo]
   );
+
+  useEffect(() => {
+    closeRowRef.current = closeRow;
+  }, [closeRow]);
 
   const openRow = useCallback(
     (velocityX = 0) => {

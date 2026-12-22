@@ -96,7 +96,7 @@ describe('Notes database: DAI alignments (schemas 10, 11 and 12)', () => {
       INSERT INTO dai_alignments (episode_key, audio_hash, anchors_id, version, status, updated_at) VALUES ('k', 'h', 'a', 1, 'aligned', 1);
       PRAGMA user_version = 10;`);
     await migrateNotesDatabase(db);
-    assert.equal(await notesSchemaVersion(db), 12);
+    assert.equal(await notesSchemaVersion(db), NOTES_SCHEMA_VERSION);
     await upsertDaiAlignmentRow(db, record());
     assert.deepEqual(await selectDaiAlignmentRow(db, KEY, HASH), record());
     assert.equal((raw.prepare('SELECT COUNT(*) AS n FROM dai_alignments').get() as { n: number }).n, 1, 'the old rows are gone');
@@ -105,7 +105,7 @@ describe('Notes database: DAI alignments (schemas 10, 11 and 12)', () => {
   it('a new database has the table; a schema-9 one gets it and keeps its rows', async () => {
     const fresh = new DatabaseSync(':memory:');
     await migrateNotesDatabase(nodeNotesDatabase(fresh));
-    assert.equal(NOTES_SCHEMA_VERSION, 12);
+    assert.equal(NOTES_SCHEMA_VERSION, 13);
     const tables = (fresh.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]).map((t) => t.name);
     assert.ok(tables.includes('dai_alignments'));
     assert.ok(tables.includes('dai_track_alignments'));
@@ -116,7 +116,7 @@ describe('Notes database: DAI alignments (schemas 10, 11 and 12)', () => {
     await upsertAdTimestampsRow(db, { key: KEY, type: 'episodeKey', adSegments: [{ startSec: 1, endSec: 30 }], possibleAdSegments: [], durationSec: 3600, updatedAt: 5 });
     raw.exec('DROP TABLE dai_alignments; DROP TABLE dai_track_alignments; PRAGMA user_version = 9;');
     await migrateNotesDatabase(db);
-    assert.equal(await notesSchemaVersion(db), 12);
+    assert.equal(await notesSchemaVersion(db), NOTES_SCHEMA_VERSION);
     assert.equal((raw.prepare('SELECT COUNT(*) AS n FROM ad_timestamps_cache').get() as { n: number }).n, 1);
     await upsertDaiAlignmentRow(db, record());
     assert.ok(await selectDaiAlignmentRow(db, KEY, HASH));

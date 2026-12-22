@@ -208,6 +208,105 @@ export function mediaPathInContainer(uri: string): string {
   return idx < 0 ? uri : uri.slice(idx);
 }
 
+/**
+ * Extracts the direct filename inside `mediaDirUri` if `localFileUri` points straight to a file
+ * in that directory (no subpath, query, fragment, or percent-encoding ambiguity). Returns `null`
+ * for external/non-standard URIs so callers fall back to `localFileExists`.
+ */
+export function mediaDirFileName(
+  localFileUri: string | undefined,
+  mediaDirUri: string
+): string | null {
+  if (!localFileUri || !mediaDirUri) return null;
+  const dir = mediaDirUri.endsWith('/') ? mediaDirUri : `${mediaDirUri}/`;
+  if (!localFileUri.startsWith(dir)) return null;
+  const baseName = localFileUri.slice(dir.length);
+  if (
+    !baseName ||
+    baseName.includes('/') ||
+    baseName.includes('?') ||
+    baseName.includes('#') ||
+    baseName.includes('%')
+  ) {
+    return null;
+  }
+  return baseName;
+}
+
+export interface StartupMediaReconciliationPlan {
+  missingEpisodeIds: string[];
+  stalePartFileNames: string[];
+  orphanArchiveFileNames: string[];
+}
+
+/**
+ * Pure single-pass startup reconciliation plan computed from one `Directory.list()` snapshot:
+ *  - Detects downloaded episodes whose local file is missing (O(1) Set fast path for files present
+ *    in `pine_media/`, always confirming directory-list misses and checking external or
+ *    percent-encoded URIs with `checkFileExists` so empty/partial listings never clear downloads).
+ *  - Selects stale `.part`/`.resume.json` files while keeping queued/downloading episodes,
+ *    live transfers, and active URL imports.
+ *  - Selects orphan Archive restore files while keeping every episode-referenced file and live
+ *    transfers.
+ */
+export function planStartupMediaReconciliation(params: {
+  episodes: readonly Pick<Episode, 'id' | 'downloadStatus' | 'localFileUri'>[];
+  mediaDirUri: string;
+  mediaFileNames: readonly string[];
+  activeTransferEpisodeIds: Iterable<string>;
+  activeImportPartNames: ReadonlySet<string>;
+  checkFileExists: (localFileUri: string) => boolean;
+}): StartupMediaReconciliationPlan {
+  const presentFiles = new Set<string>(params.mediaFileNames);
+  const activeTransferIds = Array.from(params.activeTransferEpisodeIds);
+  const resumableEpisodeIds = new Set<string>(activeTransferIds);
+  const referencedNames = new Set<string>();
+  const missingEpisodeIds: string[] = [];
+
+  for (let i = 0; i < params.episodes.length; i++) {
+    const ep = params.episodes[i];
+    const uri = ep.localFileUri;
+    if (uri) {
+      referencedNames.add(uri.slice(uri.lastIndexOf('/') + 1));
+    }
+    if (ep.downloadStatus === 'queued' || ep.downloadStatus === 'downloading') {
+      resumableEpisodeIds.add(ep.id);
+    } else if (ep.downloadStatus === 'downloaded') {
+      if (!uri) {
+        missingEpisodeIds.push(ep.id);
+      } else {
+        const directName = mediaDirFileName(uri, params.mediaDirUri);
+        if (directName !== null && presentFiles.has(directName)) {
+          // Fast path: file is present in the Directory.list() snapshot.
+        } else if (!params.checkFileExists(uri)) {
+          missingEpisodeIds.push(ep.id);
+        }
+      }
+    }
+  }
+
+  const nonImportNames =
+    params.activeImportPartNames.size === 0
+      ? params.mediaFileNames
+      : params.mediaFileNames.filter((name) => !params.activeImportPartNames.has(name));
+  const stalePartFileNames = selectStalePartFiles(nonImportNames, resumableEpisodeIds);
+
+  const rawOrphans = selectOrphanArchiveTransfers(params.mediaFileNames, referencedNames);
+  let orphanArchiveFileNames = rawOrphans;
+  if (rawOrphans.length > 0 && activeTransferIds.length > 0) {
+    const runningBases = activeTransferIds.map(mediaFileBaseName);
+    orphanArchiveFileNames = rawOrphans.filter(
+      (name) => !runningBases.some((base) => name.startsWith(base))
+    );
+  }
+
+  return {
+    missingEpisodeIds,
+    stalePartFileNames,
+    orphanArchiveFileNames,
+  };
+}
+
 export function mediaFileBaseName(episodeId: string): string {
   return episodeId.replace(/[^a-zA-Z0-9_-]/g, '_');
 }

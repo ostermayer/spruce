@@ -41,6 +41,10 @@ import {
   priorityLabelOf,
   priorityLevelOf,
 } from '../../../engine/library/podcastPriority';
+import {
+  findPodcastById,
+  podcastHasVideoEpisodes,
+} from '../../../engine/library/lookupIndex';
 
 const AUTO_DOWNLOAD_LABELS: Record<AutoDownloadMode, string> = {
   global: 'Use Global Default',
@@ -106,9 +110,9 @@ export default function PodcastSettingsScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const podcastId = safeDecodeParam(id);
 
-  const podcast = usePineStore((s) => s.podcasts.find((p) => p.id === podcastId));
+  const podcast = usePineStore((s) => findPodcastById(s.podcasts, podcastId));
   const hasVideoEpisodes = usePineStore((s) =>
-    s.episodes.some((e) => e.podcastId === podcastId && e.mediaType === 'video')
+    podcastHasVideoEpisodes(s.episodes, podcastId)
   );
   const settings = usePineStore((s) => s.settings);
   const updatePodcastSettings = usePineStore((s) => s.updatePodcastSettings);

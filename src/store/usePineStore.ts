@@ -14,10 +14,10 @@ import {
   deferSubscription, type DeferredSubscription, hiddenShowIdsToRemove, hiddenShowRows, includeNewEpisodes, isSubscribedShow, keepLocalPlaylistEntries,
   promotionPlaylistRevisions, savedFeedParseOptions, syncsAsSubscription, visibleEpisodeIds,
 } from '../engine/library/hiddenShows';
-import { AppState } from 'react-native';
+import { AppState, Platform } from 'react-native';
 import { create } from 'zustand';
 import { File, FileMode } from 'expo-file-system';
-import { cacheChapterImages, isChapterImageMissing } from '../engine/storage/chapterImages';
+import { cacheChapterImages, isChapterImageMissing, releaseChapterImages, sweepUnusedChapterImages } from '../engine/storage/chapterImages';
 import { localFileSize } from '../engine/storage/localFileSize';
 import { ChapterAudio, createChapterLoader } from '../engine/parser/embeddedChapters';
 import { chapterSkipRule, isEmbeddedChapter, PlayingFile } from '../engine/parser/chapterSource';
@@ -52,6 +52,7 @@ import {
   isAnyCloudBackupEnabled,
   readCloudBackupSnapshot,
   shouldAutoRestoreCloudBackup,
+  shouldScheduleCloudBackupForSettingsChange,
   writeCloudBackupSnapshot,
 } from '../engine/storage/cloudBackup';
 import { shouldAdoptRestoredCreditKey } from '../engine/storage/cloudBackupModel';
@@ -117,8 +118,14 @@ import {
   fetchExternalChapters,
 } from '../engine/parser/feedParser';
 import {
+  buildPodcastsMap,
+  findEpisodeById,
+  findPodcastById,
+} from '../engine/library/lookupIndex';
+import {
   createBuiltInPlaylists,
   DEFAULT_SMART_RULES,
+  episodeMatchesSmartRules,
   evaluatePlaylist,
 } from '../engine/playlists/smartPlaylistEngine';
 import {
@@ -143,10 +150,9 @@ import {
   getMediaDirectoryUri,
   localFileExists,
   pauseEpisodeDownload,
+  reconcileMediaDirectoryOnStartup,
   setMaxConcurrentDownloads,
   subscribeToNetworkState,
-  sweepOrphanArchiveTransfers,
-  sweepStalePartFiles,
 } from '../engine/downloads/downloadManager';
 import {
   planRefreshedDownload,
@@ -566,6 +572,7 @@ export interface PineStoreState {
   ) => Promise<{ newCount: number }>;
   refreshDuePodcasts: (options?: {
     headless?: boolean;
+    skipFeedListings?: boolean;
   }) => Promise<{ updatedShows: number; newEpisodes: number }>;
   refreshAllPodcasts: () => Promise<{ updatedShows: number; newEpisodes: number }>;
   refreshPodcastArtwork: (
@@ -757,6 +764,8 @@ export interface PineStoreState {
   archiveListChanged: (episodeKeys: readonly string[]) => void;
   /** Recounts the icon badge; touching an older episode (star, download, play) can change it. */
   refreshAppIconBadge: () => void;
+  /** Flushes any coalesced badge timer and awaits completion of the latest OS badge write. */
+  flushAppIconBadge: () => Promise<void>;
   /**
    * Takes queued gPodder actions back before they are sent, when the change they report was
    * undone. One already sent is gone from the queue: nothing to take back.
@@ -1151,7 +1160,11 @@ let lastStatTickAt = 0;
 let accumulatedStatMs = 0;
 let lastStatDbWriteAt = 0;
 let pausedAtMs: number | null = null;
-let lastChapterIdxForSleep = -1;
+// Pin the requested boundary even if a feed refresh later withdraws those chapters.
+let chapterSleepBoundaryMs: number | undefined;
+function nextChapterStart(chapters: Episode['chapters'], positionMs: number) {
+  return chapters[getActiveChapterIndex(chapters, positionMs) + 1]?.startMs;
+}
 let chapterSleepArmed = false;
 let finishingGuardEpisodeId: string | null = null;
 const notesNotifiedEpisodeIds = new Set<string>();
@@ -1239,6 +1252,9 @@ let touchedPlaybackGen = 0;
 let touchedInlineSession: { transport: InlineTransport; episodeId: string; startedAt: number } | null = null;
 /** Monotonic badge sync sequence so a stale permission await cannot overwrite a newer badge count. */
 let badgeSyncSeq = 0;
+let badgeSyncTimer: ReturnType<typeof setTimeout> | null = null;
+let badgeSyncInFlight: Promise<void> = Promise.resolve();
+const BADGE_SYNC_COALESCE_MS = 100;
 /** An Archive row played this episode: recovery and renewal use that row's copy, not a twin. */
 let preferredArchiveCopy: { episodeId: string; episodeKey: string } | null = null;
 let pearPushDebounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1280,12 +1296,6 @@ let lastStatusPlaying = false;
 let lastStatusPlayingGen = 0;
 let pendingDismissTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingDismissSnapshot: DismissSnapshot | null = null;
-
-function buildPodcastsMap(podcasts: Podcast[]): Record<string, Podcast> {
-  const map: Record<string, Podcast> = {};
-  for (const p of podcasts) map[p.id] = p;
-  return map;
-}
 
 /**
  * For an import's database writes: on failure the imported file goes too, then the error goes
@@ -1345,6 +1355,14 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       };
     }
     return { positionMs: pb.positionMs, durationMs: pb.durationMs };
+  };
+
+  // The player can learn the full duration before either the next position
+  // flush or an update to the episode list. Only the same enclosure inherits it.
+  const withPlaybackDuration = (ep: Episode, playback: PlaybackState): Episode => {
+    if (ep.id !== playback.currentEpisodeId) return ep;
+    const { durationMs } = getLivePlaybackPosition(playback);
+    return durationMs > ep.durationMs ? { ...ep, durationMs } : ep;
   };
 
   // Read before a bulk edit has any side effects. The row may still be at zero.
@@ -1912,6 +1930,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     syncLoadedPlayerToEpisodes(previous, changed);
     syncAppIconBadge();
     await PineDatabase.updateEpisodeUserStatesBatch(changed);
+    scheduleCloudBackupSnapshot();
   };
 
   const addPendingEpisodeStates = async (added: PendingEpisodeState[]) => {
@@ -1921,9 +1940,13 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     const next = prunePendingStates([...kept, ...added], Date.now());
     const nextKeys = new Set(next.map((p) => p.key));
     const dropped = [...kept, ...added].filter((p) => !nextKeys.has(p.key)).map((p) => p.key);
+    const keptAdded = added.filter((p) => nextKeys.has(p.key));
     pendingEpisodeStates = next;
-    await PineDatabase.upsertPendingEpisodeStates(added.filter((p) => nextKeys.has(p.key)));
+    await PineDatabase.upsertPendingEpisodeStates(keptAdded);
     await PineDatabase.deletePendingEpisodeStates(dropped);
+    if (keptAdded.length > 0) {
+      scheduleCloudBackupSnapshot();
+    }
   };
 
   /** Loads waiting states at startup and expires the old ones. */
@@ -2318,7 +2341,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     livePositionMs: number,
     liveDurationMs: number
   ) => {
-    const ep = get().episodes.find((e) => e.id === episodeId);
+    const ep = findEpisodeById(get().episodes, episodeId);
     if (!ep) return;
     // The saved end holds, and never a position past its duration (the live one, else saved).
     const known = liveDurationMs > 0 ? liveDurationMs : ep.durationMs;
@@ -2345,14 +2368,82 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     ).catch(() => {});
   };
 
-  const syncAppIconBadge = () => {
+  type BadgeSyncOptions = {
+    immediate?: boolean;
+    forceClearWhenDisabled?: boolean;
+  };
+
+  const runAppIconBadgeSync = (options?: { forceClearWhenDisabled?: boolean }): Promise<void> => {
+    if (badgeSyncTimer !== null) {
+      clearTimeout(badgeSyncTimer);
+      badgeSyncTimer = null;
+    }
     const seq = ++badgeSyncSeq;
     const s = get();
-    const backlog = getBacklogIndex(s.podcasts, s.episodes);
-    const unplayed = s.settings.showTabBadges
-      ? s.episodes.filter((e) => !e.isArchived && countsAsUnplayed(e, backlog)).length
-      : 0;
-    setAppBadgeCount(unplayed, () => seq === badgeSyncSeq).catch(() => {});
+    if (
+      !s.settings.showTabBadges &&
+      Platform?.OS === 'android' &&
+      !options?.forceClearWhenDisabled
+    ) {
+      // On Android, Expo Notifications' setBadgeCountAsync(0) calls notificationManager.cancelAll(),
+      // which wipes active episode notifications. Skip routine zero writes when badges are disabled
+      // (while still bumping badgeSyncSeq above to invalidate any stale permission check), and only
+      // clear explicitly when badges are turned off.
+      return Promise.resolve();
+    }
+    let unplayed = 0;
+    if (s.settings.showTabBadges) {
+      const backlog = getBacklogIndex(s.podcasts, s.episodes);
+      const eps = s.episodes;
+      for (let i = 0; i < eps.length; i++) {
+        const ep = eps[i];
+        if (!ep.isArchived && countsAsUnplayed(ep, backlog)) {
+          unplayed++;
+        }
+      }
+    }
+    const promise = setAppBadgeCount(unplayed, () => seq === badgeSyncSeq).catch(() => {});
+    badgeSyncInFlight = promise;
+    return promise;
+  };
+
+  /**
+   * Coalesces rapid badge updates (feed refresh batches, star/play taps) within 100ms while
+   * the app is foreground-active. When backgrounded (including background playback where JS
+   * timers are suspended), or on startup, background exit, badge toggle, or explicit
+   * `refreshAppIconBadge()`, submits immediately through the serialized `badgeSyncSeq` writer.
+   */
+  const syncAppIconBadge = (options: boolean | BadgeSyncOptions = false) => {
+    const immediate = typeof options === 'boolean' ? options : Boolean(options.immediate);
+    const forceClearWhenDisabled =
+      typeof options === 'boolean' ? false : Boolean(options.forceClearWhenDisabled);
+    if (immediate || forceClearWhenDisabled || !isAppForegroundActive()) {
+      void runAppIconBadgeSync({ forceClearWhenDisabled });
+      return;
+    }
+    if (!get().settings.showTabBadges && Platform?.OS === 'android') {
+      void runAppIconBadgeSync();
+      return;
+    }
+    if (badgeSyncTimer !== null) return;
+    const timer = setTimeout(() => {
+      badgeSyncTimer = null;
+      void runAppIconBadgeSync();
+    }, BADGE_SYNC_COALESCE_MS);
+    (timer as unknown as { unref?: () => void })?.unref?.();
+    badgeSyncTimer = timer;
+  };
+
+  const flushAppIconBadge = async (): Promise<void> => {
+    while (true) {
+      if (badgeSyncTimer !== null) {
+        await runAppIconBadgeSync();
+        continue;
+      }
+      const pending = badgeSyncInFlight;
+      await pending;
+      if (badgeSyncTimer === null && badgeSyncInFlight === pending) return;
+    }
   };
 
   /**
@@ -2914,6 +3005,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     forgetOldFeedAddress(podcastId, podcast.feedUrl);
     await movePendingStates(podcast.feedUrl, newFeedUrl);
     await recordFeedMoveDeltas(podcast.feedUrl, newFeedUrl);
+    scheduleCloudBackupSnapshot();
     recordLog('info', 'Refresh', `"${podcast.title}" moved to a new feed address.`);
   };
 
@@ -2931,6 +3023,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     const applicable = (live: Playlist | undefined, incoming: Playlist) =>
       !live ||
       isMergeWinnerApplicable(live.updatedAt, local.playlists[incoming.id]?.updatedAt, incoming.updatedAt);
+    let applied = false;
     // A subscribing peer knows this show's members. Its winning edits apply before
     // promotion bumps the revision, so a removed entry cannot be published back.
     const shared = new Set(merged.feedsToSubscribe.map(sub => normalizeFeedUrl(sub.feedUrl)));
@@ -2943,6 +3036,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     for (const pl of incomingLists) {
       if (applicable(get().playlists.find((p) => p.id === pl.id), pl)) {
         await PineDatabase.upsertPlaylist(pl);
+        applied = true;
       }
     }
     // A withheld playlist has no local snapshot entry. Check its actual revision too.
@@ -2953,7 +3047,10 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     );
     const delSet = new Set(get().playlists.filter(shouldDelete).map(pl => pl.id));
     for (const id of delSet) {
-      if (get().playlists.some(p => p.id === id && shouldDelete(p))) await PineDatabase.deletePlaylist(id);
+      if (get().playlists.some(p => p.id === id && shouldDelete(p))) {
+        await PineDatabase.deletePlaylist(id);
+        applied = true;
+      }
     }
     if (!incomingLists.length && !delSet.size) return;
     const upsertMap = new Map(incomingLists.map((p) => [p.id, p]));
@@ -2969,6 +3066,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       }
       return { playlists: kept.sort((a, b) => a.displayOrder - b.displayOrder) };
     });
+    if (applied) {
+      scheduleCloudBackupSnapshot();
+    }
   };
 
   const findPodcastByFeedUrl = (feedUrl: string): Podcast | undefined => {
@@ -3031,6 +3131,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     } finally {
       // A failed write stops the loop; the raises saved before it are still sent.
       if (raised) schedulePearSnapshotPush();
+      if (raised) scheduleCloudBackupSnapshot();
     }
   };
 
@@ -3581,7 +3682,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
   /** `seekToMs`; `pastFeedEnd` for a Smart Skip seek to an ad's end (`seekLimitMs`). */
   const seekCurrentTo = async (positionMs: number, pastFeedEnd: boolean): Promise<void> => {
-    clipOpSeq++;
+    const seekSeq = ++clipOpSeq;
     noteListenerAction();
     const { playback, episodes, podcasts, settings } = get();
     if (!playback.currentEpisodeId) return;
@@ -3602,9 +3703,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     let nextActiveAdSegment: SmartSkipSegment | null = null;
     let nextActivePossibleAdSegment: SmartSkipSegment | null = null;
     if (playback.currentEpisodeId) {
-      const curEp = episodes.find((e) => e.id === playback.currentEpisodeId);
+      const curEp = findEpisodeById(episodes, playback.currentEpisodeId);
       if (curEp) {
-        const curPod = podcasts.find((p) => p.id === curEp.podcastId);
+        const curPod = findPodcastById(podcasts, curEp.podcastId);
         const effectiveDur = livePos.durationMs || curEp.durationMs;
         const segments = getSmartSkipSegmentsForEpisode(curEp, curPod, effectiveDur);
         if (clamped < prevPosMs) markRewoundAd(clamped / 1000, segments);
@@ -3653,19 +3754,24 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       await seekPlayer(clamped, sameVideo ? audioController.getGeneration() : activePlaybackGen);
     }
 
-    if (playback.currentEpisodeId) {
-      const position = switchedToLocal ? get().playback.positionMs : clamped;
-      const curEp = episodes.find((e) => e.id === playback.currentEpisodeId);
+    const current = get();
+    if (seekSeq === clipOpSeq && current.playback.currentEpisodeId === playback.currentEpisodeId) {
+      const position = switchedToLocal ? current.playback.positionMs : clamped;
+      const curEp = findEpisodeById(current.episodes, playback.currentEpisodeId);
       if (curEp && curEp.chapters.length > 0) {
         const chIdx = getActiveChapterIndex(curEp.chapters, position);
-        lastChapterIdxForSleep = chIdx;
+        chapterSleepBoundaryMs = nextChapterStart(curEp.chapters, position);
         lastLiveChapterEpisodeId = curEp.id;
         lastLiveChapterIdx = chIdx;
+      } else if (chapterSleepBoundaryMs !== undefined && position >= chapterSleepBoundaryMs) {
+        // A withdrawn chapter still ends a timer on natural playback. A seek
+        // beyond it leaves the timer armed for the end of the episode.
+        chapterSleepBoundaryMs = undefined;
       }
       commitCurrentPositionToEpisodesList(
         playback.currentEpisodeId,
         position,
-        livePos.durationMs
+        getLivePlaybackPosition(current.playback).durationMs
       );
     }
   };
@@ -3841,17 +3947,18 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     fileSize: localFileSize,
     json: (url) => fetchExternalChapters(url),
     cacheImages: cacheChapterImages,
+    releaseImages: releaseChapterImages,
     missingImage: isChapterImageMissing,
     file: (uri) => readLocalId3Chapters(uri, (path) => new File(path).open(FileMode.ReadOnly)),
-    save: async (id, chapters, source, previous) => {
+    save: async (id, chapters, source, previous, requestedUrl) => {
       set((s) => ({
         episodes: s.episodes.map((e) => e.id === id ? { ...e, chapters, chaptersSource: source } : e),
       }));
       if (get().playback.currentEpisodeId === id) {
         const position = getLivePlaybackPosition(get().playback).positionMs;
-        lastChapterIdxForSleep = getActiveChapterIndex(chapters, position);
+        if (chapterSleepArmed && chapters.length) chapterSleepBoundaryMs = nextChapterStart(chapters, position);
       }
-      await PineDatabase.updateEpisodeChapters(id, chapters, source, previous);
+      await PineDatabase.updateEpisodeChapters(id, chapters, source, previous, requestedUrl);
     },
   });
 
@@ -4656,9 +4763,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     // Thresholds wait for a real position: the resume point is not listening.
     const startPending = isStartSeekPending(status.generation);
 
-    const ep = state.episodes.find((e) => e.id === status.episodeId);
+    const ep = findEpisodeById(state.episodes, status.episodeId);
     if (!ep) return;
-    const podcast = state.podcasts.find((p) => p.id === ep.podcastId);
+    const podcast = findPodcastById(state.podcasts, ep.podcastId);
     const effectiveDuration =
       status.durationMs > 0 ? status.durationMs : ep.durationMs;
     recordMeasuredDuration(rawStatus);
@@ -4747,9 +4854,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       ) {
         set((s) => ({ playback: { ...s.playback, sleepRemainingMs: remaining } }));
       }
-    } else if (sleep.type === 'end_of_chapter' && ep.chapters.length > 0 && status.isPlaying) {
-      const chIdx = getActiveChapterIndex(ep.chapters, status.positionMs);
-      if (chapterSleepArmed && chIdx > lastChapterIdxForSleep) {
+    } else if (sleep.type === 'end_of_chapter' && status.isPlaying) {
+      chapterSleepBoundaryMs ??= nextChapterStart(ep.chapters, status.positionMs);
+      if (chapterSleepArmed && chapterSleepBoundaryMs !== undefined && status.positionMs >= chapterSleepBoundaryMs) {
         latestSleepRemainingMs = null;
         noteListenerAction();
         audioController.pause({ deactivateImmediately: true });
@@ -4770,10 +4877,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         recordLog('info', 'Playback', 'Sleep timer paused at end of chapter.');
         return;
       }
-      if (!chapterSleepArmed) {
-        lastChapterIdxForSleep = chIdx;
-        chapterSleepArmed = true;
-      }
+      chapterSleepArmed = true;
     }
 
     // 2. Accurate millisecond listening-time accumulation (never rounds ticks to 0!)
@@ -5321,7 +5425,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       lastPersistedPosMs = periodic.positionMs;
       lastPosDbWriteAt = now;
       // The threshold above may have marked it played in this tick: save the store's state.
-      const latest = get().episodes.find((e) => e.id === ep.id) ?? ep;
+      const latest = findEpisodeById(get().episodes, ep.id) ?? ep;
       persistEpisodePosition(
         latest,
         periodic.positionMs,
@@ -5560,16 +5664,11 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
         // Defer non-blocking startup maintenance after first paint!
         setTimeout(() => {
-          // Reconcile missing local files & persist corrections to SQLite
-          const missingIds: string[] = [];
-          for (const ep of get().episodes) {
-            if (
-              ep.downloadStatus === 'downloaded' &&
-              !localFileExists(ep.localFileUri)
-            ) {
-              missingIds.push(ep.id);
-            }
-          }
+          // Single Directory.list() pass: reconcile missing local files, sweep stale .part files,
+          // and sweep orphan Archive restore files while preserving external URIs & live transfers.
+          const { missingEpisodeIds: missingIds } = reconcileMediaDirectoryOnStartup(
+            get().episodes
+          );
           if (missingIds.length > 0) {
             const missingSet = new Set(missingIds);
             set((s) => ({
@@ -5587,55 +5686,49 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             PineDatabase.clearDownloadsBatch(missingIds).then(() => get().sweepHiddenShows()).catch(() => {});
           }
 
-          // Auto-restore from OS-restored iCloud / Google Cloud Backup snapshot on replacement phone!
-          readCloudBackupSnapshot()
-            .then(async (snap) => {
-              const cur = get();
-              const localPodcastCount = cur.podcasts.filter(syncsAsSubscription).length;
-              const localCustomPlaylistCount = cur.playlists.filter(
-                (pl) => !pl.isBuiltIn
-              ).length;
+          // Auto-restore from OS-restored iCloud / Google Cloud Backup snapshot on replacement phone,
+          // recover a missing Notes credit key from primary/.bak/.tmp, and repair corrupt snapshots.
+          (async () => {
+            const snap = await readCloudBackupSnapshot();
+            const latest = get();
+            const latestPodcastCount = latest.podcasts.filter(syncsAsSubscription).length;
+            const latestCustomPlaylistCount = latest.playlists.filter((pl) => !pl.isBuiltIn).length;
+            if (
+              shouldAutoRestoreCloudBackup({
+                snapshot: snap,
+                localDeviceId: latest.settings.pearSync.deviceId,
+                localPodcastCount: latestPodcastCount,
+                localCustomPlaylistCount: latestCustomPlaylistCount,
+              })
+            ) {
+              await get().restoreFromCloudBackupSnapshot();
+            } else {
               if (
-                shouldAutoRestoreCloudBackup({
-                  snapshot: snap,
-                  localDeviceId: cur.settings.pearSync.deviceId,
-                  localPodcastCount,
-                  localCustomPlaylistCount,
-                })
+                snap?.notesCreditKey &&
+                !usePineNotesStore.getState().wallet.creditKey &&
+                !(await loadPersistedCreditKey())
               ) {
-                await get().restoreFromCloudBackupSnapshot();
-              } else {
-                if (
-                  snap?.notesCreditKey &&
-                  !usePineNotesStore.getState().wallet.creditKey &&
-                  !(await loadPersistedCreditKey())
-                ) {
-                  await restoreNotesCreditKeyFromSnapshot(snap.notesCreditKey);
-                }
-                if (
-                  !snap &&
-                  isAnyCloudBackupEnabled(cur.settings.cloudBackup) &&
-                  (localPodcastCount > 0 || localCustomPlaylistCount > 0)
-                ) {
-                  scheduleCloudBackupSnapshot(false);
-                }
+                await restoreNotesCreditKeyFromSnapshot(snap.notesCreditKey);
               }
-            })
-            .catch(() => {});
+              if (
+                !snap &&
+                isAnyCloudBackupEnabled(latest.settings.cloudBackup) &&
+                (latestPodcastCount > 0 || latestCustomPlaylistCount > 0)
+              ) {
+                scheduleCloudBackupSnapshot(false);
+              }
+            }
+          })().catch(() => {});
 
           // Startup retention cleanup + queued download drain + cold-launch due refresh
           get().runRetentionCleanupAll().catch(() => {});
-          // Partial files of killed transfers: keep queued ones so they resume, delete the rest.
-          sweepStalePartFiles(
-            get()
-              .episodes.filter((e) => e.downloadStatus === 'queued')
-              .map((e) => e.id)
-          );
-          // Archive restore files a killed restore left; a file any episode uses always stays.
-          sweepOrphanArchiveTransfers(get().episodes.map((e) => e.localFileUri));
+          // Chapter pictures of deleted imports, downloads and unsubscribed shows; a picture any
+          // episode's chapters name always stays.
+          sweepUnusedChapterImages(get().episodes).catch(() => {});
           get().drainQueuedDownloads().catch(() => {});
           if (get().settings.autoRefreshIntervalMinutes > 0) {
-            get().refreshDuePodcasts().catch(() => {});
+            // Feed listings already ran once above in scheduleUiStartupMaintenanceOnce.
+            get().refreshDuePodcasts({ skipFeedListings: true }).catch(() => {});
           }
 
           // Auto-start Pear / Holepunch P2P sync ONLY when active in foreground (never background/headless!)
@@ -5806,10 +5899,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           if (directoryIdentitiesLoaded || storedIdentities.loaded) {
             installSavedIdentities(directoryIdentitiesLoaded ? {} : storedIdentities.saved, installedPodcastIds());
           }
-          // In the background the feed refresh asks, after its Wi-Fi rule (review: Carbon F9).
-          if (!headless) refreshFeedListings();
-
-          syncAppIconBadge();
+          // Feed listings run once in scheduleUiStartupMaintenanceOnce for UI launches, and
+          // inside refreshDuePodcasts({ headless: true }) after its Wi-Fi rule for background tasks.
+          syncAppIconBadge(true);
 
           recordLog(
             'info',
@@ -5822,6 +5914,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             await get().initialize({ headless: true });
             await get().refreshDuePodcasts({ headless: true });
             await get().drainQueuedDownloads();
+            await get().flushAppIconBadge();
           });
           syncBackgroundRefreshRegistration(
             data.settings.autoRefreshIntervalMinutes
@@ -5879,7 +5972,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       // 1. Flush live playback position & listening stats immediately to SQLite
       const epId = state.playback.currentEpisodeId;
       if (epId) {
-        const ep = state.episodes.find((e) => e.id === epId);
+        const ep = findEpisodeById(state.episodes, epId);
         if (ep) {
           const live = getLivePlaybackPosition(state.playback);
           const save = positionForSave(ep.id, live.positionMs, live.durationMs || ep.durationMs);
@@ -5908,8 +6001,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       flushCloudBackupOnBackground();
       // 4. Flush any pending Pear delta before background suspension
       flushPearPushIfPending();
-      // 5. Recount Home Screen badge on the way out
-      syncAppIconBadge();
+      // 5. Recount Home Screen badge immediately on the way out (flushes any coalesced timer)
+      syncAppIconBadge(true);
     },
 
     flushPearPushIfPending: () => flushPearPushIfPending(),
@@ -6395,12 +6488,10 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           const downloadResetIds = new Set<string>();
           /** Downloads kept although the enclosure URL changed (same media, or protected). */
           const downloadKeptIds = new Set<string>();
-          // Only chapters this feed response carries replace the live ones; an episode it omits
-          // keeps whatever was read meanwhile.
-          const feedChapterIds = new Set(
-            res.parsed.episodes.filter((e) => e.chapters.length > 0).map((e) => e.id)
-          );
+          // A missing episode says nothing about its chapters. A listed one may withdraw them.
+          const listed = new Map(res.parsed.episodes.map(e => [e.id, e]));
 
+          const mergePlayback = get().playback;
           for (const incoming of res.parsed.episodes) {
             const existing = latestById.get(incoming.id);
             if (existing) {
@@ -6421,9 +6512,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
               }
               const merged: Episode = {
                 ...incoming,
-                ...refreshedFeedFields(existing, incoming),
-                // An empty parse lets SQLite and the live merge each keep the latest read.
-                chapters: incoming.chapters,
+                // SQLite and the live merge each consult their latest separately loaded chapters.
+                ...refreshedFeedFields(withPlaybackDuration(existing, mergePlayback), incoming, true),
                 positionMs: existing.positionMs,
                 isPlayed: existing.isPlayed,
                 playedAt: existing.playedAt,
@@ -6537,6 +6627,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           // Kept downloads keep their stored download state inside the same transaction.
           await PineDatabase.upsertRefreshedEpisodesBatch(upserts, {
             keepDownloadStateIds: downloadKeptIds,
+            playingEpisodeId: mergePlayback.currentEpisodeId ?? undefined,
             firstStoreOf: isFirstEpisodeStore ? podcastId : undefined,
           });
           if (isStaleOrRemoved()) {
@@ -6549,6 +6640,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             if (merged) await persistEpisodeDownloadState(merged);
           }
 
+          const playing = get().episodes.find(e => e.id === get().playback.currentEpisodeId);
           // Re-merge against the LATEST live in-memory state at commit time so playback
           // positions, stars, bookmarks, or download progress changed during DB awaits are preserved!
           set((s) => {
@@ -6562,8 +6654,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             const mergedShowEps = allShowEps.map((ep) => {
               const live = liveById.get(ep.id);
               if (!live) return ep;
-              const sourceChanged =
-                live.mediaUrl !== ep.mediaUrl || live.mediaType !== ep.mediaType;
+              // Playback may have learned a longer duration during the database writes.
+              const parsed = listed.get(ep.id);
+              const fields = parsed ? refreshedFeedFields(withPlaybackDuration(live, s.playback), parsed) : live;
               const isCurrent = s.playback.currentEpisodeId === ep.id;
               // Only a re-queued or reset download takes the refreshed fields; kept ones stay live.
               const downloadReset = downloadResetIds.has(ep.id);
@@ -6572,10 +6665,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
                 positionMs: isCurrent
                   ? Math.max(live.positionMs, getLivePlaybackPosition(s.playback).positionMs)
                   : live.positionMs,
-                durationMs:
-                  live.durationMs > 0 && !sourceChanged ? live.durationMs : ep.durationMs,
-                chapters: feedChapterIds.has(ep.id) ? ep.chapters : live.chapters,
-                chaptersSource: feedChapterIds.has(ep.id) ? undefined : live.chaptersSource,
+                durationMs: fields.durationMs,
+                chapters: fields.chapters,
+                chaptersSource: fields.chaptersSource,
                 isPlayed: live.isPlayed,
                 playedAt: live.playedAt,
                 isStarred: live.isStarred,
@@ -6611,6 +6703,16 @@ export const usePineStore = create<PineStoreState>((set, get) => {
                   : s.artworkCacheEpoch,
             };
           });
+          if (playing && listed.has(playing.id) && get().playback.currentEpisodeId === playing.id) {
+            const current = get().episodes.find(e => e.id === playing.id);
+            if (chapterSleepArmed && current?.chapters.length && current.chapters !== playing.chapters) {
+              chapterSleepBoundaryMs = nextChapterStart(current.chapters, getLivePlaybackPosition(get().playback).positionMs);
+            }
+            if (current && ((!current.chapters.length && playing.chapters.length) ||
+              current.chaptersUrl !== playing.chaptersUrl)) {
+              get().loadChaptersForEpisode(current.id).catch(() => {});
+            }
+          }
           await resaveRefreshedPodcast(mergedPodcast, isStaleOrRemoved);
           if ([...downloadResetIds].some((id) => latestById.get(id)?.downloadStatus === 'queued')) {
             get().drainQueuedDownloads().catch(() => {});
@@ -6621,7 +6723,6 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           await applyPendingStatesForPodcast(podcastId);
 
           if (newEpisodeIds.size > 0) {
-            syncAppIconBadge();
             recordLog(
               'info',
               'Refresh',
@@ -6633,10 +6734,19 @@ export const usePineStore = create<PineStoreState>((set, get) => {
               isFirstEpisodeStore,
               mergedPodcast.settings.notificationsEnabled
             );
+            syncAppIconBadge(effects.notify);
             if (effects.notify) {
-              notifyNewEpisodes(mergedPodcast, effects.archive, res.parsed.fallbackGuids, () =>
-                !isStaleOrRemoved() &&
-                get().podcasts.some((p) => p.id === podcastId && isSubscribedShow(p) && p.settings.notificationsEnabled)
+              const fallbackGuids = res.parsed.fallbackGuids;
+              const deliverNotification = () =>
+                notifyNewEpisodes(mergedPodcast, effects.archive, fallbackGuids, () =>
+                  !isStaleOrRemoved() &&
+                  get().podcasts.some(
+                    (p) => p.id === podcastId && isSubscribedShow(p) && p.settings.notificationsEnabled
+                  )
+                );
+              (Platform?.OS === 'android'
+                ? flushAppIconBadge().then(deliverNotification)
+                : deliverNotification()
               ).catch(() => {});
             }
 
@@ -6746,8 +6856,11 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             return { updatedShows: 0, newEpisodes: 0 };
           }
         }
-        // Due and failed listing answers are asked again with every refresh (ADR-047).
-        refreshFeedListings();
+        // Due and failed listing answers are asked again with every refresh (ADR-047), unless
+        // the caller already ran refreshFeedListings() for the same launch/foreground event.
+        if (!options?.skipFeedListings) {
+          refreshFeedListings();
+        }
         const due = selectDuePodcasts(get().podcasts, settings.autoRefreshIntervalMinutes);
         for (let i = 0; i < due.length; i += 6) {
           const batch = due.slice(i, i + 6);
@@ -7038,8 +7151,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
       if (!options?.fromRemote) {
         schedulePearSnapshotPush();
-        scheduleCloudBackupSnapshot();
       }
+      scheduleCloudBackupSnapshot();
     },
 
     // A settings edit like any other, so Pear sync and backups carry it.
@@ -7106,7 +7219,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       }));
       syncAppIconBadge();
       queuePlayedActions(changed, played);
-      await PineDatabase.upsertEpisodesBatch(get().episodes.filter((e) => changedIds.has(e.id)));
+      await PineDatabase.updateEpisodeUserStatesBatch(
+        get().episodes.filter((e) => changedIds.has(e.id)), kept ? current?.id : undefined
+      );
       if (played) {
         sweepAfterRelease();
         for (const podId of affectedPodcastIds) {
@@ -7132,7 +7247,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
       if (changed.length === 0) return;
       set({ episodes: nextEpisodes });
-      await PineDatabase.upsertEpisodesBatch(changed);
+      await PineDatabase.updateEpisodeUserStatesBatch(changed);
       if (!locked) sweepAfterRelease();
       schedulePearSnapshotPush();
       scheduleCloudBackupSnapshot();
@@ -7429,7 +7544,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     },
 
     toggleEpisodeStarred: async (episodeId) => {
-      const ep = get().episodes.find((e) => e.id === episodeId);
+      const ep = findEpisodeById(get().episodes, episodeId);
       if (!ep) return;
       const nextStarred = !ep.isStarred;
       set((s) => ({
@@ -7443,13 +7558,47 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       await PineDatabase.updateEpisodeStarred(episodeId, nextStarred);
       if (!nextStarred) sweepAfterRelease();
       if (nextStarred) {
-        const smartIds = selectSmartPlaylistAutoDownloadIds(
-          get().playlists,
-          get().episodes,
-          buildPodcastsMap(get().podcasts)
-        );
-        if (smartIds.includes(episodeId)) {
-          get().downloadEpisode(episodeId, { automatic: true }).catch(() => {});
+        const latest = get();
+        const updatedEp = findEpisodeById(latest.episodes, episodeId);
+        const pod = updatedEp ? findPodcastById(latest.podcasts, updatedEp.podcastId) : undefined;
+        if (
+          updatedEp &&
+          !updatedEp.isArchived &&
+          !updatedEp.isPlayed &&
+          updatedEp.downloadStatus === 'not_downloaded' &&
+          Boolean(pod && syncsAsSubscription(pod))
+        ) {
+          const autoPlaylists = latest.playlists.filter(
+            (pl) => pl.isSmart && pl.rules?.autoDownloadMatching
+          );
+          if (autoPlaylists.length > 0) {
+            const nowMs = Date.now();
+            const podcastsById = buildPodcastsMap(latest.podcasts);
+            let backlog: ReturnType<typeof getBacklogIndex> | undefined;
+            let shouldAutoDownload = false;
+            for (const pl of autoPlaylists) {
+              const rules = pl.rules ?? DEFAULT_SMART_RULES;
+              if (rules.playStatus !== 'any' && backlog === undefined) {
+                backlog = getBacklogIndex(podcastsById, latest.episodes);
+              }
+              if (!episodeMatchesSmartRules(updatedEp, rules, nowMs, backlog)) continue;
+              if (!rules.maxEpisodes || rules.maxEpisodes <= 0) {
+                shouldAutoDownload = true;
+                break;
+              }
+              if (
+                evaluatePlaylist(pl, latest.episodes, podcastsById, nowMs).some(
+                  (e) => e.id === episodeId
+                )
+              ) {
+                shouldAutoDownload = true;
+                break;
+              }
+            }
+            if (shouldAutoDownload) {
+              get().downloadEpisode(episodeId, { automatic: true }).catch(() => {});
+            }
+          }
         }
       }
       schedulePearSnapshotPush();
@@ -8282,17 +8431,17 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
     runRetentionCleanupForPodcast: async (podcastId, shield) => {
       const state = get();
-      const podcast = state.podcasts.find((p) => p.id === podcastId);
+      const podcast = findPodcastById(state.podcasts, podcastId);
       if (!podcast || podcast.isImportedMedia) return 0;
-      const podcastEps = state.episodes.filter((e) => e.podcastId === podcastId);
       const shieldIds = retentionShieldIds(shield, playbackShield());
       const idsToDelete = planRetentionCleanup([podcast], state.settings, shieldIds[0] ?? null)
         .filter((id) => !shieldIds.includes(id));
       if (idsToDelete.length === 0) return 0;
 
       const idSet = new Set(idsToDelete);
-      for (const ep of podcastEps) {
-        if (idSet.has(ep.id)) {
+      for (let i = 0; i < idsToDelete.length; i++) {
+        const ep = findEpisodeById(state.episodes, idsToDelete[i]);
+        if (ep) {
           deleteLocalMediaFile(ep.localFileUri);
         }
       }
@@ -8321,12 +8470,48 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     },
 
     runRetentionCleanupAll: async () => {
-      let total = 0;
-      for (const pod of get().podcasts) {
-        if (pod.isImportedMedia) continue;
-        total += await get().runRetentionCleanupForPodcast(pod.id);
+      const state = get();
+      const eligiblePodcasts = state.podcasts.filter((p) => !p.isImportedMedia);
+      if (eligiblePodcasts.length === 0) return 0;
+      const shieldIds = retentionShieldIds(undefined, playbackShield());
+      const idsToDelete = planRetentionCleanup(
+        eligiblePodcasts,
+        state.settings,
+        shieldIds[0] ?? null
+      ).filter((id) => !shieldIds.includes(id));
+      if (idsToDelete.length === 0) return 0;
+
+      const idSet = new Set(idsToDelete);
+      const touchedPodcastIds = new Set<string>();
+      for (let i = 0; i < idsToDelete.length; i++) {
+        const ep = findEpisodeById(state.episodes, idsToDelete[i]);
+        if (ep) {
+          touchedPodcastIds.add(ep.podcastId);
+          deleteLocalMediaFile(ep.localFileUri);
+        }
       }
-      return total;
+      set((s) => ({
+        episodes: s.episodes.map((e) =>
+          idSet.has(e.id)
+            ? {
+                ...e,
+                downloadStatus: 'not_downloaded',
+                downloadProgress: 0,
+                downloadedAutomatically: false,
+                localFileUri: undefined,
+                downloadedAt: undefined,
+              }
+            : e
+        ),
+      }));
+      await PineDatabase.clearDownloadsBatch(idsToDelete);
+      await get().sweepHiddenShows();
+      recordLog(
+        'info',
+        'Retention',
+        `Cleaned up ${idsToDelete.length} downloaded episode(s) across ${touchedPodcastIds.size} podcast(s).`
+      );
+      return idsToDelete.length;
     },
 
     importLocalMediaFile: async ({ uri, name, mimeType, size }) => {
@@ -8949,7 +9134,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       smartSkipLastAlignedPossibleAdRef = null;
       smartSkipCachedSegments = [];
       smartSkipCachedPossibleSegments = [];
-      lastChapterIdxForSleep = getActiveChapterIndex(episode.chapters, startPos);
+      chapterSleepBoundaryMs = nextChapterStart(episode.chapters, startPos);
       chapterSleepArmed = get().playback.sleepTimer.type === 'end_of_chapter';
       clipEpisodeId = episodeId;
       clipWindowSeq++;
@@ -9196,7 +9381,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     setArchiveProgressWallet: (creditKey) =>
       archiveProgress.setWallet(creditKey ? archiveWalletTag(creditKey) : null),
 
-    refreshAppIconBadge: () => syncAppIconBadge(),
+    refreshAppIconBadge: () => syncAppIconBadge(true),
+    flushAppIconBadge: () => flushAppIconBadge(),
 
     // Removed as an upload's acknowledgement removes them: exactly these rows, never a newer one.
     withdrawSyncActions: (actions) => acknowledgeGPodderUploads([...actions]),
@@ -9232,7 +9418,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       const epId = state.playback.currentEpisodeId;
       if (!epId) return;
 
-      const ep = state.episodes.find((e) => e.id === epId);
+      const ep = findEpisodeById(state.episodes, epId);
       if (!ep) return;
       if (wantsPlayback(state.playback)) {
         noteListenerAction();
@@ -9252,7 +9438,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           livePos.positionMs,
           livePos.durationMs
         );
-        const podcast = state.podcasts.find((p) => p.id === ep.podcastId);
+        const podcast = findPodcastById(state.podcasts, ep.podcastId);
         enqueueGPodderPlay(podcast, ep, livePos.positionMs, livePos.durationMs || ep.durationMs);
         schedulePearSnapshotPush();
         schedulePlaybackCloudBackup();
@@ -9428,7 +9614,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       pausedAtMs = Date.now();
       flushSmartSpeedSaved(true);
       if (state.playback.currentEpisodeId) {
-        const ep = state.episodes.find((e) => e.id === state.playback.currentEpisodeId);
+        const ep = findEpisodeById(state.episodes, state.playback.currentEpisodeId);
         if (ep) {
           flushListeningStats(ep.podcastId, true);
           const saved = positionForSave(ep.id, livePos.positionMs, livePos.durationMs);
@@ -9823,7 +10009,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       leaveInlineVideo().catch(() => {});
       audioController.restoreBaseVolume();
       chapterSleepArmed = false;
-      lastChapterIdxForSleep = -1;
+      chapterSleepBoundaryMs = undefined;
 
       if (mode.type === 'off') {
         latestSleepRemainingMs = null;
@@ -9852,9 +10038,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
       if (mode.type === 'end_of_chapter') {
         const ep = get().episodes.find((e) => e.id === get().playback.currentEpisodeId);
-        lastChapterIdxForSleep = ep
-          ? getActiveChapterIndex(ep.chapters, getLivePlaybackPosition(get().playback).positionMs)
-          : -1;
+        chapterSleepBoundaryMs = ep
+          ? nextChapterStart(ep.chapters, getLivePlaybackPosition(get().playback).positionMs)
+          : undefined;
         chapterSleepArmed = true;
       }
 
@@ -10504,7 +10690,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         lastSmartSpeedDbWriteAt = Date.now();
         await PineDatabase.saveSmartSpeedSavedSeconds(nextSavedSec).catch(() => {});
       }
-      if (!patch.cloudBackup) {
+      if (shouldScheduleCloudBackupForSettingsChange(prev, next, patch)) {
         scheduleCloudBackupSnapshot();
       }
 
@@ -10573,16 +10759,19 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       }
 
       if (patch.voiceBoost !== undefined) {
-        const curEp = get().episodes.find((e) => e.id === get().playback.currentEpisodeId);
+        const curEp = findEpisodeById(get().episodes, get().playback.currentEpisodeId);
         const curPod = curEp
-          ? get().podcasts.find((p) => p.id === curEp.podcastId)
+          ? findPodcastById(get().podcasts, curEp.podcastId)
           : undefined;
         const effectiveVoiceBoost = curPod?.settings.voiceBoost ?? next.voiceBoost;
         audioController.setVoiceBoost(effectiveVoiceBoost);
       }
 
       if (patch.showTabBadges !== undefined) {
-        syncAppIconBadge();
+        syncAppIconBadge({
+          immediate: true,
+          forceClearWhenDisabled: !next.showTabBadges,
+        });
       }
 
       if (patch.wifiOnlyStreaming === true) {
@@ -10631,32 +10820,55 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         get().runRetentionCleanupAll().catch(() => {});
       }
 
-      const curEp = get().episodes.find((e) => e.id === get().playback.currentEpisodeId);
-      if (curEp) {
-        const podcast = get().podcasts.find((p) => p.id === curEp.podcastId);
-        const rules = resolveEffectivePlaybackRules(
-          podcast,
-          next,
-          get().playback.activeMediaType
-        );
-        if (
-          patch.defaultPlaybackSpeed !== undefined &&
-          (podcast?.settings.playbackSpeed === null ||
-            podcast?.settings.playbackSpeed === undefined)
-        ) {
-          const appliedRate = audioController.applyPlaybackRate(rules.playbackSpeed);
-          set((s) => ({ playback: { ...s.playback, playbackSpeed: appliedRate } }));
-        }
-        audioController.updateLockScreenOptions(
-          curEp,
-          podcast,
-          rules.skipForwardSeconds,
-          rules.skipBackwardSeconds,
-          {
-            showLockScreenArtwork: next.lockScreenArtwork,
-            remoteMediaSkip: next.remoteMediaSkip,
+      const defaultSpeedChanged =
+        patch.defaultPlaybackSpeed !== undefined &&
+        next.defaultPlaybackSpeed !== prev.defaultPlaybackSpeed;
+      const explicitSpeedNeedsCheck =
+        patch.defaultPlaybackSpeed !== undefined &&
+        (defaultSpeedChanged ||
+          (get().playback.currentEpisodeId !== null &&
+            get().playback.playbackSpeed !== next.defaultPlaybackSpeed));
+      const lockScreenOptionsChanged =
+        (patch.skipForwardSeconds !== undefined &&
+          next.skipForwardSeconds !== prev.skipForwardSeconds) ||
+        (patch.skipBackwardSeconds !== undefined &&
+          next.skipBackwardSeconds !== prev.skipBackwardSeconds) ||
+        (patch.lockScreenArtwork !== undefined &&
+          next.lockScreenArtwork !== prev.lockScreenArtwork) ||
+        (patch.remoteMediaSkip !== undefined &&
+          next.remoteMediaSkip !== prev.remoteMediaSkip);
+
+      if (explicitSpeedNeedsCheck || lockScreenOptionsChanged) {
+        const curEp = findEpisodeById(get().episodes, get().playback.currentEpisodeId);
+        if (curEp) {
+          const podcast = findPodcastById(get().podcasts, curEp.podcastId);
+          const rules = resolveEffectivePlaybackRules(
+            podcast,
+            next,
+            get().playback.activeMediaType
+          );
+          if (
+            explicitSpeedNeedsCheck &&
+            (podcast?.settings.playbackSpeed === null ||
+              podcast?.settings.playbackSpeed === undefined) &&
+            (defaultSpeedChanged || get().playback.playbackSpeed !== rules.playbackSpeed)
+          ) {
+            const appliedRate = audioController.applyPlaybackRate(rules.playbackSpeed);
+            set((s) => ({ playback: { ...s.playback, playbackSpeed: appliedRate } }));
           }
-        );
+          if (lockScreenOptionsChanged) {
+            audioController.updateLockScreenOptions(
+              curEp,
+              podcast,
+              rules.skipForwardSeconds,
+              rules.skipBackwardSeconds,
+              {
+                showLockScreenArtwork: next.lockScreenArtwork,
+                remoteMediaSkip: next.remoteMediaSkip,
+              }
+            );
+          }
+        }
       }
     },
 

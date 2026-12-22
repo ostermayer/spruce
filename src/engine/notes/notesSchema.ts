@@ -4,7 +4,7 @@
  * `node:sqlite`; `notesStorage.ts` opens the real database and calls `migrateNotesDatabase`.
  */
 
-export const NOTES_SCHEMA_VERSION = 12;
+export const NOTES_SCHEMA_VERSION = 13;
 
 /** What the notes queries bind: no blobs or booleans. */
 export type NotesBindValue = string | number | null;
@@ -64,7 +64,10 @@ const EPISODE_NOTES_TABLE_SQL = `
     ON episode_notes(status, listened_at DESC);
 
   CREATE INDEX IF NOT EXISTS idx_episode_notes_listened
-    ON episode_notes(listened_at DESC, published_at DESC);
+    ON episode_notes(listened_at DESC, published_at DESC, created_at DESC);
+
+  CREATE INDEX IF NOT EXISTS idx_episode_notes_episode_id
+    ON episode_notes(episode_id);
 `;
 
 const NOTES_KV_TABLE_SQL = `
@@ -246,6 +249,19 @@ const MIGRATION_STEPS: readonly MigrationStep[] = [
   { version: 11, migrate: rebuildSampledHashAlignments },
   // Full-track DAI alignments (v2) stored beside v1 so failed v2 runs never erase valid v1 rows.
   { version: 12, migrate: (db) => db.execAsync(DAI_TRACK_ALIGNMENTS_TABLE_SQL) },
+  // Index episode_id so `selectNote`'s `OR episode_id = ?` uses multi-index lookup instead of a
+  // full scan, and widen idx_episode_notes_listened to cover selectAllNotes's three-column ORDER BY.
+  {
+    version: 13,
+    migrate: (db) =>
+      db.execAsync(`
+        DROP INDEX IF EXISTS idx_episode_notes_listened;
+        CREATE INDEX IF NOT EXISTS idx_episode_notes_listened
+          ON episode_notes(listened_at DESC, published_at DESC, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_episode_notes_episode_id
+          ON episode_notes(episode_id);
+      `),
+  },
 ];
 
 async function rebuildSampledHashAlignments(db: NotesDatabase): Promise<void> {
