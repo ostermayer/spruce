@@ -197,6 +197,7 @@ function playbackRuntime(packages: Record<string, unknown> = {}) {
     'engine/storage/database.ts',
     'engine/notes/archivePlayback.ts',
     'engine/parser/id3Readers.ts',
+    'engine/parser/feedParser.ts',
   ], packages);
   const [notesModule, storeModule, playerModule, epochModule, downloadsModule, databaseModule, archivePlayback, readers] =
     loaded;
@@ -218,6 +219,7 @@ function playbackRuntime(packages: Record<string, unknown> = {}) {
     database: databaseModule.PineDatabase as Record<string, unknown>,
     downloads: downloadsModule,
     readers,
+    parser: loaded[8],
     /** The key the notes store files an episode's ad times under. */
     noteKey: archivePlayback.noteKeyForEpisode as (episode: unknown, podcast: unknown) => string,
     intentMark: storeModule.getPlayIntentMark as () => unknown,
@@ -1039,7 +1041,7 @@ describe('Merge review fixes in the running store (M1 to M6)', () => {
     it('bulk resets a pending start above threshold even when the row is still at zero', async () => {
       const r = recordingRuntime();
       r.store.setState({ episodes: [episodeFixture('A')] });
-      r.database.upsertEpisodesBatch = async () => {};
+      r.database.updateEpisodeUserStatesBatch = async () => {};
       r.player.loadAndPlay = async () => loadedAt(1);
       await r.playEpisode('A', { startPositionMs: HOUR - 60_000 });
       r.player.getGeneration = () => 1;
@@ -1092,7 +1094,7 @@ describe('Merge review fixes in the running store (M1 to M6)', () => {
         r.database.enqueueSyncAction = async () => {};
         let written: unknown[] = [];
         r.database.updateEpisodePlaybackPosition = async (...args: unknown[]) => { written = args.slice(1, 4); };
-        r.database.upsertEpisodesBatch = async ([row]: typeof ep[]) => {
+        r.database.updateEpisodeUserStatesBatch = async ([row]: typeof ep[]) => {
           written = [row.positionMs, row.durationMs, row.isPlayed];
         };
         if (kind === 'cold' || kind === 'coldBatch') {
@@ -1148,7 +1150,7 @@ describe('Merge review fixes in the running store (M1 to M6)', () => {
         settings: { ...settings, gpodder: { ...settings.gpodder, enabled: true }, ...over },
       });
       r.database.enqueueSyncAction = async () => {};
-      r.database.upsertEpisodesBatch = async () => {};
+      r.database.updateEpisodeUserStatesBatch = async () => {};
       r.database.updateEpisodePlaybackPosition = async () => {};
       r.player.loadAndPlay = async () => loadedAt(1);
       await r.playEpisode('A');
@@ -3064,9 +3066,12 @@ function chapterCacheFixture() {
   class Directory {
     uri: string;
     constructor(parent: { uri: string }, name: string) { this.uri = parent.uri + '/' + name; }
+    get exists() { return true; }
+    list() { return [...files.keys()].filter(uri => uri.startsWith(this.uri + '/')).map(uri => new File(uri)); }
     create() {}
   }
   class File {
+    get name() { return this.uri.split('/').pop()!; }
     uri: string;
     constructor(dir: Directory | string, name?: string) {
       this.uri = typeof dir === 'string' ? dir : dir.uri + '/' + name;
@@ -3106,7 +3111,8 @@ function chapterImageStore() {
   const list = () => (store.getState().episodes as { chapters: Chapter[] }[])[0].chapters;
   const missing = cache.isChapterImageMissing as (uri: string) => boolean;
   const resolve = cache.resolveChapterImageUri as (uri: string) => string;
-  return { ...disk, saved, store, readers, load, list, missing, resolve };
+  const sweep = () => (cache.sweepUnusedChapterImages as (episodes: unknown) => Promise<void>)(store.getState().episodes);
+  return { ...disk, saved, store, readers, load, list, missing, resolve, sweep };
 }
 
 const whole = <T>(chapters: T[]) => ({ chapters, complete: true });
@@ -3117,7 +3123,131 @@ function illustratedChapters(extension: 'jpg' | 'png', bytes: Uint8Array) {
   }));
 }
 
+it('Archive keeps chapters read while replacing the temporary import in SQLite', async () => {
+  const sqlite = new DatabaseSync(':memory:');
+  try {
+    const [app, storage, archive, downloads, epoch] = loadInOrder([
+      STORE, 'engine/storage/database.ts', 'components/archive/archiveRestoreCommit.ts',
+      'engine/downloads/downloadManager.ts', 'engine/notes/walletEpoch.ts',
+    ], { 'expo-sqlite': { openDatabaseAsync: async () => expoSqliteOver(sqlite) } });
+    downloads.deleteLocalMediaFile = () => {};
+    const store = app.usePineStore as StoreLike;
+    const db = storage.PineDatabase as {
+      upsertPodcast(show: object): Promise<void>;
+      upsertEpisode(episode: object): Promise<void>;
+      deleteEpisode(id: string): Promise<void>;
+      updateEpisodeChapters(id: string, chapters: Chapter[], source: object, previous: Chapter[]): Promise<void>;
+    };
+    const imported = episodeFixture('copy');
+    const chapters = [{ id: 'id3:1', title: 'Opening', startMs: 0 }];
+    const source = { kind: 'file', uri: 'file:///copy.mp3', sizeBytes: 50 };
+    await db.upsertPodcast(podcastFixture('show'));
+    await db.upsertEpisode(imported);
+    store.setState({ episodes: [imported], importLocalMediaFile: async () => imported });
+    const remove = db.deleteEpisode;
+    db.deleteEpisode = async id => {
+      await remove(id);
+      // A completed chapter read publishes first, then patches a row currently absent.
+      store.setState({ episodes: [{ ...imported, chapters, chaptersSource: source }] });
+      await db.updateEpisodeChapters(id, chapters, source, []);
+    };
+    const restore = archive.commitRestore as (...args: unknown[]) => Promise<void>;
+    await restore({ episodeKey: 'item', archivedAtMs: 10 }, { title: 'Show' }, { kind: 'imported' },
+      { localFileUri: 'file:///incoming.mp3', fileSizeBytes: 50 },
+      (epoch.walletEpoch as { current(): number }).current());
+    const row = sqlite.prepare('SELECT * FROM episodes WHERE id = ?').get('copy');
+    assert.equal(row?.chapters_json, JSON.stringify(chapters));
+    assert.equal(row?.chapters_source_json, JSON.stringify(source));
+    assert.deepEqual((store.getState().episodes as Episode[])[0].chapters, chapters);
+  } finally { sqlite.close(); }
+});
+
+describe('bulk edits during feed refresh', () => {
+  it('chapter review persists the live duration only for the bulk-unmarked playing row', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    try {
+      const [app, storage] = loadInOrder([STORE, 'engine/storage/database.ts'], {
+        'expo-sqlite': { openDatabaseAsync: async () => expoSqliteOver(sqlite) },
+      });
+      const store = app.usePineStore as StoreLike;
+      const db = storage.PineDatabase as { upsertPodcast(p: object): Promise<void>; upsertEpisode(e: object): Promise<void> };
+      const show = podcastFixture('show');
+      const playing = episodeFixture('live', { isPlayed: true, durationMs: 60000 });
+      const other = episodeFixture('other', { isPlayed: true, durationMs: 60000 });
+      await db.upsertPodcast(show);
+      await db.upsertEpisode(playing);
+      await db.upsertEpisode({ ...other, durationMs: 125000 });
+      store.setState({ podcasts: [show], episodes: [playing, other],
+        playback: { ...store.getState().playback as object, currentEpisodeId: 'live' },
+        liveUnmark: () => ({ id: 'live', kept: { durationMs: 120000, positionMs: 80000 } }) });
+      await (store.getState().batchMarkEpisodesPlayed as (ids: string[], played: boolean) => Promise<void>)(['live', 'other'], false);
+      const row = sqlite.prepare('SELECT duration_ms, position_ms FROM episodes WHERE id = ?');
+      assert.equal(row.get('live')?.position_ms, 80000);
+      assert.equal(row.get('live')?.duration_ms, 120000);
+      assert.equal(row.get('other')?.duration_ms, 125000);
+    } finally { sqlite.close(); }
+  });
+
+  for (const [action, column] of [
+    ['batchMarkEpisodesPlayed', 'is_played'],
+    ['batchSetEpisodesLocked', 'is_starred'],
+  ] as const) {
+    it(action + ' keeps newer chapters already committed to SQLite', async () => {
+      const sqlite = new DatabaseSync(':memory:');
+      try {
+        const [app, storage] = loadInOrder([STORE, 'engine/storage/database.ts'], {
+          'expo-sqlite': { openDatabaseAsync: async () => expoSqliteOver(sqlite) },
+        });
+        const store = app.usePineStore as StoreLike;
+        const db = storage.PineDatabase as {
+          upsertPodcast(podcast: object): Promise<void>;
+          upsertEpisode(episode: object): Promise<void>;
+          upsertRefreshedEpisodesBatch(episodes: object[]): Promise<void>;
+        };
+        const show = podcastFixture('show');
+        const old = episodeFixture('episode', { chapters: [{ id: 'psc_0_0', startMs: 0, title: 'Old' }] });
+        await db.upsertPodcast(show);
+        await db.upsertEpisode(old);
+        store.setState({ podcasts: [show], episodes: [old], runRetentionCleanupForPodcast: async () => {} });
+
+        // The refresh has committed, but its live merge is still waiting.
+        const chapters = [{ id: 'psc_0_400', startMs: 400, title: 'Revised' }];
+        await db.upsertRefreshedEpisodesBatch([{ ...old, chapters, title: 'Revised episode' }]);
+        const edit = store.getState()[action] as (ids: string[], value: boolean) => Promise<void>;
+        await edit(['episode'], true);
+        const row = sqlite.prepare('SELECT * FROM episodes WHERE id = ?').get('episode');
+        assert.equal(row?.[column], 1);
+        assert.equal(row?.chapters_json, JSON.stringify(chapters));
+        assert.equal(row?.title, 'Revised episode');
+      } finally { sqlite.close(); }
+    });
+  }
+});
+
 describe('embedded chapters in the playback store', () => {
+  it('chapter review protects completed pictures until publication and releases them later', async () => {
+    const f = chapterImageStore();
+    const frame = (value: number) => illustratedChapters('jpg', Uint8Array.of(255, 216, 255, value, 217));
+    const first = frame(1)[0];
+    const second = frame(2)[1];
+    const uri = 'file:///cache/chapter-images/' +
+      createHash('sha256').update(first.picture.bytes).digest('hex') + '.jpg';
+    let swept = false;
+    const bytes = second.picture.bytes;
+    Object.defineProperty(second.picture, 'bytes', { get() {
+      swept = true;
+      void f.sweep();
+      return bytes;
+    } });
+    f.readers.readLocalId3Chapters = async () => whole([first, second]);
+    await Promise.all([f.load('a'), f.load('b')]);
+    assert.ok(swept);
+    assert.ok(f.files.has(uri));
+    f.store.setState({ episodes: [] });
+    await f.sweep();
+    assert.ok(!f.files.has(uri));
+  });
+
   it('stores one copy by SHA-256 across chapters and episodes under a cache marker, then restores one purged file', async () => {
     const f = chapterImageStore();
     const jpeg = Uint8Array.of(0, 255, 216, 255, 224, 255, 217, 0).subarray(1, 7);
@@ -3185,6 +3315,53 @@ describe('embedded chapters in the playback store', () => {
     await f.load('a');
     assert.equal(reads, 0);
     assert.deepEqual(f.saved, []);
+  });
+
+  it('chapter final – the live merge recovers timestamps using playback duration learned during refresh', async () => {
+    const [app, parser, storage] = loadInOrder([STORE, 'engine/parser/feedParser.ts', 'engine/storage/database.ts']);
+    const store = app.usePineStore as StoreLike;
+    const podcast = { ...podcastFixture('show'), artworkUrl: 'https://example.org/art',
+      settings: { ...DEFAULT_PODCAST_SETTINGS, hasPassword: true, username: 'user' } };
+    const item = episodeFixture('listed', { durationMs: 300000, description: '00:00 Intro\n10:00 Interview' });
+    store.setState({ podcasts: [podcast], episodes: [item] });
+    parser.fetchAndParseFeed = async () => ({ parsed: { podcast, episodes: [item] } });
+    Object.assign(storage.PineDatabase as object, {
+      upsertPodcast: async () => store.setState({ episodes: [{ ...item, durationMs: 3600000 }] }),
+      upsertRefreshedEpisodesBatch: async () => {},
+    });
+    await (store.getState().refreshPodcast as (id: string, force: boolean) => Promise<unknown>)('show', true);
+    const live = (store.getState().episodes as Episode[])[0];
+    assert.equal(live.durationMs, 3600000);
+    assert.deepEqual(live.chapters.map(c => c.title), ['Intro', 'Interview']);
+  });
+
+  it('a feed refresh clears dropped inline chapters only for listed episodes and keeps a late JSON read', async () => {
+    const [app, parser, storage] = loadInOrder([STORE, 'engine/parser/feedParser.ts', 'engine/storage/database.ts']);
+    const store = app.usePineStore as StoreLike;
+    const podcast = { ...podcastFixture('show'), artworkUrl: 'https://example.org/art',
+      settings: { ...DEFAULT_PODCAST_SETTINGS, hasPassword: true, username: 'user' } };
+    const old = [{ id: 'note_0_0', title: 'Old', startMs: 0 }];
+    const fresh = [{ id: 'p20_0_0', title: 'New', startMs: 0 }];
+    store.setState({ podcasts: [podcast], episodes: [
+      episodeFixture('listed', { chapters: old }), episodeFixture('gone', { chapters: old }), episodeFixture('json'),
+    ] });
+    parser.fetchAndParseFeed = async () => ({ parsed: { podcast, episodes: [
+      episodeFixture('listed'), episodeFixture('json'),
+    ] } });
+    Object.assign(storage.PineDatabase as object, {
+      upsertPodcast: async () => {},
+      upsertRefreshedEpisodesBatch: async () => {
+        const episodes = store.getState().episodes as Episode[];
+        store.setState({ episodes: episodes.map(e => e.id === 'json'
+          ? { ...e, chapters: fresh, chaptersSource: { kind: 'json' } } : e) });
+      },
+    });
+    await (store.getState().refreshPodcast as (id: string, force: boolean) => Promise<unknown>)('show', true);
+    const episode = (id: string) => (store.getState().episodes as Episode[]).find(e => e.id === id)!;
+    assert.deepEqual(episode('listed').chapters, []);
+    assert.deepEqual(episode('gone').chapters, old);
+    assert.deepEqual(episode('json').chapters, fresh);
+    assert.deepEqual(episode('json').chaptersSource, { kind: 'json' });
   });
 
   it('a feed refresh keeps chapters read while it ran for an episode the feed no longer lists', async () => {
@@ -3275,6 +3452,97 @@ describe('1.0.3 review: Smart Skip trusts only the measured length of the file p
     return streaming(() => ({}), over, { packages: { 'expo-file-system': fsFake } });
   };
   const ownFile = { kind: 'file', uri: fileUri, sizeBytes: 5000, downloadedAt: 7 };
+
+  async function withdrawingChapters() {
+    const chapters = [{ id: 'psc_0', title: 'Opening', startMs: 0 }, { id: 'psc_1', title: 'Show', startMs: 60000 }];
+    const r = await streaming(() => ({}), { chapters });
+    const podcast = { ...podcastFixture('show'), artworkUrl: 'https://example.org/art',
+      settings: { ...DEFAULT_PODCAST_SETTINGS, hasPassword: true, username: 'user' } };
+    r.store.setState({ podcasts: [podcast] });
+    r.parser.fetchAndParseFeed = async () => ({ parsed: { podcast, episodes: [episodeFixture(EP)] } });
+    r.database.upsertPodcast = async () => {};
+    r.database.upsertRefreshedEpisodesBatch = async () => {};
+    r.player.restoreBaseVolume = () => {};
+    const refresh = async () => {
+      await (r.store.getState().refreshPodcast as (id: string, force: boolean) => Promise<unknown>)('show', true);
+      assert.deepEqual((r.store.getState().episodes as Episode[])[0].chapters, []);
+    };
+    return { ...r, refresh };
+  }
+
+  it('chapter cutoff uses a playing duration before the episode list catches up', async () => {
+    const r = await streaming(() => ({}), { durationMs: 300000 });
+    const podcast = { ...podcastFixture('show'), artworkUrl: 'https://example.org/art',
+      settings: { ...DEFAULT_PODCAST_SETTINGS, hasPassword: true, username: 'user' } };
+    const item = episodeFixture(EP, { durationMs: 300000, description: '00:00 Intro\n10:00 Interview' });
+    r.store.setState({ podcasts: [podcast], episodes: [item] });
+    r.tick(2300, 3600000);
+    assert.equal((r.store.getState().episodes as Episode[])[0].durationMs, 300000);
+    r.parser.fetchAndParseFeed = async () => ({ parsed: { podcast, episodes: [item] } });
+    r.database.upsertPodcast = async () => {};
+    let written: Episode[] = [];
+    r.database.upsertRefreshedEpisodesBatch = async (eps: Episode[]) => { written = eps; };
+    await (r.store.getState().refreshPodcast as (id: string, force: boolean) => Promise<unknown>)('show', true);
+    for (const ep of [written[0], (r.store.getState().episodes as Episode[])[0]]) {
+      assert.equal(ep.durationMs, 3600000);
+      assert.deepEqual(ep.chapters.map(c => c.title), ['Intro', 'Interview']);
+    }
+  });
+
+  it('chapter cutoff clears a withdrawn boundary only when explicitly seeking past it', async () => {
+    const r = await withdrawingChapters();
+    r.tick(45000, 3600000);
+    (r.store.getState().setSleepTimer as (mode: object) => void)({ type: 'end_of_chapter' });
+    await r.refresh();
+    await (r.store.getState().seekToMs as (ms: number) => Promise<void>)(75000);
+    r.tick(75200, 3600000);
+    assert.equal((r.store.getState().playback as { sleepTimer: { type: string } }).sleepTimer.type, 'end_of_chapter');
+    assert.ok(!r.calls.includes('pause'));
+  });
+
+  it('chapter cutoff a seek ending after a chapter update uses the new boundary', async () => {
+    const r = await withdrawingChapters();
+    r.tick(45000, 3600000);
+    (r.store.getState().setSleepTimer as (mode: object) => void)({ type: 'end_of_chapter' });
+    r.player.seekToMs = async () => {
+      const ep = (r.store.getState().episodes as Episode[])[0];
+      r.store.setState({ episodes: [{ ...ep, chapters: [{ id: 'a', startMs: 0 }, { id: 'b', startMs: 83000 }] }] });
+      return true;
+    };
+    await (r.store.getState().seekToMs as (ms: number) => Promise<void>)(50000);
+    r.tick(60200, 3600000);
+    assert.ok(!r.calls.includes('pause'));
+    r.tick(83200, 3600000);
+    assert.ok(r.calls.includes('pause'));
+  });
+
+  it('chapter final – an armed timer follows a replacement list after withdrawal', async () => {
+    const r = await withdrawingChapters();
+    r.tick(45000, 3600000);
+    (r.store.getState().setSleepTimer as (mode: object) => void)({ type: 'end_of_chapter' });
+    await r.refresh();
+    const ep = (r.store.getState().episodes as Episode[])[0];
+    r.store.setState({ episodes: [{ ...ep, chaptersUrl: 'https://example.org/list' }] });
+    r.parser.fetchExternalChapters = async () => [{ id: 'p20_0', startMs: 0 }, { id: 'p20_1', startMs: 53000 }];
+    let savedUrl: unknown;
+    r.database.updateEpisodeChapters = async (...args: unknown[]) => { savedUrl = args[4]; };
+    await (r.store.getState().loadChaptersForEpisode as (id: string) => Promise<void>)(EP);
+    assert.equal(savedUrl, 'https://example.org/list');
+    r.tick(53100, 3600000);
+    assert.equal((r.store.getState().playback as { sleepTimer: { type: string } }).sleepTimer.type, 'off');
+  });
+
+  it('chapter review retains the armed sleep boundary after chapter withdrawal', async () => {
+    const r = await withdrawingChapters();
+    r.tick(55000, 3600000);
+    (r.store.getState().setSleepTimer as (mode: object) => void)({ type: 'end_of_chapter' });
+    await r.refresh();
+    r.tick(59000, 3600000);
+    assert.equal((r.store.getState().playback as { sleepTimer: { type: string } }).sleepTimer.type, 'end_of_chapter');
+    r.tick(60100, 3600000);
+    assert.equal((r.store.getState().playback as { sleepTimer: { type: string } }).sleepTimer.type, 'off');
+    assert.ok(r.calls.includes('pause'));
+  });
 
   it('recomputes Smart Skip when downloaded chapter times move without changing the count', async () => {
     const { store, tick, seeks } = await playingDownload(ownFile);

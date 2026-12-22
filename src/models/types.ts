@@ -130,13 +130,15 @@ export interface Chapter {
  * belong to that file only, since another download may carry other ad breaks. `partial`: a
  * parser limit cut the tag, so the list is for display only.
  */
-export type ChapterSource = {
+export type FileChapterSource = {
   kind: 'file';
   uri: string;
   sizeBytes: number;
   downloadedAt?: number;
   partial?: true;
 };
+
+export type ChapterSource = FileChapterSource | { kind: 'json'; needsRefresh?: true };
 
 export interface TranscriptCue {
   startMs: number;
@@ -259,7 +261,7 @@ export interface Episode {
   downloadError?: string;
   chaptersUrl?: string;
   chapters: Chapter[];
-  /** Set only for chapters read from the audio itself; feed chapters have none. */
+  /** A file or a fetched JSON list. Inline feed chapters have no separate source. */
   chaptersSource?: ChapterSource;
   transcriptUrl?: string;
   transcriptType?: string;

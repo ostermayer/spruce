@@ -47,6 +47,25 @@ function fixture(audio: ChapterAudio = 'idle') {
   return { episode, deps, calls, saved, sizes, play, load, run: () => load(episode.id) };
 }
 
+for (const kind of ['json', 'file']) {
+  it('chapter review can read ' + kind + ' again after an inline takeover and withdrawal', async () => {
+    const f = fixture('file');
+    if (kind === 'json') {
+      f.episode.chaptersUrl = feed;
+      f.deps.json = async () => json;
+    } else Object.assign(f.episode, onDisk);
+    await f.run();
+    assert.equal(f.saved.length, 1);
+    f.episode.chapters = podlove;
+    f.episode.chaptersSource = undefined;
+    await f.run();
+    f.episode.chapters = [];
+    await f.run();
+    assert.equal(f.saved.length, 2);
+    assert.deepEqual(f.episode.chapters, kind === 'json' ? json : downloaded);
+  });
+}
+
 it('episode chapter loading — leaves populated feed chapters alone even after a download', async () => {
   const f = fixture('file');
   Object.assign(f.episode, onDisk, { chapters: podlove, chaptersUrl: feed });
@@ -63,7 +82,7 @@ it('episode chapter loading — gives JSON the first chance, including when a sa
   await f.run();
   assert.deepEqual(f.calls, [feed]);
   assert.deepEqual(f.saved, [json]);
-  assert.equal(f.episode.chaptersSource, undefined);
+  assert.deepEqual(f.episode.chaptersSource, { kind: 'json' });
 });
 
 it('episode chapter loading — never reads an enclosure, only a download or an import', async () => {
@@ -175,7 +194,8 @@ it('episode chapter loading — a trigger during a pass gets one more pass after
   release();
   await reading;
   assert.deepEqual(f.episode.chapters, downloaded);
-  assert.equal(f.episode.chaptersSource?.downloadedAt, 2);
+  assert.equal(f.episode.chaptersSource?.kind, 'file');
+  assert.equal(f.episode.chaptersSource.downloadedAt, 2);
   // The second pass asked the empty chapters URL again, as every trigger does.
   assert.deepEqual(f.calls, [feed, local, local, feed]);
 });
@@ -301,4 +321,24 @@ it('chapter screens — ask on showing, a new source, opening Chapters or a miss
     'mount', 'open Chapters', 'open Chapters again', 'missing picture', 'download finished', 'shown again', 'another episode',
   ]);
   assert.equal(shouldLoadChapters(undefined, { visible: true, chaptersOpen: true }), false);
+});
+
+it('chapter review on a visible screen requests fallback only when inline ownership ends', () => {
+  const screen = { id: 'ep', visible: true, chaptersOpen: false };
+  assert.ok(shouldLoadChapters({ ...screen, inline: true }, screen));
+  assert.ok(!shouldLoadChapters(screen, { ...screen, inline: true }));
+});
+
+it('chapter review keeps the old JSON through a failed replacement and retries', async () => {
+  const f = fixture('file');
+  Object.assign(f.episode, onDisk, { chapters: json, chaptersUrl: feed,
+    chaptersSource: parseChapterSource('{"kind":"json","needsRefresh":true}') });
+  await f.run();
+  assert.deepEqual(f.calls, [feed]);
+  assert.equal(f.episode.chapters, json);
+  const replacement = [{ ...json[0], title: 'New' }];
+  f.deps.json = async () => replacement;
+  await f.run();
+  assert.equal(f.episode.chapters, replacement);
+  assert.deepEqual(f.episode.chaptersSource, { kind: 'json' });
 });

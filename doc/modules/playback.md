@@ -282,6 +282,8 @@ Exports: `VOICE_BOOST_SPECS`, `BiquadCoefficients`, `designHighPassBiquad`, `des
 
 ## Smart Skip (`smartSkip.ts`)
 
+An armed chapter sleep timer keeps its boundary if a refresh withdraws the chapters. When replacement chapters arrive, the timer follows the next boundary in that list.
+
 Pure module. Modes are `auto`, `manual`, `off` (`SmartSkipMode`), set globally or per podcast.
 
 | Export | Purpose |

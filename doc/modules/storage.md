@@ -27,7 +27,7 @@ Tables: `podcasts`, `episodes` (FK to `podcasts` with `ON DELETE CASCADE`), `pla
 | `upsertPlaylist`, `deletePlaylist` | Playlists. |
 | `saveSettings`, `savePlaybackSession`, `saveSyncTombstones` | `kv_store` writes. |
 | `upsertStat`, `recordSubscriptionDelta`, `clearSubscriptionDeltas`, `enqueueSyncAction`, `markSyncActionsSynced`, `addLog`, `clearLogs` | Stats, sync outbox, diagnostics. |
-| `patchPodcastArtwork`, `patchPodcastValueBlock`, `patchPodcastFeedUrl`, `updateEpisodeUserStatesBatch` | Narrow podcast patches and batched user-state writes (bulk marks, Pear apply). |
+| `patchPodcastArtwork`, `patchPodcastValueBlock`, `patchPodcastFeedUrl`, `updateEpisodeUserStatesBatch` | Narrow podcast patches and batched user-state writes. Bulk played and lock changes and Pear apply update only listener fields, preserving newer chapters and feed metadata even before the live store finishes merging a refresh. |
 | `patchPodcastPeerSubscribedAt(podcastId, at)` | Raises `peer_subscribed_at` (`MAX` of stored and new, v7) when a Pear peer re-subscribed later. `subscribed_at`, the backlog line, stays. |
 | `loadPodcastFeedUrl(podcastId)` | The feed URL saved for a podcast id, or null. `subscribeToFeed` reads it before it writes a new show (`isReusedFeedAddress`). |
 | `loadPendingEpisodeStates`, `upsertPendingEpisodeStates`, `deletePendingEpisodeStates` | States waiting for their episode (see [sync.md](sync.md)). |

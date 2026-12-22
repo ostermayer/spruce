@@ -40,6 +40,7 @@ import {
 } from '../notes/archiveDeletion';
 import {
   buildRestoredEpisode,
+  carryLiveChapters,
   importedRestoreDescription,
   indexLibraryEpisodesByArchiveKey,
   planArchiveRestore,
@@ -1288,5 +1289,41 @@ describe('Archive: a listed guid is read trimmed, as every lookup reads it', () 
 
   it('lists a guid of spaces as none', () => {
     assert.equal(sameEpisodeIdentity({ feedUrl: hardFork.feedUrl, guid: '   ' }), '');
+  });
+});
+
+describe('Archive: a chapter read that finishes during the restore survives the commit (Carbon F8)', () => {
+  const fileChapters = [{ id: 'c1', startMs: 1000, title: 'Intro' }];
+  const fileSource = { kind: 'file' as const, uri: 'file:///ep.mp3', sizeBytes: 12_345 };
+  // What importLocalMediaFile returned before any chapter read could answer: the empty list
+  // the restore commit used to write over the chapters a concurrent read had just applied.
+  const importRow: Pick<Episode, 'chapters' | 'chaptersSource'> = { chapters: [] };
+
+  it('a read that finished before the commit carries its chapters over the import row', () => {
+    const live: Pick<Episode, 'chapters' | 'chaptersSource'> = {
+      chapters: fileChapters,
+      chaptersSource: fileSource,
+    };
+    assert.deepEqual(carryLiveChapters(importRow, live), {
+      chapters: fileChapters,
+      chaptersSource: fileSource,
+    });
+  });
+
+  it('a read that has not finished keeps the import row (no behavior change)', () => {
+    const live: Pick<Episode, 'chapters' | 'chaptersSource'> = { chapters: [] };
+    assert.deepEqual(carryLiveChapters(importRow, live), { chapters: [], chaptersSource: undefined });
+    assert.deepEqual(carryLiveChapters(importRow, undefined), { chapters: [], chaptersSource: undefined });
+  });
+
+  it('the source follows the chapters it keeps', () => {
+    const withSource: Pick<Episode, 'chapters' | 'chaptersSource'> = {
+      chapters: fileChapters,
+      chaptersSource: fileSource,
+    };
+    assert.deepEqual(carryLiveChapters(withSource, { chapters: [] }), {
+      chapters: fileChapters,
+      chaptersSource: fileSource,
+    });
   });
 });

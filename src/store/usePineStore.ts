@@ -17,7 +17,7 @@ import {
 import { AppState } from 'react-native';
 import { create } from 'zustand';
 import { File, FileMode } from 'expo-file-system';
-import { cacheChapterImages, isChapterImageMissing } from '../engine/storage/chapterImages';
+import { cacheChapterImages, isChapterImageMissing, releaseChapterImages, sweepUnusedChapterImages } from '../engine/storage/chapterImages';
 import { localFileSize } from '../engine/storage/localFileSize';
 import { ChapterAudio, createChapterLoader } from '../engine/parser/embeddedChapters';
 import { chapterSkipRule, isEmbeddedChapter, PlayingFile } from '../engine/parser/chapterSource';
@@ -1151,7 +1151,11 @@ let lastStatTickAt = 0;
 let accumulatedStatMs = 0;
 let lastStatDbWriteAt = 0;
 let pausedAtMs: number | null = null;
-let lastChapterIdxForSleep = -1;
+// Pin the requested boundary even if a feed refresh later withdraws those chapters.
+let chapterSleepBoundaryMs: number | undefined;
+function nextChapterStart(chapters: Episode['chapters'], positionMs: number) {
+  return chapters[getActiveChapterIndex(chapters, positionMs) + 1]?.startMs;
+}
 let chapterSleepArmed = false;
 let finishingGuardEpisodeId: string | null = null;
 const notesNotifiedEpisodeIds = new Set<string>();
@@ -1344,6 +1348,14 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       };
     }
     return { positionMs: pb.positionMs, durationMs: pb.durationMs };
+  };
+
+  // The player can learn the full duration before either the next position
+  // flush or an update to the episode list. Only the same enclosure inherits it.
+  const withPlaybackDuration = (ep: Episode, playback: PlaybackState): Episode => {
+    if (ep.id !== playback.currentEpisodeId) return ep;
+    const { durationMs } = getLivePlaybackPosition(playback);
+    return durationMs > ep.durationMs ? { ...ep, durationMs } : ep;
   };
 
   // Read before a bulk edit has any side effects. The row may still be at zero.
@@ -3562,7 +3574,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
   /** `seekToMs`; `pastFeedEnd` for a Smart Skip seek to an ad's end (`seekLimitMs`). */
   const seekCurrentTo = async (positionMs: number, pastFeedEnd: boolean): Promise<void> => {
-    clipOpSeq++;
+    const seekSeq = ++clipOpSeq;
     noteListenerAction();
     const { playback, episodes, podcasts, settings } = get();
     if (!playback.currentEpisodeId) return;
@@ -3634,19 +3646,24 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       await seekPlayer(clamped, sameVideo ? audioController.getGeneration() : activePlaybackGen);
     }
 
-    if (playback.currentEpisodeId) {
-      const position = switchedToLocal ? get().playback.positionMs : clamped;
-      const curEp = episodes.find((e) => e.id === playback.currentEpisodeId);
+    const current = get();
+    if (seekSeq === clipOpSeq && current.playback.currentEpisodeId === playback.currentEpisodeId) {
+      const position = switchedToLocal ? current.playback.positionMs : clamped;
+      const curEp = current.episodes.find((e) => e.id === playback.currentEpisodeId);
       if (curEp && curEp.chapters.length > 0) {
         const chIdx = getActiveChapterIndex(curEp.chapters, position);
-        lastChapterIdxForSleep = chIdx;
+        chapterSleepBoundaryMs = nextChapterStart(curEp.chapters, position);
         lastLiveChapterEpisodeId = curEp.id;
         lastLiveChapterIdx = chIdx;
+      } else if (chapterSleepBoundaryMs !== undefined && position >= chapterSleepBoundaryMs) {
+        // A withdrawn chapter still ends a timer on natural playback. A seek
+        // beyond it leaves the timer armed for the end of the episode.
+        chapterSleepBoundaryMs = undefined;
       }
       commitCurrentPositionToEpisodesList(
         playback.currentEpisodeId,
         position,
-        livePos.durationMs
+        getLivePlaybackPosition(current.playback).durationMs
       );
     }
   };
@@ -3822,17 +3839,18 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     fileSize: localFileSize,
     json: (url) => fetchExternalChapters(url),
     cacheImages: cacheChapterImages,
+    releaseImages: releaseChapterImages,
     missingImage: isChapterImageMissing,
     file: (uri) => readLocalId3Chapters(uri, (path) => new File(path).open(FileMode.ReadOnly)),
-    save: async (id, chapters, source, previous) => {
+    save: async (id, chapters, source, previous, requestedUrl) => {
       set((s) => ({
         episodes: s.episodes.map((e) => e.id === id ? { ...e, chapters, chaptersSource: source } : e),
       }));
       if (get().playback.currentEpisodeId === id) {
         const position = getLivePlaybackPosition(get().playback).positionMs;
-        lastChapterIdxForSleep = getActiveChapterIndex(chapters, position);
+        if (chapterSleepArmed && chapters.length) chapterSleepBoundaryMs = nextChapterStart(chapters, position);
       }
-      await PineDatabase.updateEpisodeChapters(id, chapters, source, previous);
+      await PineDatabase.updateEpisodeChapters(id, chapters, source, previous, requestedUrl);
     },
   });
 
@@ -4725,9 +4743,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       ) {
         set((s) => ({ playback: { ...s.playback, sleepRemainingMs: remaining } }));
       }
-    } else if (sleep.type === 'end_of_chapter' && ep.chapters.length > 0 && status.isPlaying) {
-      const chIdx = getActiveChapterIndex(ep.chapters, status.positionMs);
-      if (chapterSleepArmed && chIdx > lastChapterIdxForSleep) {
+    } else if (sleep.type === 'end_of_chapter' && status.isPlaying) {
+      chapterSleepBoundaryMs ??= nextChapterStart(ep.chapters, status.positionMs);
+      if (chapterSleepArmed && chapterSleepBoundaryMs !== undefined && status.positionMs >= chapterSleepBoundaryMs) {
         latestSleepRemainingMs = null;
         noteListenerAction();
         audioController.pause({ deactivateImmediately: true });
@@ -4748,10 +4766,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         recordLog('info', 'Playback', 'Sleep timer paused at end of chapter.');
         return;
       }
-      if (!chapterSleepArmed) {
-        lastChapterIdxForSleep = chIdx;
-        chapterSleepArmed = true;
-      }
+      chapterSleepArmed = true;
     }
 
     // 2. Accurate millisecond listening-time accumulation (never rounds ticks to 0!)
@@ -5611,6 +5626,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           );
           // Archive restore files a killed restore left; a file any episode uses always stays.
           sweepOrphanArchiveTransfers(get().episodes.map((e) => e.localFileUri));
+          // Chapter pictures of deleted imports, downloads and unsubscribed shows; a picture any
+          // episode's chapters name always stays.
+          sweepUnusedChapterImages(get().episodes).catch(() => {});
           get().drainQueuedDownloads().catch(() => {});
           if (get().settings.autoRefreshIntervalMinutes > 0) {
             get().refreshDuePodcasts().catch(() => {});
@@ -6373,12 +6391,10 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           const downloadResetIds = new Set<string>();
           /** Downloads kept although the enclosure URL changed (same media, or protected). */
           const downloadKeptIds = new Set<string>();
-          // Only chapters this feed response carries replace the live ones; an episode it omits
-          // keeps whatever was read meanwhile.
-          const feedChapterIds = new Set(
-            res.parsed.episodes.filter((e) => e.chapters.length > 0).map((e) => e.id)
-          );
+          // A missing episode says nothing about its chapters. A listed one may withdraw them.
+          const listed = new Map(res.parsed.episodes.map(e => [e.id, e]));
 
+          const mergePlayback = get().playback;
           for (const incoming of res.parsed.episodes) {
             const existing = latestById.get(incoming.id);
             if (existing) {
@@ -6399,9 +6415,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
               }
               const merged: Episode = {
                 ...incoming,
-                ...refreshedFeedFields(existing, incoming),
-                // An empty parse lets SQLite and the live merge each keep the latest read.
-                chapters: incoming.chapters,
+                // SQLite and the live merge each consult their latest separately loaded chapters.
+                ...refreshedFeedFields(withPlaybackDuration(existing, mergePlayback), incoming, true),
                 positionMs: existing.positionMs,
                 isPlayed: existing.isPlayed,
                 playedAt: existing.playedAt,
@@ -6515,6 +6530,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           // Kept downloads keep their stored download state inside the same transaction.
           await PineDatabase.upsertRefreshedEpisodesBatch(upserts, {
             keepDownloadStateIds: downloadKeptIds,
+            playingEpisodeId: mergePlayback.currentEpisodeId ?? undefined,
             firstStoreOf: isFirstEpisodeStore ? podcastId : undefined,
           });
           if (isStaleOrRemoved()) {
@@ -6527,6 +6543,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             if (merged) await persistEpisodeDownloadState(merged);
           }
 
+          const playing = get().episodes.find(e => e.id === get().playback.currentEpisodeId);
           // Re-merge against the LATEST live in-memory state at commit time so playback
           // positions, stars, bookmarks, or download progress changed during DB awaits are preserved!
           set((s) => {
@@ -6540,8 +6557,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             const mergedShowEps = allShowEps.map((ep) => {
               const live = liveById.get(ep.id);
               if (!live) return ep;
-              const sourceChanged =
-                live.mediaUrl !== ep.mediaUrl || live.mediaType !== ep.mediaType;
+              // Playback may have learned a longer duration during the database writes.
+              const parsed = listed.get(ep.id);
+              const fields = parsed ? refreshedFeedFields(withPlaybackDuration(live, s.playback), parsed) : live;
               const isCurrent = s.playback.currentEpisodeId === ep.id;
               // Only a re-queued or reset download takes the refreshed fields; kept ones stay live.
               const downloadReset = downloadResetIds.has(ep.id);
@@ -6550,10 +6568,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
                 positionMs: isCurrent
                   ? Math.max(live.positionMs, getLivePlaybackPosition(s.playback).positionMs)
                   : live.positionMs,
-                durationMs:
-                  live.durationMs > 0 && !sourceChanged ? live.durationMs : ep.durationMs,
-                chapters: feedChapterIds.has(ep.id) ? ep.chapters : live.chapters,
-                chaptersSource: feedChapterIds.has(ep.id) ? undefined : live.chaptersSource,
+                durationMs: fields.durationMs,
+                chapters: fields.chapters,
+                chaptersSource: fields.chaptersSource,
                 isPlayed: live.isPlayed,
                 playedAt: live.playedAt,
                 isStarred: live.isStarred,
@@ -6589,6 +6606,16 @@ export const usePineStore = create<PineStoreState>((set, get) => {
                   : s.artworkCacheEpoch,
             };
           });
+          if (playing && listed.has(playing.id) && get().playback.currentEpisodeId === playing.id) {
+            const current = get().episodes.find(e => e.id === playing.id);
+            if (chapterSleepArmed && current?.chapters.length && current.chapters !== playing.chapters) {
+              chapterSleepBoundaryMs = nextChapterStart(current.chapters, getLivePlaybackPosition(get().playback).positionMs);
+            }
+            if (current && ((!current.chapters.length && playing.chapters.length) ||
+              current.chaptersUrl !== playing.chaptersUrl)) {
+              get().loadChaptersForEpisode(current.id).catch(() => {});
+            }
+          }
           await resaveRefreshedPodcast(mergedPodcast, isStaleOrRemoved);
           if ([...downloadResetIds].some((id) => latestById.get(id)?.downloadStatus === 'queued')) {
             get().drainQueuedDownloads().catch(() => {});
@@ -7084,7 +7111,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       }));
       syncAppIconBadge();
       queuePlayedActions(changed, played);
-      await PineDatabase.upsertEpisodesBatch(get().episodes.filter((e) => changedIds.has(e.id)));
+      await PineDatabase.updateEpisodeUserStatesBatch(
+        get().episodes.filter((e) => changedIds.has(e.id)), kept ? current?.id : undefined
+      );
       if (played) {
         sweepAfterRelease();
         for (const podId of affectedPodcastIds) {
@@ -7110,7 +7139,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
       if (changed.length === 0) return;
       set({ episodes: nextEpisodes });
-      await PineDatabase.upsertEpisodesBatch(changed);
+      await PineDatabase.updateEpisodeUserStatesBatch(changed);
       if (!locked) sweepAfterRelease();
       schedulePearSnapshotPush();
       scheduleCloudBackupSnapshot();
@@ -8927,7 +8956,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       smartSkipLastAlignedPossibleAdRef = null;
       smartSkipCachedSegments = [];
       smartSkipCachedPossibleSegments = [];
-      lastChapterIdxForSleep = getActiveChapterIndex(episode.chapters, startPos);
+      chapterSleepBoundaryMs = nextChapterStart(episode.chapters, startPos);
       chapterSleepArmed = get().playback.sleepTimer.type === 'end_of_chapter';
       clipEpisodeId = episodeId;
       clipWindowSeq++;
@@ -9798,7 +9827,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       leaveInlineVideo().catch(() => {});
       audioController.restoreBaseVolume();
       chapterSleepArmed = false;
-      lastChapterIdxForSleep = -1;
+      chapterSleepBoundaryMs = undefined;
 
       if (mode.type === 'off') {
         latestSleepRemainingMs = null;
@@ -9827,9 +9856,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
       if (mode.type === 'end_of_chapter') {
         const ep = get().episodes.find((e) => e.id === get().playback.currentEpisodeId);
-        lastChapterIdxForSleep = ep
-          ? getActiveChapterIndex(ep.chapters, getLivePlaybackPosition(get().playback).positionMs)
-          : -1;
+        chapterSleepBoundaryMs = ep
+          ? nextChapterStart(ep.chapters, getLivePlaybackPosition(get().playback).positionMs)
+          : undefined;
         chapterSleepArmed = true;
       }
 

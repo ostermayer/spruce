@@ -2395,12 +2395,12 @@ interface PineDatabaseUnderTest {
   upsertPodcast: (p: Podcast) => Promise<void>;
   upsertEpisode: (episode: Episode) => Promise<void>;
   updateEpisodeChapters: (
-    id: string, chapters: Episode['chapters'], source: Episode['chaptersSource'], previous: Episode['chapters']
+    id: string, chapters: Episode['chapters'], source: Episode['chaptersSource'], previous: Episode['chapters'], requestedUrl?: string
   ) => Promise<void>;
   upsertEpisodesBatch: (eps: Episode[], options?: { firstStoreOf?: string }) => Promise<void>;
   upsertRefreshedEpisodesBatch: (
     eps: Episode[],
-    options?: { firstStoreOf?: string }
+    options?: { firstStoreOf?: string; keepDownloadStateIds?: ReadonlySet<string>; playingEpisodeId?: string }
   ) => Promise<void>;
   updateEpisodeUserStatesBatch: (eps: Episode[]) => Promise<void>;
   markEpisodeListenerTouched: (id: string, at: number) => Promise<void>;
@@ -3274,6 +3274,184 @@ describe('Schema v6–v11: queue touch, peer subscribe time, content links, cold
     }
   });
 
+  for (const id of ['psc_0_0', 'note_0_0']) {
+    it('clears dropped publisher chapters in SQLite and memory for ' + id, async () => {
+      const sqlite = new DatabaseSync(':memory:');
+      try {
+        const db = openPineDatabase(sqlite);
+        await db.upsertPodcast(makePodcast());
+        const saved = makeEpisode({ chapters: [{ id, title: 'Old', startMs: 0 }] });
+        const fresh = makeEpisode();
+        await db.upsertEpisode(saved);
+        await db.upsertRefreshedEpisodesBatch([fresh]);
+        assert.deepEqual((await db.loadAll()).episodes[0].chapters, []);
+        assert.deepEqual(refreshedFeedFields(saved, fresh).chapters, []);
+        await db.upsertRefreshedEpisodesBatch([saved]);
+        assert.deepEqual((await db.loadAll()).episodes[0].chapters, saved.chapters);
+      } finally { sqlite.close(); }
+    });
+  }
+
+  it('chapter final – a late response to A cannot mark replacement URL B current on disk', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    try {
+      const db = openPineDatabase(sqlite);
+      await db.upsertPodcast(makePodcast());
+      const a = makeEpisode({ chaptersUrl: 'https://example.org/a' });
+      const b = { ...a, chaptersUrl: 'https://example.org/b' };
+      await db.upsertEpisode(a);
+      await db.upsertRefreshedEpisodesBatch([b]);
+      const list = [{ id: 'p20_0', title: 'Offline copy', startMs: 0 }];
+      await db.updateEpisodeChapters(a.id, list, { kind: 'json' }, [], a.chaptersUrl);
+      const stored = (await db.loadAll()).episodes[0];
+      assert.deepEqual(stored.chapters, list);
+      assert.deepEqual(stored.chaptersSource, { kind: 'json', needsRefresh: true });
+    } finally { sqlite.close(); }
+  });
+
+  it('chapter final – a rotating enclosure token keeps the recording duration and timestamps', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    try {
+      const db = openPineDatabase(sqlite);
+      await db.upsertPodcast(makePodcast());
+      const ep = makeEpisode({ mediaUrl: 'https://cdn.example.org/a.mp3?t=1', durationMs: 3600000,
+        description: '00:00 Intro\n10:00 Interview', downloadStatus: 'downloaded', localFileUri: 'file:///local.mp3' });
+      const next = { ...ep, mediaUrl: 'https://cdn.example.org/a.mp3?t=2', durationMs: 300000 };
+      await db.upsertEpisode(ep);
+      await db.upsertRefreshedEpisodesBatch([next], { keepDownloadStateIds: new Set([ep.id]) });
+      for (const saved of [(await db.loadAll()).episodes[0], refreshedFeedFields(ep, next)]) {
+        assert.deepEqual(saved.chapters.map(c => c.title), ['Intro', 'Interview']);
+        assert.equal(saved.durationMs, 3600000);
+      }
+    } finally { sqlite.close(); }
+  });
+
+  it('chapter final – a shorter stored duration never truncates a valid new list', () => {
+    const incoming = makeEpisode({ durationMs: 3600000,
+      description: '00:00 Intro\n01:00 Sponsor\n10:00 Interview',
+      chapters: [0, 60000, 600000].map((startMs, i) => ({ id: 'note_' + i, startMs, title: 'Part' })) });
+    assert.equal(refreshedFeedFields({ ...incoming, durationMs: 300000 }, incoming).chapters.length, 3);
+  });
+
+  it('chapter review uses the retained duration for unchanged show-notes timestamps', async () => {
+    const parse = (seconds: number) => parsePodcastFeedXml(
+      '<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"><channel><title>Show</title>' +
+      '<item><guid>one</guid><title>One</title><description>00:00 Intro\n10:00 Interview</description>' +
+      '<itunes:duration>' + seconds + '</itunes:duration><enclosure url="https://example.org/x.mp3" type="audio/mpeg"/>' +
+      '</item></channel></rss>', FEED);
+    const old = parse(3600);
+    const saved = old.episodes[0];
+    const incoming = parse(300).episodes[0];
+    assert.equal(saved.chapters.length, 2);
+    assert.equal(incoming.chapters.length, 0);
+    const sqlite = new DatabaseSync(':memory:');
+    try {
+      const db = openPineDatabase(sqlite);
+      await db.upsertPodcast(old.podcast);
+      await db.upsertEpisode(saved);
+      await db.upsertRefreshedEpisodesBatch([incoming]);
+      assert.deepEqual((await db.loadAll()).episodes[0].chapters, saved.chapters);
+      assert.deepEqual(refreshedFeedFields(saved, incoming).chapters, saved.chapters);
+      await db.upsertRefreshedEpisodesBatch([{ ...incoming, description: 'No times now' }]);
+      assert.deepEqual((await db.loadAll()).episodes[0].chapters, []);
+    } finally { sqlite.close(); }
+  });
+
+  it('chapter review keeps and tags untagged JSON chapters across URL rotations', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    try {
+      const db = openPineDatabase(sqlite);
+      await db.upsertPodcast(makePodcast());
+      const saved = makeEpisode({
+        chaptersUrl: 'https://example.org/chapters.json',
+        chapters: [{ id: 'p20_1_0', title: 'Legacy', startMs: 0 }],
+      });
+      await db.upsertEpisode(saved);
+      for (const chaptersUrl of ['https://example.org/chapters.json?token=new', 'https://cdn.example/other', undefined]) {
+        const fresh = makeEpisode({ chaptersUrl });
+        const expected = saved.chapters;
+        await db.upsertRefreshedEpisodesBatch([fresh]);
+        assert.deepEqual((await db.loadAll()).episodes[0].chapters, expected);
+        assert.deepEqual(refreshedFeedFields(saved, fresh).chapters, expected);
+        assert.equal((await db.loadAll()).episodes[0].chaptersSource?.kind, 'json');
+        assert.equal(refreshedFeedFields(saved, fresh).chaptersSource?.kind, 'json');
+      }
+    } finally { sqlite.close(); }
+  });
+
+  it('retains fetched JSON chapters through a refresh and gives a new inline list ownership', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    try {
+      const db = openPineDatabase(sqlite);
+      await db.upsertPodcast(makePodcast());
+      const ep = makeEpisode();
+      const chapters = [{ id: 'p20_0_0', title: 'External', startMs: 0 }];
+      const source = { kind: 'json' } as const;
+      await db.upsertEpisode(ep);
+      await db.updateEpisodeChapters(ep.id, chapters, source, []);
+      await db.upsertRefreshedEpisodesBatch([{ ...ep, title: 'New' }]);
+      const saved = (await db.loadAll()).episodes[0];
+      assert.deepEqual(saved.chapters, chapters);
+      assert.deepEqual(saved.chaptersSource, source);
+      assert.deepEqual(refreshedFeedFields(saved, ep).chapters, chapters);
+      await db.upsertRefreshedEpisodesBatch([{ ...ep, chapters: [{ ...chapters[0], id: 'psc_0_0' }] }]);
+      assert.equal((await db.loadAll()).episodes[0].chaptersSource, undefined);
+      await db.upsertRefreshedEpisodesBatch([ep]);
+      assert.deepEqual((await db.loadAll()).episodes[0].chapters, []);
+    } finally { sqlite.close(); }
+  });
+
+  it('chapter cutoff keeps a longer playing duration in SQLite before the next position write', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    try {
+      const db = openPineDatabase(sqlite);
+      await db.upsertPodcast(makePodcast());
+      const old = makeEpisode({ durationMs: 300000 });
+      await db.upsertEpisode(old);
+      await db.upsertRefreshedEpisodesBatch([{ ...old, durationMs: 3600000 }], { playingEpisodeId: old.id });
+      assert.equal((await db.loadAll()).episodes[0].durationMs, 3600000);
+    } finally { sqlite.close(); }
+  });
+
+  for (const single of [true, false]) {
+    it('chapter cutoff keeps the source paired with the list on ' + (single ? 'single' : 'batch') + ' conflict', async () => {
+      const sqlite = new DatabaseSync(':memory:');
+      try {
+        const db = openPineDatabase(sqlite);
+        await db.upsertPodcast(makePodcast());
+        const save = (ep: Episode) => single ? db.upsertEpisode(ep) : db.upsertEpisodesBatch([ep]);
+        const source = async () => (await db.loadAll()).episodes[0].chaptersSource;
+        await save(makeEpisode());
+        const ep = makeEpisode({ chapters: [{ id: 'id3:chp', title: 'First', startMs: 0 }],
+          chaptersSource: { kind: 'file', uri: 'file:///chapter.mp3', sizeBytes: 42, partial: true } });
+        await save(ep);
+        assert.deepEqual(await source(), ep.chaptersSource);
+        await save({ ...ep, chaptersSource: undefined });
+        assert.deepEqual(await source(), ep.chaptersSource);
+        const fresh = { ...ep, chaptersSource: { kind: 'json' as const, needsRefresh: true as const } };
+        await save(fresh);
+        assert.deepEqual(await source(), fresh.chaptersSource);
+        await save(makeEpisode());
+        assert.deepEqual(await source(), fresh.chaptersSource);
+        await save(makeEpisode({ chapters: [{ id: 'note_1', title: 'Feed', startMs: 0 }] }));
+        assert.equal(await source(), undefined);
+      } finally { sqlite.close(); }
+    });
+  }
+
+  it('keeps the chapter source on the first full insert and across an empty refresh', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    try {
+      const db = openPineDatabase(sqlite);
+      await db.upsertPodcast(makePodcast());
+      const ep = makeEpisode({ chapters: [{ id: 'id3:1', startMs: 0, title: 'Embedded' }],
+        chaptersSource: { kind: 'file', uri: 'file:///chapter.mp3', sizeBytes: 42 } });
+      await db.upsertEpisodesBatch([ep]);
+      await db.upsertRefreshedEpisodesBatch([makeEpisode({ title: 'Edited' })]);
+      assert.deepEqual((await db.loadAll()).episodes[0].chaptersSource, ep.chaptersSource);
+    } finally { sqlite.close(); }
+  });
+
   it('keeps embedded chapters through empty single, batch and refresh writes and prefers feed chapters', async () => {
     const sqlite = new DatabaseSync(':memory:');
     const embedded = [{ id: 'id3:chp0', startMs: 0, title: 'Intro' }];
@@ -3642,14 +3820,14 @@ describe('Battery audit: PearSyncClient suspend/resume/terminate & shared Downlo
     const repoRoot = path.resolve(__dirname, '../../..');
     const storeSrc = fs.readFileSync(path.join(repoRoot, 'src/store/usePineStore.ts'), 'utf8');
 
-    // GLM L-3: setSleepTimer resets both chapterSleepArmed and lastChapterIdxForSleep
+    // GLM L-3: setSleepTimer resets both chapterSleepArmed and chapterSleepBoundaryMs
     const sleepTimerStart = storeSrc.indexOf('setSleepTimer: (mode) => {');
     assert.ok(sleepTimerStart !== -1, 'setSleepTimer must exist in usePineStore.ts');
     const sleepTimerSlice = storeSrc.slice(sleepTimerStart, sleepTimerStart + 700);
     assert.ok(sleepTimerSlice.includes('chapterSleepArmed = false;'), 'setSleepTimer resets chapterSleepArmed');
     assert.ok(
-      sleepTimerSlice.includes('lastChapterIdxForSleep = -1;'),
-      'setSleepTimer resets lastChapterIdxForSleep'
+      sleepTimerSlice.includes('chapterSleepBoundaryMs = undefined;'),
+      'setSleepTimer resets chapterSleepBoundaryMs'
     );
 
     // DeepSeek L2: trySwitchCurrentToLocalFile guards re-entrant loadAndPlay calls with localSwitchInFlight
