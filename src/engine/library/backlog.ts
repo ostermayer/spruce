@@ -217,7 +217,7 @@ export function isBackCatalogueEpisode(episode: Episode, index: BacklogIndex): b
 
 export function isBacklogEpisode(episode: Episode, index: BacklogIndex): boolean {
   if (episode.isPlayed || hasListenerTouch(episode)) return false;
-  return index.hiddenIds.has(episode.podcastId) || isBackCatalogueEpisode(episode, index);
+  return isBackCatalogueEpisode(episode, index);
 }
 
 /** Unplayed for counts, the Unplayed playlist, the icon badge and auto-download. */

@@ -1,7 +1,7 @@
 import { it } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Episode, Podcast } from '../../models/types';
-import { buildBacklogIndex, countsAsUnplayed, isBacklogEpisode } from '../library/backlog';
+import { buildBacklogIndex, countsAsUnplayed, isBacklogEpisode, nextPlayedForToggle } from '../library/backlog';
 import {
   hiddenShowIdsToRemove, hiddenShowRows, isSubscribedShow, subscribedShows, syncsAsSubscription,
   type HiddenShowKeepers,
@@ -56,7 +56,8 @@ it('saves just the chosen episode and clears the first-store flag', () => {
 it('hidden downloads and touched episodes never reach Unplayed or the badge', () => {
   const saved = { ...episode, id: 'saved', downloadStatus: 'downloaded' as const };
   const backlog = buildBacklogIndex([show], [episode, saved]);
-  assert.equal(isBacklogEpisode(episode, backlog), true);
+  assert.equal(nextPlayedForToggle(episode, isBacklogEpisode(episode, backlog)), true);
+  assert.equal(nextPlayedForToggle({ isPlayed: true }, false), false);
   assert.equal(countsAsUnplayed(episode, backlog), false);
   assert.equal(countsAsUnplayed(saved, backlog), false);
   assert.equal(countsAsUnplayed({ ...episode, positionMs: 100 }, backlog), false);

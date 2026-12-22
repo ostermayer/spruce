@@ -1527,7 +1527,8 @@ it('search results handle the first tap with the keyboard up and dismiss it on d
   assert.equal(lists.length, 1, 'search and charts share the results list');
   assert.match(lists[0], /keyboardShouldPersistTaps="handled"/);
   assert.match(lists[0], /keyboardDismissMode="on-drag"/);
-  assert.match(add, /onPreview=\{\(\) => openPreview\(item\)\}/);
+  assert.match(add, /onPreview=\{openPreview\}/);
+  assert.match(add, /onPress=\{\(\) => onPreview\(item\)\}/);
   assert.match(add, /const openPreview = [^{]*\{\s*Keyboard\.dismiss\(\);/);
   assert.match(add, /if \(target.kind === 'podcast'\) \{\s*Keyboard\.dismiss\(\);\s*router\.push\(/);
   assert.match(add, /setPreviewHandoff\(item, target.feedUrl\);\s*router\.push\(previewRoute\(target.feedUrl\)\)/);
@@ -1631,7 +1632,7 @@ describe('Show preview', () => {
     const stats = fs.readFileSync(path.join(process.cwd(), 'src/app/settings/stats.tsx'), 'utf8');
     const storage = fs.readFileSync(path.join(process.cwd(), 'src/app/storage.tsx'), 'utf8');
     assert.match(stats, /selectPodcastsById\(podcasts\)/);
-    assert.match(stats, /\.filter\(\(e\) => podcastsById\[e.podcastId\]/);
+    assert.match(stats, /visibleListeningStats\(stats, episodes, allPodcasts\)/);
     assert.match(storage, /totalBytes \+= sz;\s*if \(podcastsById\[ep.podcastId\]\?\.notSubscribed\) continue;/);
   });
 
@@ -1686,4 +1687,14 @@ describe('Show preview', () => {
     assert.equal(takePreviewHandoff(key(0)), undefined);
     for (let i = 1; i < 21; i++) assert.equal(takePreviewHandoff(key(i))?.feedUrl, key(i));
   });
+});
+
+it('a second result tap cannot stack another preview before Add regains focus', () => {
+  const add = fs.readFileSync(path.resolve(__dirname, '../../../src/app/(tabs)/add.tsx'), 'utf8');
+  const open = add.slice(add.indexOf('const openPreview ='), add.indexOf('const handleSubscribeManual'));
+  const lock = open.indexOf('if (openingPreview.current) return;');
+  const acquire = open.indexOf('openingPreview.current = true');
+  assert.ok(lock >= 0 && acquire > lock && acquire < open.indexOf('await resolvePreviewTarget'));
+  assert.match(add, /useFocusEffect[\s\S]*?openingPreview\.current = false/);
+  assert.match(open, /catch[\s\S]*openingPreview\.current = false/);
 });

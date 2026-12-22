@@ -11,6 +11,9 @@ export async function actOnEpisode(
   row?: IdentifiedDirectoryPodcast
 ) {
   const store = usePineStore.getState();
+  // Interpret the button the listener saw, even if a previous tap finishes saving first.
+  const cancel = !store.silentStreamCacheById[episode.id] &&
+    (episode.downloadStatus === 'downloading' || episode.downloadStatus === 'queued');
   const tap = action === 'play' ? beginListenerTap() : null;
   let started = false;
   try {
@@ -28,8 +31,8 @@ export async function actOnEpisode(
       await playing;
     } else if (!current.silentStreamCacheById[id] &&
         (saved.downloadStatus === 'downloading' || saved.downloadStatus === 'queued')) {
-      current.cancelDownload(id);
-    } else {
+      if (cancel) current.cancelDownload(id);
+    } else if (!cancel && saved.downloadStatus !== 'downloaded') {
       requestDownloadNow(id);
     }
   } catch (err) {

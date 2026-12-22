@@ -102,7 +102,7 @@ want to 'add' which is a full subscription."
 
 - A row tap opens the preview for a show not subscribed (absent or hidden), and opens
   `podcast/<id>` for a subscribed show, as today.
-- The row's "+ Add" button is unchanged.
+- A result opens once until the Add tab regains focus. The row’s "+ Add" button is unchanged.
 - "Added ✓" matching (`buildSubscribedShowIndex`, add.tsx) and offline directory results
   (`directorySearch.ts`) use only subscribed shows.
 
@@ -110,7 +110,9 @@ want to 'add' which is a full subscription."
 
 - New store action `saveHiddenEpisode(parsed: { podcast, episode })`:
   - If the show's row exists (subscribed or hidden), make sure this episode's row exists (insert
-    it if missing) and return its id.
+    it if missing) and return its id. On a hidden show a live preview updates feed metadata,
+    including removal or replacement of payment recipients. A saved offline copy cannot replace them.
+  - A Download tap keeps its original intent through the save. Only a Cancel tap cancels a transfer.
   - Otherwise insert the podcast with `notSubscribed: true` (no tombstone, no sync delta, no
     initial downloads, no Pear push, no backup) and insert only this episode.
   - Save directory evidence without erasing a verified id when a later result lacks it. Wait
@@ -128,11 +130,12 @@ Add a promotion branch for a hidden row. First fetch the feed, as Add does today
 succeeds: patch `not_subscribed = 0`, set `subscribedAt = now`, record the `add` delta (unless
 `suppressSyncDelta`), clear the tombstone, store the full episode list, run
 `startInitialSubscribeDownloads`, push to Pear and cloud backup.
-Commit the podcast, episodes, membership, delta, tombstones and affected manual playlist
-revisions together before updating the store. Keep the listener's settings, revision and
+First Add and promotion commit the podcast, episodes, membership, delta, removal history and
+affected manual and smart playlist revisions together before updating the store. Keep the listener's settings, revision and
 download state. Use payment recipients from a directory result only for its exact feed URL.
-An offline cloud restore keeps the original subscription and settings pending until another
-Restore or Add succeeds. Count these separately and keep the original records in later backups.
+An offline cloud or JSON restore keeps the original subscription and settings pending until another
+Restore or Add succeeds. Count them separately. Carry the original subscription in cloud backups
+once per feed. Pending state for a hidden episode stays on this device.
 Every Add path goes through `subscribeToFeed`, so all of these promote: Add tab, preview, Pear
 remote subscribe (`applyMergedSubscriptions`), gPodder remote add (`applyGPodderRemoteAdds` must
 not skip a hidden row), OPML import (`existingUrls` must not count hidden rows), cloud and JSON
@@ -144,10 +147,12 @@ The full list of places is in the recon below. In short:
 
 - **Lists and counts:** Podcasts tab, More tab counts, stats show count, settings pickers
   (global, notes, archive, shortcuts), playlist show picker, Top Shows, Storage by Podcast
-  and every CarPlay payload including Now Playing and Up Next. Listening and storage totals
-  still include individual episodes.
+  and every CarPlay payload including Now Playing and Up Next. Listening totals follow the
+  visible stats rows, including formerly subscribed shows. Storage still counts files on disk.
+  Hidden content alone leaves the first-launch destination at Podcasts.
 - **Playlists, badge and Unplayed.** Exclude hidden episodes even when downloaded or touched.
-  Filter before sorting and limiting playlists. Keep the local manual membership until Add.
+  Filter before sorting and limiting playlists. Mark Played still works. Count and move only
+  visible entries. An import can fill a smart playlist slot before download eligibility is checked.
 - **Refresh:** background, due, cold, refresh-all and artwork refresh skip hidden shows. A forced
   `refreshPodcast` on a hidden show (notes, the episode page) updates the podcast row and the
   already-saved episodes only: it inserts no new episodes, sends no notification and starts no
@@ -200,9 +205,10 @@ by episode and audio fingerprint and do not keep a show.
   so the preview shows its saved episodes and Add promotes it (no second show).
 - **Played state after cleanup (my call):** not kept. Once cleanup removes a hidden show, a later
   Add starts with that episode unplayed. No separate history.
-- **Hidden episodes in a synced manual playlist (my call):** hidden episodes are device-local. A
-  newer remote edit of the same playlist may drop them on this device. Promotion advances
-  the revision of each affected list so an unchanged peer cannot erase the newly visible ids.
+- **Hidden references in synced playlists (round 3).** Pear replaces entire playlists. Withhold a
+  manual list or smart scope containing hidden references until those references become shareable
+  or are removed. A filtered replacement could delete a peer’s valid entries. Keep local references
+  when applying a newer peer edit. Add advances the affected revisions. Backups omit hidden ids.
 
 - **Offline or failed preview (Claude's call, 2026-12-21).** For a hidden show, use the stored
   Podcast for the header and show its saved episodes below the message and Retry. This also

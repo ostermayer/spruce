@@ -3753,6 +3753,18 @@ describe('Hidden show exclusions', () => {
     const rows = [eps[0], { ...eps[1], pubDate: eps[0].pubDate + 1 }];
     assert.deepEqual(selectSmartPlaylistAutoDownloadIds([pl], rows, { [normal.id]: normal, hidden }), [normal.id]);
   });
+  it('a visible import occupying the smart playlist limit does not admit an extra download', () => {
+    const pl: Playlist = {
+      id: 'auto', name: 'All', icon: 'list', isSmart: true, sortOrder: 'newest_first', continuousPlay: true,
+      rules: { ...DEFAULT_SMART_RULES, playStatus: 'any', maxEpisodes: 1, autoDownloadMatching: true },
+      manualEpisodeIds: [], displayOrder: 0, createdAt: 1, updatedAt: 1,
+    };
+    const imported = { ...normal, id: 'import', isImportedMedia: true };
+    const rows = [eps[0], { ...eps[0], id: 'import', podcastId: 'import', pubDate: eps[0].pubDate + 1 }];
+    const pods = { [normal.id]: normal, import: imported };
+    assert.equal(evaluatePlaylist(pl, rows, pods)[0].id, 'import');
+    assert.deepEqual(selectSmartPlaylistAutoDownloadIds([pl], rows, pods), []);
+  });
   it('omits hidden rows before manual and smart playlist sorting and limits', () => {
     const pl: Playlist = {
       id: 'list', name: 'List', icon: 'list', isSmart: false, sortOrder: 'manual', continuousPlay: true,

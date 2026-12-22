@@ -405,8 +405,10 @@ export function isReusedFeedAddressError(error: unknown): error is ReusedFeedAdd
 }
 
 /** The restore summary's note on shows skipped by `isReusedFeedAddress`; empty when none. */
-export function skippedRestoreShowsNote(skipped: number): string {
-  if (skipped <= 0) return '';
+export function skippedRestoreShowsNote(skipped: number, deferred = 0): string {
+  const retry = deferred ? ' Waiting to restore ' + deferred +
+    ' show(s). Try Restore again when online, or add the shows from their previews.' : '';
+  if (skipped <= 0) return retry;
   const shows = skipped === 1 ? '1 show was' : `${skipped} shows were`;
-  return ` ${shows} skipped: another show in your library used its feed address before it moved.`;
+  return ` ${shows} skipped: another show in your library used its feed address before it moved.` + retry;
 }

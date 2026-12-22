@@ -304,9 +304,7 @@ export default function CloudBackupScreen() {
                         Alert.alert(
                           'Backup Restored',
                           `Restored ${res.podcastsRestored} podcast(s), ${res.playlistsRestored} playlist(s), and ${res.episodeStatesApplied} episode state(s).` +
-                            skippedRestoreShowsNote(res.podcastsSkipped) +
-                            (res.podcastsDeferred ? ' Waiting to restore ' + res.podcastsDeferred +
-                              ' show(s). Try Restore again when online, or add the shows from their previews.' : '')
+                            skippedRestoreShowsNote(res.podcastsSkipped, res.podcastsDeferred)
                         );
                       } catch (err) {
                         Alert.alert(

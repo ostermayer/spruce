@@ -1,3 +1,4 @@
+import { DEFAULT_SMART_RULES } from '../playlists/smartPlaylistEngine';
 import { promotionPlaylistRevisions } from '../library/hiddenShows';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -7,6 +8,7 @@ import * as fs from 'node:fs';
 import { createRequire } from 'node:module';
 import * as path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { expoSqliteOver, type SqlParam } from './sqliteFixture';
 import * as vm from 'node:vm';
 import ts from 'typescript';
 
@@ -629,15 +631,8 @@ describe('Pear apply (E03, E04, E05, E11, E13)', () => {
       'utf8'
     );
     const work = storeSrc.slice(storeSrc.indexOf('const work = (async () => {'));
-    const insert = work.indexOf(
-      'await PineDatabase.upsertPodcast({ ...podcast, awaitingFirstEpisodes: true });'
-    );
-    // A row left by a failed subscribe keeps its times on upsert, so the time is written.
-    const patch = work.indexOf('await PineDatabase.patchPodcastPeerSubscribedAt(podcast.id, podcast.peerSubscribedAt);');
-    const episodeWrite = work.indexOf(
-      'await PineDatabase.upsertEpisodesBatch(episodes, { firstStoreOf: podcast.id });'
-    );
-    assert.ok(patch > insert && patch < episodeWrite);
+    const insert = work.indexOf('await PineDatabase.commitSubscription(');
+    assert.ok(insert > work.indexOf('podcast.peerSubscribedAt = restoredMembership'));
     // A Pear unsubscribe compares the live membership with no await before the removal.
     const unsub = storeSrc.slice(storeSrc.indexOf('unsubscribeFromPodcast: async'));
     const guard = unsub.indexOf('membershipSubscribedAt(podcast) > remoteDeletedAt');
@@ -930,15 +925,8 @@ describe('gPodder apply and payload (E07-E10, E12, E15, E21, E23)', () => {
       path.resolve(__dirname, '../../..', 'src/store/usePineStore.ts'),
       'utf8'
     );
-    // The interrupted subscribe: the row is written marked, and its episode write clears it.
-    const work = storeSrc.slice(storeSrc.indexOf('const work = (async () => {'));
-    const markedInsert = work.indexOf(
-      'await PineDatabase.upsertPodcast({ ...podcast, awaitingFirstEpisodes: true });'
-    );
-    const episodeWrite = work.indexOf(
-      'await PineDatabase.upsertEpisodesBatch(episodes, { firstStoreOf: podcast.id });'
-    );
-    assert.ok(markedInsert !== -1 && episodeWrite > markedInsert);
+    // A live Add has a single transaction even for an empty response.
+    assert.ok(storeSrc.includes('await PineDatabase.commitSubscription('));
     // The offline restore: both fallback rows are marked.
     assert.equal(storeSrc.split('              awaitingFirstEpisodes: true,\n            };').length - 1, 1);
     assert.equal(storeSrc.split('                    awaitingFirstEpisodes: true,\n                  };').length - 1, 1);
@@ -2388,42 +2376,6 @@ describe('Battery audit: SQLite WAL, refresh diff-skip, log batch prune & kv met
   });
 });
 
-type SqlParam = string | number | null;
-
-interface ExpoSqliteDbStub {
-  execAsync: (sql: string) => Promise<void>;
-  runAsync: (sql: string, params?: SqlParam[]) => Promise<{ changes: number }>;
-  getFirstAsync: (sql: string, params?: SqlParam[]) => Promise<unknown>;
-  getAllAsync: (sql: string, params?: SqlParam[]) => Promise<unknown[]>;
-  withExclusiveTransactionAsync: (fn: (txn: ExpoSqliteDbStub) => Promise<void>) => Promise<void>;
-}
-
-/** expo-sqlite's async calls over node:sqlite: enough to run PineDatabase in Node. */
-function expoSqliteOver(sqlite: DatabaseSync): ExpoSqliteDbStub {
-  const db: ExpoSqliteDbStub = {
-    execAsync: async (sql: string) => {
-      sqlite.exec(sql);
-    },
-    runAsync: async (sql: string, params: SqlParam[] = []) => ({
-      changes: Number(sqlite.prepare(sql).run(...params).changes),
-    }),
-    getFirstAsync: async (sql: string, params: SqlParam[] = []) =>
-      sqlite.prepare(sql).get(...params) ?? null,
-    getAllAsync: async (sql: string, params: SqlParam[] = []) => sqlite.prepare(sql).all(...params),
-    withExclusiveTransactionAsync: async (fn) => {
-      sqlite.exec('BEGIN');
-      try {
-        await fn(db);
-        sqlite.exec('COMMIT');
-      } catch (err) {
-        sqlite.exec('ROLLBACK');
-        throw err;
-      }
-    },
-  };
-  return db;
-}
-
 interface PineDatabaseUnderTest {
   loadAll: () => Promise<{ podcasts: Podcast[]; episodes: Episode[] }>;
   upsertPodcast: (p: Podcast) => Promise<void>;
@@ -2438,7 +2390,7 @@ interface PineDatabaseUnderTest {
   ) => Promise<void>;
   updateEpisodeUserStatesBatch: (eps: Episode[]) => Promise<void>;
   markEpisodeListenerTouched: (id: string, at: number) => Promise<void>;
-  promoteHiddenPodcast: (params: object) => Promise<void>;
+  commitSubscription: (params: object) => Promise<void>;
   upsertPlaylist: (playlist: Playlist) => Promise<void>;
   patchPodcastPeerSubscribedAt: (id: string, at: number) => Promise<void>;
   loadGPodderPendingAdds: (identity: string) => Promise<unknown[]>;
@@ -4046,7 +3998,7 @@ describe('Store wiring: moved shows and saved show identities', () => {
     const after = work.indexOf('const movedShowFeedUrl = await movedShowHoldingId(podcast.id, podcast.feedUrl);');
     assert.ok(after > fetch, 'checked again: a refresh can move a show while the request runs');
     assert.ok(work.indexOf('if (movedShowFeedUrl) throw reusedFeedAddressError(movedShowFeedUrl, podcast.id);') > after);
-    for (const write of ['SecureSecrets.setPodcastPassword(podcast.id', 'PineDatabase.upsertPodcast({ ...podcast', 'PineDatabase.promoteHiddenPodcast(']) {
+    for (const write of ['SecureSecrets.setPodcastPassword(podcast.id', 'PineDatabase.commitSubscription(']) {
       assert.ok(work.indexOf(write) > after, `${write} comes after the check`);
     }
     assert.ok(!work.includes('existingPodcastId'), 'a new subscription keeps the derived id');
@@ -4133,7 +4085,7 @@ describe('Hidden show storage', () => {
       await db.upsertEpisode(saved);
       await db.upsertPlaylist(makePlaylist({ manualEpisodeIds: [saved.id], updatedAt: T0 }));
       sqlite.exec("CREATE TRIGGER reject_delta BEFORE INSERT ON subscription_deltas BEGIN SELECT RAISE(ABORT,'delta failed'); END");
-      const promote = async () => db.promoteHiddenPodcast({
+      const promote = async () => db.commitSubscription({ promoting: true,
         podcast: makePodcast({ title: 'Live' }),
         episodes: [makeEpisode({ mediaUrl: 'https://cdn.example.com/new' }), makeEpisode({ id: 'two', guid: 'two' })],
         delta: { feedUrl: FEED, op: 'add', timestamp: T0 }, tombstones: { unsubscribedFeeds: {}, deletedPlaylists: {} },
@@ -4154,6 +4106,25 @@ describe('Hidden show storage', () => {
     } finally { sqlite.close(); }
   });
 
+  it('promotion keeps the downloaded size and a later settings patch keeps the new login', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    try {
+      const db = openPineDatabase(sqlite);
+      await db.upsertPodcast(makePodcast({ notSubscribed: true }));
+      await db.upsertEpisode(makeEpisode({ downloadStatus: 'downloaded', fileSizeBytes: 12000, localFileUri: 'file:///one' }));
+      const podcast = makePodcast();
+      podcast.settings.username = 'listener';
+      await db.commitSubscription({ promoting: true, podcast, episodes: [makeEpisode({ fileSizeBytes: 0 })], delta: null,
+        tombstones: { unsubscribedFeeds: {}, deletedPlaylists: {} }, playlistRevisions: new Map() });
+      assert.equal((await db.loadAll()).episodes[0].fileSizeBytes, 12000);
+      const patcher = db as unknown as { patchPodcastSettings(id: string, patch: object, at: number): Promise<void> };
+      await patcher.patchPodcastSettings(podcast.id, { playbackSpeed: 1.75 }, T0);
+      const [show] = (await db.loadAll()).podcasts;
+      assert.equal(show.settings.username, 'listener');
+      assert.equal(show.settings.playbackSpeed, 1.75);
+    } finally { sqlite.close(); }
+  });
+
   it('promotes once and a stale upsert cannot hide the show again', async () => {
     const sqlite = new DatabaseSync(':memory:');
     try {
@@ -4161,7 +4132,7 @@ describe('Hidden show storage', () => {
       const hidden = makePodcast({ notSubscribed: true });
       await db.upsertPodcast(hidden);
       assert.equal((await db.loadAll()).podcasts[0].notSubscribed, true);
-      await db.promoteHiddenPodcast({
+      await db.commitSubscription({ promoting: true,
         podcast: makePodcast({ subscribedAt: T0 + 1 }), episodes: [], delta: null,
         tombstones: { unsubscribedFeeds: {}, deletedPlaylists: {} }, playlistRevisions: new Map(),
       });
@@ -4198,17 +4169,48 @@ describe('Hidden show sync', () => {
     makeEpisode({ id: 'local', podcastId: hidden.id, guid: 'local', isPlayed: true })];
   const playlists = [makePlaylist({ manualEpisodeIds: ['ep_1', 'local'] })];
 
+  it('pending hidden states stay local in both backup formats and deferred subscriptions never duplicate live ones', () => {
+    const waiting = { podcastFeedUrl: hidden.feedUrl, guid: 'waiting', title: 'Private',
+      positionMs: 100, durationMs: 200, isPlayed: false, isStarred: true, bookmarks: [], updatedAt: T0 };
+    const pending = [waiting, { ...waiting, guid: 'allowed', podcastFeedUrl: 'https://other.example/rss' }];
+    const json = parsePineBackup(serializePineBackup(DEFAULT_GLOBAL_SETTINGS, podcasts, episodes, [], pending));
+    const cloud = buildCloudBackupSnapshot({
+      deviceId: 'd', settings: DEFAULT_GLOBAL_SETTINGS, podcasts, episodes, playlists,
+      pendingEpisodeStates: pending, deferredSubscriptions: [{ ...podcasts[0], title: 'stale' }],
+    });
+    assert.deepEqual(cloud.episodeStates?.map(s => s.guid), ['g1', 'allowed']);
+    assert.deepEqual(json.episodeStates.map(s => s.guid), ['g1', 'allowed']);
+    assert.deepEqual(cloud.podcasts?.map(p => p.title), [podcasts[0].title]);
+  });
+
+  for (const smart of [false, true]) {
+    it('a filtered Pear playlist cannot delete a subscribed peer’s entry, smart ' + smart, () => {
+      const list = smart ? makePlaylist({ isSmart: true, rules: { ...DEFAULT_SMART_RULES, podcastIds: [hidden.id] } })
+        : playlists[0];
+      const remote = snapshot('peer', { podcasts: [podcasts[0], { ...hidden, notSubscribed: false }],
+        episodes, playlists: [list] });
+      const local = snapshot('here', { podcasts, episodes, playlists: [{ ...list, updatedAt: T0 + 1 }] });
+      assert.deepEqual(mergePearSnapshots(remote, local).playlistsToUpsert, []);
+      assert.ok(!JSON.stringify(local.playlists).includes(smart ? hidden.id : 'local'));
+    });
+  }
+
+  it('promotion advances a smart scope revision as well as manual membership', () => {
+    const smart = makePlaylist({ isSmart: true, rules: { ...DEFAULT_SMART_RULES, podcastIds: [hidden.id] } });
+    assert.equal(promotionPlaylistRevisions([smart], [episodes[1]], T0).get(smart.id), T0 + 1);
+  });
+
   it('omits the subscription, state and manual episode ID from Pear', () => {
     const snap = snapshot('here', { podcasts, episodes, playlists });
     assert.equal(Object.keys(snap.subscriptions).length, 1);
     assert.deepEqual(Object.values(snap.episodes).map(s => s.guid), ['g1']);
-    assert.deepEqual(snap.playlists.pl_1.playlist?.manualEpisodeIds, ['ep_1']);
+    assert.equal(snap.playlists.pl_1, undefined);
   });
 
   it('a peer with the unchanged local-only playlist cannot erase the newly shareable entry', () => {
     const list = makePlaylist({ manualEpisodeIds: ['local'] });
     const remote = snapshot('peer', { podcasts, episodes, playlists: [list] });
-    assert.deepEqual(remote.playlists[list.id].playlist?.manualEpisodeIds, []);
+    assert.equal(remote.playlists[list.id], undefined);
     const revision = promotionPlaylistRevisions([list], [episodes[1]], T0).get(list.id)!;
     const local = snapshot('here', { podcasts: [podcasts[0], { ...hidden, notSubscribed: false }],
       episodes, playlists: [{ ...list, updatedAt: revision }] });

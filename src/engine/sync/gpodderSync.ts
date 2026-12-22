@@ -12,7 +12,7 @@
  *  - Strict schema validation on backup restore before any mutation occurs
  */
 
-import { shareablePlaylists, syncsAsSubscription } from '../library/hiddenShows';
+import { shareablePendingStates, shareablePlaylists, syncsAsSubscription } from '../library/hiddenShows';
 import {
   Episode,
   GlobalSettings,
@@ -760,7 +760,7 @@ export function serializePineBackup(
     .filter((s) => Boolean(s.podcastFeedUrl));
   const liveKeys = new Set(episodeStates.map((st) => `${st.podcastFeedUrl}::${st.guid}`));
   // States still waiting for their episode (or show) to appear must survive a re-export.
-  for (const pending of pendingStates) {
+  for (const pending of shareablePendingStates(pendingStates, podcasts)) {
     const feedUrl = normalizeFeedUrl(pending.podcastFeedUrl);
     if (isImportedMediaFeedUrl(feedUrl) || liveKeys.has(`${feedUrl}::${pending.guid}`)) continue;
     episodeStates.push({ ...pending, podcastFeedUrl: feedUrl });

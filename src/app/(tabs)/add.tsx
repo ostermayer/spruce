@@ -16,7 +16,7 @@ import {
 } from 'react-native';
 import { Text, TextInput } from '../../components/ScaledText';
 import { useContentAppFactor } from '../../theme/textSizeContext';
-import { router, useNavigation } from 'expo-router';
+import { router, useFocusEffect, useNavigation } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import * as DocumentPicker from 'expo-document-picker';
 import { usePineStore } from '../../store/usePineStore';
@@ -416,15 +416,31 @@ export default function AddTabScreen() {
     []
   );
 
+  const openingPreview = useRef(false);
+  useFocusEffect(useCallback(() => {
+    openingPreview.current = false;
+  }, []));
+
   const openPreview = async (item: IdentifiedDirectoryPodcast) => {
     Keyboard.dismiss();
-    const target = await resolvePreviewTarget(item, usePineStore.getState);
-    if (target.kind === 'podcast') {
-      router.push(`/podcast/${encodeURIComponent(target.id)}`);
-      return;
+    if (openingPreview.current) return;
+    openingPreview.current = true;
+    try {
+      const target = await resolvePreviewTarget(item, usePineStore.getState);
+      if (!navigation.isFocused()) {
+        openingPreview.current = false;
+        return;
+      }
+      if (target.kind === 'podcast') {
+        router.push(`/podcast/${encodeURIComponent(target.id)}`);
+        return;
+      }
+      setPreviewHandoff(item, target.feedUrl);
+      router.push(previewRoute(target.feedUrl));
+    } catch {
+      openingPreview.current = false;
+      Alert.alert('Could not open show', 'Please try again.');
     }
-    setPreviewHandoff(item, target.feedUrl);
-    router.push(previewRoute(target.feedUrl));
   };
 
   const handleSubscribeManual = async () => {
@@ -624,8 +640,8 @@ export default function AddTabScreen() {
                 item={item}
                 subscribed={findSubscribedPodcastId(item, subscribedShowIndex) !== undefined}
                 busy={inFlightShows.some((active) => directoryRowsMatchShow(active, item))}
-                onPreview={() => openPreview(item)}
-                onSubscribe={() => handleSubscribeDirectory(item)}
+                onPreview={openPreview}
+                onSubscribe={handleSubscribeDirectory}
                 theme={theme}
               />
             </>
@@ -1168,8 +1184,8 @@ function DirectoryRow({
   item: IdentifiedDirectoryPodcast;
   subscribed: boolean;
   busy: boolean;
-  onPreview: () => void;
-  onSubscribe: () => void;
+  onPreview: (item: IdentifiedDirectoryPodcast) => void;
+  onSubscribe: (item: IdentifiedDirectoryPodcast) => void;
   theme: PineTheme;
 }) {
   return (
@@ -1181,7 +1197,7 @@ function DirectoryRow({
     >
       <TouchableOpacity
         activeOpacity={0.7}
-        onPress={onPreview}
+        onPress={() => onPreview(item)}
         accessibilityRole="button"
         accessibilityLabel={directoryRowLabel(item.title, item.author, item.hasVideo)}
         accessibilityHint={subscribed ? 'Opens the show' : 'Opens a preview'}
@@ -1198,7 +1214,7 @@ function DirectoryRow({
         <DirectoryRowText item={item} theme={theme} />
       </TouchableOpacity>
       <TouchableOpacity
-        onPress={onSubscribe}
+        onPress={() => onSubscribe(item)}
         disabled={busy}
         accessibilityRole="button"
         accessibilityLabel={subscribeButtonLabel(item.title, subscribed)}

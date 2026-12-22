@@ -7,7 +7,7 @@
  * Zero native/Expo imports so this module compiles and tests cleanly in Node.
  */
 
-import { shareablePlaylists, syncsAsSubscription } from '../library/hiddenShows';
+import { shareablePendingStates, shareablePlaylists, syncsAsSubscription } from '../library/hiddenShows';
 import {
   CloudBackupCategory,
   CloudBackupConfig,
@@ -147,7 +147,8 @@ export function buildCloudBackupSnapshot(params: {
   const sanitizedPodcasts: Podcast[] | undefined = cfg.podcasts.enabled
     // Only carry the original backup record. It must never make the local episode or
     // playlist membership shareable, so it stays out of the live feed index above.
-    ? [...params.podcasts, ...(params.deferredSubscriptions ?? [])].filter(syncsAsSubscription).map(backupPodcastRecord)
+    ? Array.from(new Map([...(params.deferredSubscriptions ?? []), ...params.podcasts]
+        .filter(syncsAsSubscription).map(p => [normalizeFeedUrl(p.feedUrl), p])).values()).map(backupPodcastRecord)
     : undefined;
 
   const liveEpisodeStates: CloudBackupEpisodeState[] | undefined = cfg.episodes.enabled
@@ -167,7 +168,7 @@ export function buildCloudBackupSnapshot(params: {
         }))
     : undefined;
   const episodeStates = liveEpisodeStates
-    ? withPendingStates(liveEpisodeStates, params.pendingEpisodeStates ?? [])
+    ? withPendingStates(liveEpisodeStates, shareablePendingStates(params.pendingEpisodeStates ?? [], params.podcasts))
     : undefined;
 
   const playlists: Playlist[] | undefined = cfg.playlists.enabled

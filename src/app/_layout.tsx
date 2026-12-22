@@ -26,6 +26,7 @@ import { screenStatusBarOptions } from '../theme/screenStatusBar';
 import { renderDetailScreenLayout } from '../components/DetailMiniPlayer';
 import { safeDecodeParam } from '../engine/utils/formatters';
 import { countsAsUnplayed, getBacklogIndex } from '../engine/library/backlog';
+import { hasVisibleLibraryContent } from '../engine/library/hiddenShows';
 import { skippedRestoreShowsNote } from '../engine/library/libraryEdits';
 import {
   deleteLocalMediaFile,
@@ -429,7 +430,7 @@ export default function RootLayout() {
           playlists: state.playlists,
           playback: state.playback,
           episodes: state.episodes,
-          hasLibraryContent: state.podcasts.length > 0 || state.episodes.length > 0,
+          hasLibraryContent: hasVisibleLibraryContent(state.podcasts, state.episodes),
         });
 
         router.replace(launch.baseTab);
@@ -557,7 +558,7 @@ export default function RootLayout() {
                 Alert.alert(
                   'Backup Restored',
                   `Restored ${res.podcastsRestored} podcast(s) and ${res.playlistsRestored} playlist(s).` +
-                    skippedRestoreShowsNote(res.podcastsSkipped)
+                    skippedRestoreShowsNote(res.podcastsSkipped, res.podcastsDeferred)
                 );
               } catch (err) {
                 Alert.alert(

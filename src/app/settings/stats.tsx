@@ -1,4 +1,4 @@
-import { subscribedShows } from '../../engine/library/hiddenShows';
+import { subscribedShows, visibleListeningStats } from '../../engine/library/hiddenShows';
 import React, { useMemo } from 'react';
 import { ScrollView, StyleSheet, View } from 'react-native';
 import { Text } from '../../components/ScaledText';
@@ -36,23 +36,10 @@ export default function ListeningStatsScreen() {
 
   const podcastsById = useMemo(() => selectPodcastsById(podcasts), [podcasts]);
 
-  const summary = useMemo(() => {
-    const entries = Object.values(stats);
-    const totalSeconds = entries.reduce((sum, e) => sum + e.totalListenedSeconds, 0);
-    const totalCompleted = entries.reduce((sum, e) => sum + e.episodesCompleted, 0);
-    const playedEpisodes = episodes.filter((e) => e.isPlayed).length;
-    const sorted = [...entries]
-      .filter((e) => podcastsById[e.podcastId] && (e.totalListenedSeconds > 0 || e.episodesCompleted > 0))
-      .sort((a, b) => b.totalListenedSeconds - a.totalListenedSeconds);
-    const maxSec = sorted[0]?.totalListenedSeconds || 1;
-
-    return {
-      totalSeconds,
-      totalCompleted: Math.max(totalCompleted, playedEpisodes),
-      sorted,
-      maxSec,
-    };
-  }, [stats, episodes, podcastsById]);
+  const summary = useMemo(
+    () => visibleListeningStats(stats, episodes, allPodcasts),
+    [stats, episodes, allPodcasts]
+  );
 
   return (
     <ScrollView

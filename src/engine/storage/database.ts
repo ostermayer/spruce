@@ -980,7 +980,8 @@ async function writeRefreshedEpisodes(
       continue;
     }
     toWrite.push({
-      ep,
+      ep: keepIds?.has(ep.id) && existing?.download_status === 'downloaded'
+        ? { ...ep, fileSizeBytes: existing.file_size_bytes } : ep,
       chaptersJson,
       valueJson,
       keptDownload: keepIds?.has(ep.id) ? (existing ?? null) : null,
@@ -2054,8 +2055,24 @@ export const PineDatabase = {
     });
   },
 
-  /** Publish the whole Add or leave the saved preview exactly as it was. */
-  async promoteHiddenPodcast(params: {
+  /** A settings edit can land just after Add. Read the login and other settings
+   * from the serialized row, and never write the old feed metadata back. */
+  async patchPodcastSettings(id: string, patch: Partial<Podcast['settings']>, revision: number) {
+    await runSerialized(async () => {
+      const db = await getDb();
+      const row = await db.getFirstAsync<{ settings_json: string }>(
+        'SELECT settings_json FROM podcasts WHERE id = ?', [id]
+      );
+      if (!row) return;
+      const settings = { ...JSON.parse(row.settings_json), ...patch };
+      await db.runAsync('UPDATE podcasts SET settings_json = ?, updated_at = ? WHERE id = ?',
+        [JSON.stringify(settings), revision, id]);
+    });
+  },
+
+  /** First Add and promotion publish the same all-or-nothing subscription. */
+  async commitSubscription(params: {
+    promoting: boolean;
     podcast: Podcast;
     episodes: Episode[];
     delta: PendingSubscriptionDelta | null;
@@ -2070,7 +2087,12 @@ export const PineDatabase = {
           'UPDATE podcasts SET not_subscribed = 0, subscribed_at = ?, peer_subscribed_at = ?, awaiting_first_episodes = 0 WHERE id = ? AND feed_url = ? AND not_subscribed = 1',
           [Math.round(podcast.subscribedAt), podcast.peerSubscribedAt ?? 0, podcast.id, podcast.feedUrl]
         );
-        if (!changed.changes) throw new Error('The saved show changed. Please try again.');
+        // A failed cleanup may have left a matching hidden row on disk only.
+        // A real promotion must still find precisely the row it started with.
+        if (!changed.changes && (params.promoting ||
+            await txn.getFirstAsync('SELECT id FROM podcasts WHERE id = ?', [podcast.id]))) {
+          throw new Error('The saved show changed. Please try again.');
+        }
         await upsertPodcastIn(txn, podcast);
         await writeRefreshedEpisodes(txn, episodes, new Set(episodes.map(e => e.id)), undefined, true);
         if (delta) await recordSubscriptionDeltaIn(txn, delta);

@@ -261,7 +261,7 @@ export function buildLocalPearSnapshot(params: {
       updatedAt: deletedAt,
     };
   }
-  for (const pl of shareablePlaylists(params.playlists, params.podcasts, params.episodes)) {
+  for (const pl of shareablePlaylists(params.playlists, params.podcasts, params.episodes, 'pear')) {
     const existing = playlists[pl.id];
     const updatedAt = pl.updatedAt ?? 0;
     if (!existing || updatedAt >= existing.updatedAt) {

@@ -182,14 +182,13 @@ export function selectSmartPlaylistAutoDownloadIds(
   nowMs = Date.now()
 ): string[] {
   const selected = new Set<string>();
-  const eligible = allEpisodes.filter(ep => {
-    const pod = podcastsById[ep.podcastId];
-    return pod && syncsAsSubscription(pod);
-  });
+  // Apply the same order and limit as the playlist screen before choosing downloads.
   for (const pl of playlists) {
     if (!pl.isSmart || !pl.rules?.autoDownloadMatching) continue;
-    const matched = evaluatePlaylist(pl, eligible, podcastsById, nowMs);
+    const matched = evaluatePlaylist(pl, allEpisodes, podcastsById, nowMs);
     for (const ep of matched) {
+      const pod = podcastsById[ep.podcastId];
+      if (!pod || !syncsAsSubscription(pod)) continue;
       if (!ep.isPlayed && ep.downloadStatus === 'not_downloaded') {
         selected.add(ep.id);
       }
