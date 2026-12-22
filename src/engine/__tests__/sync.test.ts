@@ -2400,7 +2400,7 @@ interface PineDatabaseUnderTest {
   upsertEpisodesBatch: (eps: Episode[], options?: { firstStoreOf?: string }) => Promise<void>;
   upsertRefreshedEpisodesBatch: (
     eps: Episode[],
-    options?: { firstStoreOf?: string; keepDownloadStateIds?: ReadonlySet<string> }
+    options?: { firstStoreOf?: string; keepDownloadStateIds?: ReadonlySet<string>; playingEpisodeId?: string }
   ) => Promise<void>;
   updateEpisodeUserStatesBatch: (eps: Episode[]) => Promise<void>;
   markEpisodeListenerTouched: (id: string, at: number) => Promise<void>;
@@ -3400,6 +3400,44 @@ describe('Schema v6–v11: queue touch, peer subscribe time, content links, cold
       assert.deepEqual((await db.loadAll()).episodes[0].chapters, []);
     } finally { sqlite.close(); }
   });
+
+  it('chapter cutoff keeps a longer playing duration in SQLite before the next position write', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    try {
+      const db = openPineDatabase(sqlite);
+      await db.upsertPodcast(makePodcast());
+      const old = makeEpisode({ durationMs: 300000 });
+      await db.upsertEpisode(old);
+      await db.upsertRefreshedEpisodesBatch([{ ...old, durationMs: 3600000 }], { playingEpisodeId: old.id });
+      assert.equal((await db.loadAll()).episodes[0].durationMs, 3600000);
+    } finally { sqlite.close(); }
+  });
+
+  for (const single of [true, false]) {
+    it('chapter cutoff keeps the source paired with the list on ' + (single ? 'single' : 'batch') + ' conflict', async () => {
+      const sqlite = new DatabaseSync(':memory:');
+      try {
+        const db = openPineDatabase(sqlite);
+        await db.upsertPodcast(makePodcast());
+        const save = (ep: Episode) => single ? db.upsertEpisode(ep) : db.upsertEpisodesBatch([ep]);
+        const source = async () => (await db.loadAll()).episodes[0].chaptersSource;
+        await save(makeEpisode());
+        const ep = makeEpisode({ chapters: [{ id: 'id3:chp', title: 'First', startMs: 0 }],
+          chaptersSource: { kind: 'file', uri: 'file:///chapter.mp3', sizeBytes: 42, partial: true } });
+        await save(ep);
+        assert.deepEqual(await source(), ep.chaptersSource);
+        await save({ ...ep, chaptersSource: undefined });
+        assert.deepEqual(await source(), ep.chaptersSource);
+        const fresh = { ...ep, chaptersSource: { kind: 'json' as const, needsRefresh: true as const } };
+        await save(fresh);
+        assert.deepEqual(await source(), fresh.chaptersSource);
+        await save(makeEpisode());
+        assert.deepEqual(await source(), fresh.chaptersSource);
+        await save(makeEpisode({ chapters: [{ id: 'note_1', title: 'Feed', startMs: 0 }] }));
+        assert.equal(await source(), undefined);
+      } finally { sqlite.close(); }
+    });
+  }
 
   it('keeps the chapter source on the first full insert and across an empty refresh', async () => {
     const sqlite = new DatabaseSync(':memory:');

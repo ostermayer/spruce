@@ -3470,6 +3470,52 @@ describe('1.0.3 review: Smart Skip trusts only the measured length of the file p
     return { ...r, refresh };
   }
 
+  it('chapter cutoff uses a playing duration before the episode list catches up', async () => {
+    const r = await streaming(() => ({}), { durationMs: 300000 });
+    const podcast = { ...podcastFixture('show'), artworkUrl: 'https://example.org/art',
+      settings: { ...DEFAULT_PODCAST_SETTINGS, hasPassword: true, username: 'user' } };
+    const item = episodeFixture(EP, { durationMs: 300000, description: '00:00 Intro\n10:00 Interview' });
+    r.store.setState({ podcasts: [podcast], episodes: [item] });
+    r.tick(2300, 3600000);
+    assert.equal((r.store.getState().episodes as Episode[])[0].durationMs, 300000);
+    r.parser.fetchAndParseFeed = async () => ({ parsed: { podcast, episodes: [item] } });
+    r.database.upsertPodcast = async () => {};
+    let written: Episode[] = [];
+    r.database.upsertRefreshedEpisodesBatch = async (eps: Episode[]) => { written = eps; };
+    await (r.store.getState().refreshPodcast as (id: string, force: boolean) => Promise<unknown>)('show', true);
+    for (const ep of [written[0], (r.store.getState().episodes as Episode[])[0]]) {
+      assert.equal(ep.durationMs, 3600000);
+      assert.deepEqual(ep.chapters.map(c => c.title), ['Intro', 'Interview']);
+    }
+  });
+
+  it('chapter cutoff clears a withdrawn boundary only when explicitly seeking past it', async () => {
+    const r = await withdrawingChapters();
+    r.tick(45000, 3600000);
+    (r.store.getState().setSleepTimer as (mode: object) => void)({ type: 'end_of_chapter' });
+    await r.refresh();
+    await (r.store.getState().seekToMs as (ms: number) => Promise<void>)(75000);
+    r.tick(75200, 3600000);
+    assert.equal((r.store.getState().playback as { sleepTimer: { type: string } }).sleepTimer.type, 'end_of_chapter');
+    assert.ok(!r.calls.includes('pause'));
+  });
+
+  it('chapter cutoff a seek ending after a chapter update uses the new boundary', async () => {
+    const r = await withdrawingChapters();
+    r.tick(45000, 3600000);
+    (r.store.getState().setSleepTimer as (mode: object) => void)({ type: 'end_of_chapter' });
+    r.player.seekToMs = async () => {
+      const ep = (r.store.getState().episodes as Episode[])[0];
+      r.store.setState({ episodes: [{ ...ep, chapters: [{ id: 'a', startMs: 0 }, { id: 'b', startMs: 83000 }] }] });
+      return true;
+    };
+    await (r.store.getState().seekToMs as (ms: number) => Promise<void>)(50000);
+    r.tick(60200, 3600000);
+    assert.ok(!r.calls.includes('pause'));
+    r.tick(83200, 3600000);
+    assert.ok(r.calls.includes('pause'));
+  });
+
   it('chapter final – an armed timer follows a replacement list after withdrawal', async () => {
     const r = await withdrawingChapters();
     r.tick(45000, 3600000);

@@ -53,11 +53,14 @@ import { generateUid, normalizeFeedUrl } from '../utils/formatters';
 
 const DB_NAME = 'pine_podcasts.db';
 /**
- * Outside feed refresh, an empty list keeps the saved chapters. A write that replaces them
- * says nothing of where the new ones came from, so the old source goes with them.
+ * An empty list keeps both fields. A replacement carries its own source. An identical
+ * list can update its source without losing it on a metadata-only write.
  */
 const KEEP_CHAPTERS = `chapters_json = CASE WHEN excluded.chapters_json != '[]' THEN excluded.chapters_json ELSE episodes.chapters_json END,
-          chapters_source_json = CASE WHEN excluded.chapters_json IN ('[]', episodes.chapters_json) THEN episodes.chapters_source_json END,`;
+          chapters_source_json = CASE
+            WHEN excluded.chapters_json = '[]' THEN episodes.chapters_source_json
+            WHEN excluded.chapters_json = episodes.chapters_json THEN COALESCE(excluded.chapters_source_json, episodes.chapters_source_json)
+            ELSE excluded.chapters_source_json END,`;
 const SCHEMA_VERSION = 11;
 /** Ends a show's wait for its first episodes; runs in the write that stores them. */
 const CLEAR_AWAITING_FIRST_EPISODES =
@@ -955,7 +958,7 @@ async function recordSubscriptionDeltaIn(db: SQLite.SQLiteDatabase, delta: Pendi
 // A normal refresh compares before opening a transaction. Promotion already owns one.
 async function writeRefreshedEpisodes(
   db: SQLite.SQLiteDatabase, episodes: Episode[], keepIds: ReadonlySet<string> | undefined,
-  firstStoreOf?: string, inTransaction = false
+  firstStoreOf?: string, inTransaction = false, playingEpisodeId?: string
 ) {
   // Load existing feed-owned columns in one query per podcast so unchanged rows
   // skip SQLite writes (and WAL page dirties) completely.
@@ -981,7 +984,8 @@ async function writeRefreshedEpisodes(
     // will write, even when the only change is removal of the last inline chapter.
     const existing = existingById.get(ep.id);
     const duration = existing ? refreshedDuration({
-      mediaUrl: existing.media_url, mediaType: existing.media_type, durationMs: existing.duration_ms,
+      mediaUrl: existing.media_url, mediaType: existing.media_type,
+      durationMs: ep.id === playingEpisodeId ? Math.max(ep.durationMs, existing.duration_ms) : existing.duration_ms,
     }, ep) : ep.durationMs;
     const inline = inlineChaptersForRefresh(ep, duration);
     let chaptersJson = JSON.stringify(inline);
@@ -998,7 +1002,7 @@ async function writeRefreshedEpisodes(
       }
     }
     const valueJson = ep.valueBlock ? JSON.stringify(ep.valueBlock) : null;
-    if (existing && !hasRefreshedEpisodeMetadataChanged(existing, ep, chaptersJson, valueJson, sourceJson)) {
+    if (existing && duration === existing.duration_ms && !hasRefreshedEpisodeMetadataChanged(existing, ep, chaptersJson, valueJson, sourceJson)) {
       continue;
     }
     toWrite.push({
@@ -1036,11 +1040,7 @@ async function writeRefreshedEpisodes(
           description = excluded.description,
           description_html = excluded.description_html,
           pub_date = CASE WHEN excluded.pub_date > 0 THEN excluded.pub_date ELSE episodes.pub_date END,
-          duration_ms = CASE
-            WHEN episodes.duration_ms > 0 AND episodes.media_url = excluded.media_url AND episodes.media_type = excluded.media_type
-              THEN episodes.duration_ms
-            ELSE excluded.duration_ms
-          END,
+          duration_ms = excluded.duration_ms,
           media_url = excluded.media_url,
           media_type = excluded.media_type,
           mime_type = excluded.mime_type,
@@ -1567,7 +1567,7 @@ export const PineDatabase = {
    */
   async upsertRefreshedEpisodesBatch(
     episodes: Episode[],
-    options: { keepDownloadStateIds?: ReadonlySet<string>; firstStoreOf?: string } = {}
+    options: { keepDownloadStateIds?: ReadonlySet<string>; firstStoreOf?: string; playingEpisodeId?: string } = {}
   ): Promise<void> {
     const keepIds = options.keepDownloadStateIds;
     const firstStoreOf = options.firstStoreOf;
@@ -1576,7 +1576,7 @@ export const PineDatabase = {
     await runSerialized(async () => {
       const db = await getDb();
 
-      await writeRefreshedEpisodes(db, episodes, keepIds, firstStoreOf);
+      await writeRefreshedEpisodes(db, episodes, keepIds, firstStoreOf, false, options.playingEpisodeId);
     });
   },
 
