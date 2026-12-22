@@ -19,7 +19,10 @@ import {
   usePineTheme,
 } from '../../theme/theme';
 import { router } from 'expo-router';
+import { AppIconPreview } from '../../components/AppIconPreview';
 import { GroupedSection, SettingsRow } from '../../components/DowncastUI';
+import { useCurrentAppIcon } from '../../components/useAppIcon';
+import { formatIconChoiceLabel } from '../../engine/appIcons/catalog';
 import { useEffectiveFontScale, useTextSizes } from '../../theme/textSizeContext';
 import { LARGE_TEXT_SCALE, textSizeSummary } from '../../theme/textScale';
 import { AccentTintId, ThemePreference } from '../../models/types';
@@ -40,6 +43,7 @@ export default function AppearanceSettingsScreen() {
   const readableContent = useReadableContentStyle();
   const textSizes = useTextSizes();
   const effectiveFontScale = useEffectiveFontScale();
+  const appIcon = useCurrentAppIcon();
 
   const currentAccent: AccentTintId = settings.accentTint ?? 'slate';
   const currentBase: ThemePreference = settings.theme ?? 'system';
@@ -118,7 +122,7 @@ export default function AppearanceSettingsScreen() {
         </View>
       </View>
 
-      {/* Text Size: its own screen, so its steppers stay put while the text grows. */}
+      {/* Text Size & App Icon */}
       <GroupedSection theme={theme}>
         <SettingsRow
           icon="text"
@@ -128,9 +132,21 @@ export default function AppearanceSettingsScreen() {
           // goes under the title and both wrap.
           valueBelow={effectiveFontScale >= LARGE_TEXT_SCALE}
           onPress={() => router.push('/settings/text-size')}
-          isLast
+          isLast={!appIcon.supported}
           theme={theme}
         />
+        {appIcon.supported ? (
+          <SettingsRow
+            leftElement={<AppIconPreview choice={appIcon.current} size={29} theme={theme} />}
+            title="App Icon"
+            subtitle={formatIconChoiceLabel(appIcon.current)}
+            subtitleNumberOfLines={0}
+            valueBelow={effectiveFontScale >= LARGE_TEXT_SCALE}
+            onPress={() => router.push('/settings/app-icon')}
+            isLast
+            theme={theme}
+          />
+        ) : null}
       </GroupedSection>
 
       {/* 1. Curated One-Tap Style Combos */}

@@ -898,6 +898,10 @@ export default function RootLayout() {
                 options={{ title: 'Text Size', headerBackTitle: 'Appearance' }}
               />
               <Stack.Screen
+                name="settings/app-icon"
+                options={{ title: 'App Icon', headerBackTitle: 'Appearance' }}
+              />
+              <Stack.Screen
                 name="settings/notes"
                 options={{ title: 'Notes & Transcripts', headerBackTitle: 'Back' }}
               />
