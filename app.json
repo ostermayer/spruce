@@ -239,6 +239,273 @@
           "enableEntitlement": false
         }
       ],
+      [
+        "expo-alternate-app-icons",
+        [
+          {
+            "name": "ClassicMidnight",
+            "ios": "./assets/app-icons/ios/ClassicMidnight.png",
+            "android": {
+              "foregroundImage": "./assets/app-icons/android/classic-midnight-fg.png",
+              "backgroundImage": "./assets/app-icons/android/classic-midnight-bg.png",
+              "monochromeImage": "./assets/app-icons/android/mono-classic.png"
+            }
+          },
+          {
+            "name": "ClassicSnow",
+            "ios": "./assets/app-icons/ios/ClassicSnow.png",
+            "android": {
+              "foregroundImage": "./assets/app-icons/android/classic-snow-fg.png",
+              "backgroundImage": "./assets/app-icons/android/classic-snow-bg.png",
+              "monochromeImage": "./assets/app-icons/android/mono-classic.png"
+            }
+          },
+          {
+            "name": "ClassicEmber",
+            "ios": "./assets/app-icons/ios/ClassicEmber.png",
+            "android": {
+              "foregroundImage": "./assets/app-icons/android/classic-ember-fg.png",
+              "backgroundImage": "./assets/app-icons/android/classic-ember-bg.png",
+              "monochromeImage": "./assets/app-icons/android/mono-classic.png"
+            }
+          },
+          {
+            "name": "ClassicOcean",
+            "ios": "./assets/app-icons/ios/ClassicOcean.png",
+            "android": {
+              "foregroundImage": "./assets/app-icons/android/classic-ocean-fg.png",
+              "backgroundImage": "./assets/app-icons/android/classic-ocean-bg.png",
+              "monochromeImage": "./assets/app-icons/android/mono-classic.png"
+            }
+          },
+          {
+            "name": "ClassicAurora",
+            "ios": "./assets/app-icons/ios/ClassicAurora.png",
+            "android": {
+              "foregroundImage": "./assets/app-icons/android/classic-aurora-fg.png",
+              "backgroundImage": "./assets/app-icons/android/classic-aurora-bg.png",
+              "monochromeImage": "./assets/app-icons/android/mono-classic.png"
+            }
+          },
+          {
+            "name": "NightSkyForest",
+            "ios": "./assets/app-icons/ios/NightSkyForest.png",
+            "android": {
+              "foregroundImage": "./assets/app-icons/android/night-sky-forest-fg.png",
+              "backgroundImage": "./assets/app-icons/android/night-sky-forest-bg.png",
+              "monochromeImage": "./assets/app-icons/android/mono-night-sky.png"
+            }
+          },
+          {
+            "name": "NightSkyMidnight",
+            "ios": "./assets/app-icons/ios/NightSkyMidnight.png",
+            "android": {
+              "foregroundImage": "./assets/app-icons/android/night-sky-midnight-fg.png",
+              "backgroundImage": "./assets/app-icons/android/night-sky-midnight-bg.png",
+              "monochromeImage": "./assets/app-icons/android/mono-night-sky.png"
+            }
+          },
+          {
+            "name": "NightSkySnow",
+            "ios": "./assets/app-icons/ios/NightSkySnow.png",
+            "android": {
+              "foregroundImage": "./assets/app-icons/android/night-sky-snow-fg.png",
+              "backgroundImage": "./assets/app-icons/android/night-sky-snow-bg.png",
+              "monochromeImage": "./assets/app-icons/android/mono-night-sky.png"
+            }
+          },
+          {
+            "name": "NightSkyEmber",
+            "ios": "./assets/app-icons/ios/NightSkyEmber.png",
+            "android": {
+              "foregroundImage": "./assets/app-icons/android/night-sky-ember-fg.png",
+              "backgroundImage": "./assets/app-icons/android/night-sky-ember-bg.png",
+              "monochromeImage": "./assets/app-icons/android/mono-night-sky.png"
+            }
+          },
+          {
+            "name": "NightSkyOcean",
+            "ios": "./assets/app-icons/ios/NightSkyOcean.png",
+            "android": {
+              "foregroundImage": "./assets/app-icons/android/night-sky-ocean-fg.png",
+              "backgroundImage": "./assets/app-icons/android/night-sky-ocean-bg.png",
+              "monochromeImage": "./assets/app-icons/android/mono-night-sky.png"
+            }
+          },
+          {
+            "name": "NightSkyAurora",
+            "ios": "./assets/app-icons/ios/NightSkyAurora.png",
+            "android": {
+              "foregroundImage": "./assets/app-icons/android/night-sky-aurora-fg.png",
+              "backgroundImage": "./assets/app-icons/android/night-sky-aurora-bg.png",
+              "monochromeImage": "./assets/app-icons/android/mono-night-sky.png"
+            }
+          },
+          {
+            "name": "WinterForest",
+            "ios": "./assets/app-icons/ios/WinterForest.png",
+            "android": {
+              "foregroundImage": "./assets/app-icons/android/winter-forest-fg.png",
+              "backgroundImage": "./assets/app-icons/android/winter-forest-bg.png",
+              "monochromeImage": "./assets/app-icons/android/mono-winter.png"
+            }
+          },
+          {
+            "name": "WinterMidnight",
+            "ios": "./assets/app-icons/ios/WinterMidnight.png",
+            "android": {
+              "foregroundImage": "./assets/app-icons/android/winter-midnight-fg.png",
+              "backgroundImage": "./assets/app-icons/android/winter-midnight-bg.png",
+              "monochromeImage": "./assets/app-icons/android/mono-winter.png"
+            }
+          },
+          {
+            "name": "WinterSnow",
+            "ios": "./assets/app-icons/ios/WinterSnow.png",
+            "android": {
+              "foregroundImage": "./assets/app-icons/android/winter-snow-fg.png",
+              "backgroundImage": "./assets/app-icons/android/winter-snow-bg.png",
+              "monochromeImage": "./assets/app-icons/android/mono-winter.png"
+            }
+          },
+          {
+            "name": "WinterEmber",
+            "ios": "./assets/app-icons/ios/WinterEmber.png",
+            "android": {
+              "foregroundImage": "./assets/app-icons/android/winter-ember-fg.png",
+              "backgroundImage": "./assets/app-icons/android/winter-ember-bg.png",
+              "monochromeImage": "./assets/app-icons/android/mono-winter.png"
+            }
+          },
+          {
+            "name": "WinterOcean",
+            "ios": "./assets/app-icons/ios/WinterOcean.png",
+            "android": {
+              "foregroundImage": "./assets/app-icons/android/winter-ocean-fg.png",
+              "backgroundImage": "./assets/app-icons/android/winter-ocean-bg.png",
+              "monochromeImage": "./assets/app-icons/android/mono-winter.png"
+            }
+          },
+          {
+            "name": "WinterAurora",
+            "ios": "./assets/app-icons/ios/WinterAurora.png",
+            "android": {
+              "foregroundImage": "./assets/app-icons/android/winter-aurora-fg.png",
+              "backgroundImage": "./assets/app-icons/android/winter-aurora-bg.png",
+              "monochromeImage": "./assets/app-icons/android/mono-winter.png"
+            }
+          },
+          {
+            "name": "PixelForest",
+            "ios": "./assets/app-icons/ios/PixelForest.png",
+            "android": {
+              "foregroundImage": "./assets/app-icons/android/pixel-forest-fg.png",
+              "backgroundImage": "./assets/app-icons/android/pixel-forest-bg.png",
+              "monochromeImage": "./assets/app-icons/android/mono-pixel.png"
+            }
+          },
+          {
+            "name": "PixelMidnight",
+            "ios": "./assets/app-icons/ios/PixelMidnight.png",
+            "android": {
+              "foregroundImage": "./assets/app-icons/android/pixel-midnight-fg.png",
+              "backgroundImage": "./assets/app-icons/android/pixel-midnight-bg.png",
+              "monochromeImage": "./assets/app-icons/android/mono-pixel.png"
+            }
+          },
+          {
+            "name": "PixelSnow",
+            "ios": "./assets/app-icons/ios/PixelSnow.png",
+            "android": {
+              "foregroundImage": "./assets/app-icons/android/pixel-snow-fg.png",
+              "backgroundImage": "./assets/app-icons/android/pixel-snow-bg.png",
+              "monochromeImage": "./assets/app-icons/android/mono-pixel.png"
+            }
+          },
+          {
+            "name": "PixelEmber",
+            "ios": "./assets/app-icons/ios/PixelEmber.png",
+            "android": {
+              "foregroundImage": "./assets/app-icons/android/pixel-ember-fg.png",
+              "backgroundImage": "./assets/app-icons/android/pixel-ember-bg.png",
+              "monochromeImage": "./assets/app-icons/android/mono-pixel.png"
+            }
+          },
+          {
+            "name": "PixelOcean",
+            "ios": "./assets/app-icons/ios/PixelOcean.png",
+            "android": {
+              "foregroundImage": "./assets/app-icons/android/pixel-ocean-fg.png",
+              "backgroundImage": "./assets/app-icons/android/pixel-ocean-bg.png",
+              "monochromeImage": "./assets/app-icons/android/mono-pixel.png"
+            }
+          },
+          {
+            "name": "PixelAurora",
+            "ios": "./assets/app-icons/ios/PixelAurora.png",
+            "android": {
+              "foregroundImage": "./assets/app-icons/android/pixel-aurora-fg.png",
+              "backgroundImage": "./assets/app-icons/android/pixel-aurora-bg.png",
+              "monochromeImage": "./assets/app-icons/android/mono-pixel.png"
+            }
+          },
+          {
+            "name": "RetroForest",
+            "ios": "./assets/app-icons/ios/RetroForest.png",
+            "android": {
+              "foregroundImage": "./assets/app-icons/android/retro-forest-fg.png",
+              "backgroundImage": "./assets/app-icons/android/retro-forest-bg.png",
+              "monochromeImage": "./assets/app-icons/android/mono-retro.png"
+            }
+          },
+          {
+            "name": "RetroMidnight",
+            "ios": "./assets/app-icons/ios/RetroMidnight.png",
+            "android": {
+              "foregroundImage": "./assets/app-icons/android/retro-midnight-fg.png",
+              "backgroundImage": "./assets/app-icons/android/retro-midnight-bg.png",
+              "monochromeImage": "./assets/app-icons/android/mono-retro.png"
+            }
+          },
+          {
+            "name": "RetroSnow",
+            "ios": "./assets/app-icons/ios/RetroSnow.png",
+            "android": {
+              "foregroundImage": "./assets/app-icons/android/retro-snow-fg.png",
+              "backgroundImage": "./assets/app-icons/android/retro-snow-bg.png",
+              "monochromeImage": "./assets/app-icons/android/mono-retro.png"
+            }
+          },
+          {
+            "name": "RetroEmber",
+            "ios": "./assets/app-icons/ios/RetroEmber.png",
+            "android": {
+              "foregroundImage": "./assets/app-icons/android/retro-ember-fg.png",
+              "backgroundImage": "./assets/app-icons/android/retro-ember-bg.png",
+              "monochromeImage": "./assets/app-icons/android/mono-retro.png"
+            }
+          },
+          {
+            "name": "RetroOcean",
+            "ios": "./assets/app-icons/ios/RetroOcean.png",
+            "android": {
+              "foregroundImage": "./assets/app-icons/android/retro-ocean-fg.png",
+              "backgroundImage": "./assets/app-icons/android/retro-ocean-bg.png",
+              "monochromeImage": "./assets/app-icons/android/mono-retro.png"
+            }
+          },
+          {
+            "name": "RetroAurora",
+            "ios": "./assets/app-icons/ios/RetroAurora.png",
+            "android": {
+              "foregroundImage": "./assets/app-icons/android/retro-aurora-fg.png",
+              "backgroundImage": "./assets/app-icons/android/retro-aurora-bg.png",
+              "monochromeImage": "./assets/app-icons/android/mono-retro.png"
+            }
+          }
+        ]
+      ],
+      "./plugins/withAppIconAliases",
       "expo-font",
       "expo-asset",
       [
