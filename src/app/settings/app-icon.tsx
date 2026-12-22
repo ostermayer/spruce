@@ -91,7 +91,7 @@ export default function AppIconSettingsScreen() {
     );
   }
 
-  const isCurrent = iconChoicesEqual(state.selected, state.current);
+  const isCurrent = !state.uncertain && iconChoicesEqual(state.selected, state.current);
   const selectedLabel = formatIconChoiceLabel(state.selected);
 
   return (

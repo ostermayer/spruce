@@ -49,6 +49,16 @@ function hasMainAndLauncher(intentFilter) {
  * manifest structure has changed. Idempotent.
  */
 function stripAppIconAliasIntentFilters(androidManifest) {
+  // Allow the badge dispatcher to identify the active launcher on Android 11+.
+  const queries = androidManifest.manifest.queries ??= [];
+  const home = 'android.intent.category.HOME';
+  if (!queries.some(q => q.intent?.some(i => i.category?.some(c => c.$?.['android:name'] === home)))) {
+    if (!queries.length) queries.push({});
+    (queries[0].intent ??= []).push({
+      action: [{ $: { 'android:name': ACTION_MAIN } }],
+      category: [{ $: { 'android:name': home } }],
+    });
+  }
   const mainApplication = AndroidConfig.Manifest.getMainApplicationOrThrow(androidManifest);
   const mainActivity = AndroidConfig.Manifest.getMainActivityOrThrow(androidManifest);
   const mainActivityName = mainActivity?.$?.['android:name'] || '.MainActivity';

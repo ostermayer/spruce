@@ -247,3 +247,68 @@ it('marks the Use This Icon button selected for the current icon', () => {
   assert.match(read('src/app/settings/app-icon.tsx'),
     /accessibilityLabel="Use This Icon"\s+accessibilityState=\{\{[^}]*selected: isCurrent/);
 });
+
+it('keeps the last verified choice on lookup errors and permits repair even on a fresh ambiguous read', () => {
+  let readable = false;
+  const picker = createSingleFlightIconSwitcher({
+    getAppIconName: () => { if (!readable) throw Error('ambiguous'); return 'RetroAurora'; },
+    setAlternateAppIcon: async name => name,
+  });
+  picker.refresh();
+  assert.equal(canApply(picker.getSnapshot()), true);
+  readable = true;
+  picker.refresh();
+  assert.equal(canApply(picker.getSnapshot()), false);
+  readable = false;
+  picker.refresh();
+  assert.equal(picker.getSnapshot().current.picture, 'retro');
+  assert.equal(canApply(picker.getSnapshot()), true);
+});
+
+it('a returning picker sees the same pending reset, failure and retry after a read error', async () => {
+  let reject!: () => void;
+  let name: string | null = 'RetroAurora';
+  let failed = false;
+  const switcher = createSingleFlightIconSwitcher({
+    getAppIconName: () => { if (failed) throw Error('lookup failed'); return name; },
+    setAlternateAppIcon: async () => new Promise<string | null>((_, fail) => {
+      reject = () => { failed = true; fail(Error('switch failed')); };
+    }),
+  });
+  switcher.refresh();
+  const first = switcher.apply(DEFAULT_ICON_CHOICE);
+  switcher.endBrowse();
+  const observed = switcher.getSnapshot();
+  assert.equal(observed.applying, true);
+  assert.deepEqual(observed.selected, DEFAULT_ICON_CHOICE);
+  reject();
+  assert.equal((await first).status, 'failed');
+  switcher.refresh();
+  const state = switcher.getSnapshot();
+  assert.equal(state.current.picture, 'retro');
+  assert.deepEqual(state.selected, DEFAULT_ICON_CHOICE);
+  assert.equal(state.error, APP_ICON_SWITCH_ERROR);
+  assert.ok(canApply(state));
+  failed = false;
+  name = null;
+  switcher.refresh();
+  assert.equal(canApply(switcher.getSnapshot()), false);
+});
+
+it('refreshes the Android badge after a verified switch, even if the picker unmounted', async () => {
+  let updates = 0;
+  let name: string | null = 'RetroAurora';
+  const switcher = createSingleFlightIconSwitcher({
+    getAppIconName: () => name,
+    setAlternateAppIcon: async target => target,
+    onApplied: () => { updates++; },
+  });
+  await switcher.apply(DEFAULT_ICON_CHOICE);
+  assert.equal(updates, 0);
+  name = null;
+  const applied = switcher.apply(DEFAULT_ICON_CHOICE);
+  switcher.endBrowse();
+  await applied;
+  assert.equal(updates, 1);
+  assert.match(read('src/components/useAppIcon.ts'), /refreshAppIconBadge\(\)/);
+});

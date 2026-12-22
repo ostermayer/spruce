@@ -5,6 +5,8 @@
  */
 
 import {
+  DEFAULT_ICON_CHOICE,
+  iconChoiceFromNative,
   iconChoicesEqual,
   nativeIconName,
   type IconChoice,
@@ -15,6 +17,7 @@ import {
 export const APP_ICON_SWITCH_ERROR = "Couldn't change the icon. Try again.";
 
 export interface AppIconPickerState {
+  readonly uncertain?: boolean;
   readonly current: Readonly<IconChoice>;
   readonly selected: Readonly<IconChoice>;
   readonly applying: boolean;
@@ -55,7 +58,7 @@ export function selectColor(state: AppIconPickerState, color: IconColor): AppIco
 }
 
 export function canApply(state: AppIconPickerState): boolean {
-  return !state.applying && !iconChoicesEqual(state.selected, state.current);
+  return !state.applying && (state.uncertain === true || !iconChoicesEqual(state.selected, state.current));
 }
 
 export function applyStarted(state: AppIconPickerState): AppIconPickerState {
@@ -81,8 +84,7 @@ export function applyFinished(state: AppIconPickerState, ok: boolean): AppIconPi
     };
   }
   return {
-    current: state.current,
-    selected: state.selected,
+    ...state,
     applying: false,
     error: APP_ICON_SWITCH_ERROR,
   };
@@ -97,17 +99,20 @@ export function syncCurrentIcon(
   nextCurrent: IconChoice
 ): AppIconPickerState {
   if (state.applying) return state;
-  if (iconChoicesEqual(state.current, nextCurrent)) return state;
+  if (!state.uncertain && iconChoicesEqual(state.current, nextCurrent) && !state.error) return state;
   const copy: IconChoice = { picture: nextCurrent.picture, color: nextCurrent.color };
   const wasMatchingCurrent = iconChoicesEqual(state.selected, state.current);
   return {
     ...state,
     current: copy,
-    selected: wasMatchingCurrent ? { ...copy } : state.selected,
+    selected: wasMatchingCurrent && !state.error ? { ...copy } : state.selected,
+    uncertain: false,
+    error: iconChoicesEqual(state.selected, copy) ? null : state.error,
   };
 }
 
 export interface NativeAppIconAdapter {
+  onApplied?: () => void;
   getAppIconName: () => string | null | undefined;
   setAlternateAppIcon: (name: string | null) => Promise<string | null>;
 }
@@ -118,6 +123,11 @@ export type AppIconSwitchOutcome =
   | { readonly status: 'ignored' };
 
 export interface SingleFlightIconSwitcher {
+  getSnapshot: () => AppIconPickerState;
+  refresh: () => void;
+  endBrowse: () => void;
+  pickPicture: (picture: IconPicture) => void;
+  pickColor: (color: IconColor) => void;
   isApplying: () => boolean;
   subscribe: (listener: () => void) => () => void;
   apply: (choice: IconChoice) => Promise<AppIconSwitchOutcome>;
@@ -127,33 +137,53 @@ export interface SingleFlightIconSwitcher {
 export function createSingleFlightIconSwitcher(
   adapter: NativeAppIconAdapter
 ): SingleFlightIconSwitcher {
-  let inFlight = false;
+  let state = initialPickerState(DEFAULT_ICON_CHOICE);
   const listeners = new Set<() => void>();
-  function setApplying(value: boolean) {
-    inFlight = value;
+  function publish(next: AppIconPickerState) {
+    if (next === state) return;
+    state = next;
     for (const listener of listeners) listener();
   }
 
   return {
-    isApplying: () => inFlight,
+    getSnapshot: () => state,
+    isApplying: () => state.applying,
     subscribe(listener) {
       listeners.add(listener);
       return () => { listeners.delete(listener); };
     },
-    apply: async (choice: IconChoice): Promise<AppIconSwitchOutcome> => {
-      if (inFlight) return { status: 'ignored' };
-      setApplying(true);
-      const targetNative = nativeIconName(choice);
+    refresh() {
+      if (state.applying) return;
+      let name;
       try {
-        await adapter.setAlternateAppIcon(targetNative);
-        const observed = adapter.getAppIconName();
-        const active = observed === 'Default' ? null : observed;
-        return active === targetNative ? { status: 'ok' } : { status: 'failed' };
+        name = adapter.getAppIconName();
       } catch {
-        return { status: 'failed' };
-      } finally {
-        setApplying(false);
+        // Keep the last verified choice. A fresh ambiguous read must also
+        // allow an explicit reset to repair a multi-alias installation.
       }
+      publish(name === undefined ? { ...state, uncertain: true }
+        : syncCurrentIcon(state, iconChoiceFromNative(name)));
+    },
+    endBrowse() {
+      if (!state.applying) publish({ ...state, selected: state.current, error: null });
+    },
+    pickPicture: picture => publish(selectPicture(state, picture)),
+    pickColor: color => publish(selectColor(state, color)),
+    async apply(choice) {
+      if (state.applying) return { status: 'ignored' };
+      publish({ ...state, selected: choice, applying: true, error: null });
+      const target = nativeIconName(choice);
+      let ok = false;
+      try {
+        await adapter.setAlternateAppIcon(target);
+        const observed = adapter.getAppIconName();
+        ok = (observed === 'Default' ? null : observed) === target;
+      } catch {
+        // Verification failed. A later OS read can still confirm the switch.
+      }
+      publish(applyFinished(state, ok));
+      if (ok) adapter.onApplied?.();
+      return ok ? { status: 'ok' } : { status: 'failed' };
     },
   };
 }

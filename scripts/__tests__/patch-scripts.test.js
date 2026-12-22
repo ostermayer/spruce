@@ -433,6 +433,11 @@ describe('Alternate app icons postinstall', () => {
     const root = scratchDir();
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const pkg = path.join(SCRIPTS_DIR, '../node_modules/expo-alternate-app-icons');
+    const badge = 'android/src/main/java/expo/modules/notifications/badge/BadgeHelper.kt';
+    const notifications = path.join(root, 'notifications');
+    const helper = path.join(notifications, badge);
+    fs.mkdirSync(path.dirname(helper), { recursive: true });
+    fs.copyFileSync(path.join(pkg, '../expo-notifications', badge), helper);
     const kt = 'android/src/main/java/expo/modules/alternateappicons/ExpoAlternateAppIconsModule.kt';
     const swift = 'ios/ExpoAlternateAppIconsModule.swift';
     for (const file of [kt, swift, 'package.json']) {
@@ -440,15 +445,20 @@ describe('Alternate app icons postinstall', () => {
       fs.copyFileSync(path.join(pkg, file), path.join(root, file));
     }
     const patch = () => spawnSync(process.execPath, [
-      path.join(SCRIPTS_DIR, 'patch-expo-alternate-app-icons.js'), root,
+      path.join(SCRIPTS_DIR, 'patch-expo-alternate-app-icons.js'), root, notifications,
     ], { encoding: 'utf8' });
     const read = file => fs.readFileSync(path.join(root, file), 'utf8');
     const result = patch();
     assert.equal(result.status, 0, result.stderr);
     const android = read(kt);
     const ios = read(swift);
-    assert.match(android, /aliasActivities\.sortedBy \{.*== targetAliasName\) 0 else 1 \}\.forEach/);
-    assert.match(android, /activeNames\.single\(\)/);
+    assert.match(android, /SDK_INT >= 33[\s\S]*pm\.setComponentEnabledSettings\(/);
+    assert.match(android, /filter.*enabled !=.*target/);
+    assert.match(android, /sortedBy.*target[\s\S]*asReversed\(\)[\s\S]*\.previous/);
+    assert.match(android, /single \{ it\.enabled \}/);
+    const badgeSource = fs.readFileSync(helper, 'utf8');
+    assert.match(badgeSource, /CATEGORY_LAUNCHER[\s\S]*executeBadge\(context, component, badgeCount\)/);
+    assert.doesNotMatch(badgeSource, /ShortcutBadger\.applyCount|cancelAll\(/);
     assert.doesNotMatch(android, /printStackTrace|\?: return/);
     assert.match(ios, /onMain \{ UIApplication\.shared\.supportsAlternateIcons \}/);
     assert.match(ios, /onMain \{ UIApplication\.shared\.alternateIconName \}/);
@@ -457,7 +467,8 @@ describe('Alternate app icons postinstall', () => {
     assert.equal(patch().status, 0);
     assert.equal(read(kt), android);
     assert.equal(read(swift), ios);
-    fs.writeFileSync(path.join(root, kt), android.replace('aliasActivities.sortedBy', 'changed'));
+    assert.equal(fs.readFileSync(helper, 'utf8'), badgeSource);
+    fs.writeFileSync(path.join(root, kt), android.replace('setComponentEnabledSettings', 'changed'));
     assert.notEqual(patch().status, 0, 'unexpected upstream drift must fail loudly');
   });
 });

@@ -308,8 +308,14 @@ it('keeps the visible Android artwork inside the 66 dp circle on a 108 dp layer'
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const { PNG } = require('pngjs');
   const dir = path.join(ROOT, 'assets/app-icons/android');
-  const files = fs.readdirSync(dir).filter(name => name.startsWith('mono-') || name.endsWith('-fg.png'));
-  assert.equal(files.length, 34);
+  const plugins = JSON.parse(fs.readFileSync(path.join(ROOT, 'app.json'), 'utf8')).expo.plugins;
+  const entries = plugins.find((entry: unknown[]) => entry[0] === 'expo-alternate-app-icons')[1];
+  const files = new Set<string>();
+  for (const { android } of entries) {
+    files.add(path.basename(android.foregroundImage));
+    files.add(path.basename(android.monochromeImage));
+  }
+  assert.equal(files.size, 34);
   for (const name of files) {
     const { width, height, data } = PNG.sync.read(fs.readFileSync(path.join(dir, name)));
     assert.equal(width, height);

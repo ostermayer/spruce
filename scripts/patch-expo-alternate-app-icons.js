@@ -1,5 +1,6 @@
 // expo-alternate-app-icons 11.0.0. Keep the public synchronous getter and
 // async setter. An OS lookup failure must reach the picker as an error.
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { applyAnchoredEdits, runPatchCli, writeFileAtomically } = require('./lib/anchoredPatch');
@@ -7,34 +8,34 @@ const { applyAnchoredEdits, runPatchCli, writeFileAtomically } = require('./lib/
 const android = 'android/src/main/java/expo/modules/alternateappicons/ExpoAlternateAppIconsModule.kt';
 const ios = 'ios/ExpoAlternateAppIconsModule.swift';
 
-const context = '    val pm = appContext.reactContext?.packageManager ?: ';
-const packageName = '    val packageName = appContext.reactContext?.packageName ?: ';
-const requireContext = [
-  '    val context = checkNotNull(appContext.reactContext)',
-  '    val pm = context.packageManager',
-  '    val packageName = context.packageName',
-].join('\n');
-const silentCatch = '    } catch (e: Exception) {\n      e.printStackTrace()\n    }';
+// Both pristine 11.0.0 and the previous Spruce patch have the same module
+// registration. Only replace the private methods after it, never the interface.
+const androidSources = [
+  '17229beb301efcf12ec9aacb13d54360125d50e16d6a853d2a5fef9449a9279b',
+  '1bb58cf3da690c135e3073013236ce21f7aca5619142a761761d60b5873a1d2a',
+];
+const badge = 'android/src/main/java/expo/modules/notifications/badge/BadgeHelper.kt';
+const badgeSources = ['876e6b023095228b84a9ac181c05021f1b0c1f1afff6115bd57a4c1e0b42414e'];
+
+function replaceMethods(writes, file, hashes, anchor, template) {
+  const source = fs.readFileSync(file, 'utf8');
+  const methods = fs.readFileSync(path.join(__dirname, 'app-icons', template), 'utf8');
+  if (source.endsWith(methods)) return;
+  const digest = crypto.createHash('sha256').update(source).digest('hex');
+  if (!hashes.includes(digest) || !source.includes(anchor)) {
+    throw new Error(file + ' changed upstream. Check the Spruce launcher patch.');
+  }
+  let prefix = source.slice(0, source.indexOf(anchor));
+  if (template === 'launcherBadge.kt') {
+    prefix = prefix.replace('import me.leolin.shortcutbadger.ShortcutBadgeException\nimport me.leolin.shortcutbadger.ShortcutBadger',
+      ['import android.content.ComponentName', 'import android.content.Intent',
+        'import android.content.pm.PackageManager', 'import me.leolin.shortcutbadger.Badger',
+        'import me.leolin.shortcutbadger.impl.*'].join('\n'));
+  }
+  writes.push([file, prefix + methods]);
+}
 
 const patches = [
-  [android, [
-    ['read context', context + 'return null\n' + packageName + 'return null\n\n    try {',
-      requireContext + '\n    val activeNames = mutableListOf<String>()\n    run {'],
-    ['explicit alias',
-      '            if (name == DEFAULT_ALIAS_NAME) return null\n            return name.substring(MAIN_ACTIVITY_NAME.length)',
-      '            activeNames.add(name)'],
-    ['implicit default', '            // Default alias is implicitly enabled at first\n            return null',
-      '            activeNames.add(name)'],
-    ['verify exactly one alias', silentCatch + '\n    return null',
-      '    }\n    val active = activeNames.single()\n    return if (active == DEFAULT_ALIAS_NAME) null else active.substring(MAIN_ACTIVITY_NAME.length)'],
-    ['write context', context + 'return@withContext icon\n' + packageName + 'return@withContext icon',
-      requireContext],
-    ['propagate switch errors', '    try {\n      val packageInfo = pm.getPackageInfo(',
-      '    run {\n      val packageInfo = pm.getPackageInfo('],
-    ['enable before disabling', '      aliasActivities.forEach { activityInfo ->',
-      "      aliasActivities.sortedBy { if (it.name.substringAfterLast('.') == targetAliasName) 0 else 1 }.forEach { activityInfo ->"],
-    ['reject failed switches', silentCatch + '\n\n    return@withContext', '    }\n\n    return@withContext'],
-  ]],
   [ios, [
     // setAlternateAppIcon already uses Task { @MainActor in ... }.
     ['main actor support check', '    private var supportsAlternateIcons = UIApplication.shared.supportsAlternateIcons;',
@@ -53,8 +54,10 @@ const patches = [
   ]],
 ];
 
-function patchIcons(dir) {
+function patchIcons(dir, notifications) {
   const writes = [];
+  replaceMethods(writes, path.join(dir, android), androidSources, '  private fun getAppIconName()', 'aliasSwitch.kt');
+  replaceMethods(writes, path.join(notifications, badge), badgeSources, '  fun setBadgeCount(', 'launcherBadge.kt');
   for (const [relative, steps] of patches) {
     const file = path.join(dir, relative);
     const text = fs.readFileSync(file, 'utf8');
@@ -70,5 +73,6 @@ function patchIcons(dir) {
 
 if (require.main === module) {
   runPatchCli('patch-expo-alternate-app-icons', () =>
-    patchIcons(process.argv[2] || path.join(__dirname, '../node_modules/expo-alternate-app-icons')));
+    patchIcons(process.argv[2] || path.join(__dirname, '../node_modules/expo-alternate-app-icons'),
+      process.argv[3] || path.join(__dirname, '../node_modules/expo-notifications')));
 }

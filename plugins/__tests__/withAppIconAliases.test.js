@@ -77,6 +77,9 @@ describe('withAppIconAliases Android manifest plugin (Review Focus 2)', () => {
     assert.equal(mainFilters.filter(isLauncherIntentFilter).length, 0);
 
     // PackageManager prefers MAIN/INFO over MAIN/LAUNCHER for notification taps.
+    const home = manifest.manifest.queries.flatMap(q => q.intent || []).filter(i =>
+      i.category?.some(c => c.$['android:name'] === 'android.intent.category.HOME'));
+    assert.equal(home.length, 1);
     const info = mainFilters.filter(f =>
       f.category?.some(c => c.$['android:name'] === 'android.intent.category.INFO'));
     assert.equal(info.length, 1);
