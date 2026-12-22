@@ -200,8 +200,11 @@
     "src/engine/__tests__/markedPlaces.test.ts",
     "src/engine/__tests__/secureImageUrl.test.ts",
     "src/engine/__tests__/screenChrome.test.ts",
+    "src/engine/appIcons/palettes.ts",
+    "src/engine/appIcons/templates.ts",
     "src/engine/__tests__/diskSpace.test.ts",
     "src/engine/__tests__/fileSize.test.ts",
-    "src/engine/__tests__/textScale.test.ts"
+    "src/engine/__tests__/textScale.test.ts",
+    "src/engine/__tests__/appIconTemplates.test.ts"
   ]
 }
