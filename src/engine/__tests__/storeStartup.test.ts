@@ -4800,6 +4800,363 @@ describe('Perf quick wins R1: Cloud Backup remote sync & startup validation (F1,
   });
 });
 
+describe('Perf quick wins R2: Android badge notification safety (F1), background badge sync (F4), and global speed apply (F8)', () => {
+  const settle = async () => {
+    for (let i = 0; i < 6; i++) await flush();
+  };
+
+  it('F1a: Android refresh with showTabBadges disabled delivers episode alert without firing delayed setBadgeCountAsync(0); turning badges off still clears', async () => {
+    const events: string[] = [];
+    const fakeNotifications = {
+      getPermissionsAsync: async () => ({ granted: true, status: 'granted' }),
+      setBadgeCountAsync: async (n: number) => {
+        events.push(`badge:${n}`);
+      },
+      scheduleNotificationAsync: async (req: { content?: { title?: string } }) => {
+        events.push(`notify:${req?.content?.title ?? ''}`);
+        return 'notif-1';
+      },
+    };
+    const [, coldRefresh, feedParser, storeModule, , databaseModule, downloads] = loadInOrder(
+      [
+        'engine/refresh/backgroundTask.ts',
+        'engine/refresh/coldRefresh.ts',
+        'engine/parser/feedParser.ts',
+        STORE,
+        NOTES,
+        'engine/storage/database.ts',
+        'engine/downloads/downloadManager.ts',
+      ],
+      {
+        'expo-notifications': fakeNotifications,
+        'react-native': {
+          Platform: { OS: 'android' },
+          AppState: { currentState: 'active', addEventListener: () => ({ remove: () => {} }) },
+        },
+      }
+    );
+    coldRefresh.alreadyNotified = async () => new Set<string>();
+    downloads.canDownloadOnCurrentNetwork = async () => ({ allowed: true, offline: false });
+
+    const database = databaseModule.PineDatabase as Record<string, unknown>;
+    database.loadPendingEpisodeStates = async () => [];
+    database.deletePendingEpisodeStates = async () => {};
+    database.upsertPodcast = async () => {};
+    database.upsertRefreshedEpisodesBatch = async () => {};
+    database.upsertEpisodesBatch = async () => {};
+    database.saveSettings = async () => {};
+
+    const now = Date.now();
+    const showId = 'pod_and_f1a';
+    const show = {
+      ...podcastFixture(showId),
+      title: 'Android Alert Show',
+      feedUrl: 'https://feeds.example.com/and-f1a.xml',
+      artworkUrl: 'https://cdn.example.com/art.jpg',
+      valueBlock: { type: 'lightning', method: 'keysend', recipients: [{ name: 'Host', type: 'node', address: '02abc', split: 100 }] },
+      subscribedAt: now - 60_000,
+      lastRefreshedAt: now - 60_000,
+      settings: { ...DEFAULT_PODCAST_SETTINGS, notificationsEnabled: true },
+    };
+    const existingEp = episodeFixture('ep_old', {
+      podcastId: showId,
+      guid: 'old-guid',
+      pubDate: now - 30_000,
+      addedAt: now - 30_000,
+      isPlayed: true,
+    });
+
+    feedParser.fetchAndParseFeed = async () => ({
+      notModified: false,
+      etag: '"v2"',
+      lastModified: null,
+      finalUrl: show.feedUrl,
+      parsed: {
+        podcast: {
+          id: showId,
+          feedUrl: show.feedUrl,
+          title: show.title,
+          author: 'Author',
+          description: '',
+          artworkUrl: show.artworkUrl,
+          valueBlock: show.valueBlock,
+          categories: [],
+          explicit: false,
+        },
+        episodes: [
+          existingEp,
+          episodeFixture('ep_new_f1a', {
+            podcastId: showId,
+            guid: 'new-guid-f1a',
+            title: 'Fresh Episode',
+            pubDate: now,
+            addedAt: now,
+            isPlayed: false,
+          }),
+        ],
+        fallbackGuids: new Set<string>(),
+      },
+    });
+
+    const store = storeModule.usePineStore as StoreLike;
+    store.setState({
+      initialized: true,
+      podcasts: [show],
+      episodes: [existingEp],
+      settings: { ...(store.getState().settings as object), showTabBadges: false },
+    });
+
+    await (store.getState().refreshPodcast as (id: string, force?: boolean) => Promise<unknown>)(showId, true);
+    // Wait longer than BADGE_SYNC_COALESCE_MS (100 ms) so any delayed timer would have fired.
+    await new Promise<void>((r) => setTimeout(r, 140));
+    await settle();
+
+    assert.deepEqual(
+      events,
+      ['notify:Android Alert Show'],
+      'Android refresh with badges disabled must deliver alert without calling setBadgeCountAsync(0)'
+    );
+
+    // Explicitly toggling badges on -> off still clears the Android badge to 0.
+    const updateSettings = store.getState().updateGlobalSettings as (p: Record<string, unknown>) => Promise<void>;
+    await updateSettings({ showTabBadges: true });
+    await settle();
+    await updateSettings({ showTabBadges: false });
+    await settle();
+    assert.deepEqual(events, ['notify:Android Alert Show', 'badge:1', 'badge:0']);
+  });
+
+  it('F1b: Android refresh with showTabBadges enabled and 0 unplayed finishes badge clear before scheduling episode alert', async () => {
+    const events: string[] = [];
+    let releaseBadgeZero!: () => void;
+    const badgeZeroGate = new Promise<void>((r) => {
+      releaseBadgeZero = r;
+    });
+    const fakeNotifications = {
+      getPermissionsAsync: async () => ({ granted: true, status: 'granted' }),
+      setBadgeCountAsync: async (n: number) => {
+        if (n === 0) await badgeZeroGate;
+        events.push(`badge:${n}`);
+      },
+      scheduleNotificationAsync: async (req: { content?: { title?: string } }) => {
+        events.push(`notify:${req?.content?.title ?? ''}`);
+        return 'notif-2';
+      },
+    };
+    const [, coldRefresh, feedParser, storeModule, , databaseModule, downloads] = loadInOrder(
+      [
+        'engine/refresh/backgroundTask.ts',
+        'engine/refresh/coldRefresh.ts',
+        'engine/parser/feedParser.ts',
+        STORE,
+        NOTES,
+        'engine/storage/database.ts',
+        'engine/downloads/downloadManager.ts',
+      ],
+      {
+        'expo-notifications': fakeNotifications,
+        'react-native': {
+          Platform: { OS: 'android' },
+          AppState: { currentState: 'active', addEventListener: () => ({ remove: () => {} }) },
+        },
+      }
+    );
+    coldRefresh.alreadyNotified = async () => new Set<string>();
+    downloads.canDownloadOnCurrentNetwork = async () => ({ allowed: true, offline: false });
+
+    const database = databaseModule.PineDatabase as Record<string, unknown>;
+    database.loadPendingEpisodeStates = async () => [];
+    database.deletePendingEpisodeStates = async () => {};
+    database.upsertPodcast = async () => {};
+    database.upsertRefreshedEpisodesBatch = async () => {};
+    database.upsertEpisodesBatch = async () => {};
+
+    const now = Date.now();
+    const showId = 'pod_and_f1b';
+    // Future subscribedAt puts the newly discovered older episode in backlog -> unplayed count is 0,
+    // while refreshNewEpisodeEffects still notifies (not first store, notificationsEnabled=true).
+    const show = {
+      ...podcastFixture(showId),
+      title: 'Ordered Alert Show',
+      feedUrl: 'https://feeds.example.com/and-f1b.xml',
+      artworkUrl: 'https://cdn.example.com/art.jpg',
+      valueBlock: { type: 'lightning', method: 'keysend', recipients: [{ name: 'Host', type: 'node', address: '02abc', split: 100 }] },
+      subscribedAt: now + 60_000,
+      lastRefreshedAt: now - 60_000,
+      settings: { ...DEFAULT_PODCAST_SETTINGS, notificationsEnabled: true },
+    };
+    const existingEp = episodeFixture('ep_existing_f1b', {
+      podcastId: showId,
+      guid: 'existing-f1b',
+      pubDate: now - 5_000,
+      addedAt: now - 5_000,
+      isPlayed: true,
+    });
+
+    feedParser.fetchAndParseFeed = async () => ({
+      notModified: false,
+      etag: '"v2"',
+      lastModified: null,
+      finalUrl: show.feedUrl,
+      parsed: {
+        podcast: {
+          id: showId,
+          feedUrl: show.feedUrl,
+          title: show.title,
+          author: 'Author',
+          description: '',
+          artworkUrl: show.artworkUrl,
+          valueBlock: show.valueBlock,
+          categories: [],
+          explicit: false,
+        },
+        episodes: [
+          existingEp,
+          episodeFixture('ep_new_f1b', {
+            podcastId: showId,
+            guid: 'new-guid-f1b',
+            title: 'Backlog Alert Ep',
+            pubDate: now - 30_000,
+            addedAt: now,
+            downloadStatus: 'not_downloaded',
+            isPlayed: false,
+          }),
+        ],
+        fallbackGuids: new Set<string>(),
+      },
+    });
+
+    const store = storeModule.usePineStore as StoreLike;
+    store.setState({
+      initialized: true,
+      podcasts: [show],
+      episodes: [existingEp],
+      settings: { ...(store.getState().settings as object), showTabBadges: true },
+    });
+
+    await (store.getState().refreshPodcast as (id: string, force?: boolean) => Promise<unknown>)(showId, true);
+    await settle();
+    assert.deepEqual(events, [], 'notification must wait while Android badge clear is still in flight');
+
+    releaseBadgeZero();
+    await settle();
+    assert.deepEqual(
+      events,
+      ['badge:0', 'notify:Ordered Alert Show'],
+      'Android badge clear must complete before episode notification is scheduled'
+    );
+  });
+
+  it('F4: badge updates during background playback submit immediately without waiting for 100ms coalesce timer', async () => {
+    const badgeWrites: number[] = [];
+    const appState = { currentState: 'background', addEventListener: () => ({ remove: () => {} }) };
+    const mockNotifications = {
+      getPermissionsAsync: async () => ({ granted: true, status: 'granted' }),
+      setBadgeCountAsync: async (n: number) => {
+        badgeWrites.push(n);
+      },
+    };
+    const [, storeMod] = loadInOrder(
+      ['engine/refresh/backgroundTask.ts', STORE, NOTES],
+      {
+        'expo-notifications': mockNotifications,
+        'react-native': {
+          Platform: { OS: 'android' },
+          AppState: appState,
+        },
+      }
+    );
+    const store = storeMod.usePineStore as StoreLike;
+    const subscribedAt = 1_700_000_000_000;
+    const showId = 'show_f4';
+    const show = { ...podcastFixture(showId), subscribedAt };
+    const ep1 = episodeFixture('ep_f4_1', {
+      podcastId: showId,
+      pubDate: subscribedAt + 1000,
+      addedAt: subscribedAt + 1000,
+      isPlayed: false,
+    });
+    const ep2 = episodeFixture('ep_f4_2', {
+      podcastId: showId,
+      pubDate: subscribedAt + 2000,
+      addedAt: subscribedAt + 2000,
+      isPlayed: false,
+    });
+    store.setState({
+      initialized: true,
+      podcasts: [show],
+      episodes: [ep1, ep2],
+      settings: { ...(store.getState().settings as object), showTabBadges: true },
+    });
+
+    const setEpisodePlayed = store.getState().setEpisodePlayed as (
+      id: string,
+      played: boolean,
+      trigger?: 'manual' | 'threshold' | 'finished'
+    ) => Promise<unknown>;
+
+    // While backgrounded, threshold completion must submit badge 1 immediately (no 100ms timer).
+    await setEpisodePlayed('ep_f4_1', true, 'threshold');
+    await settle();
+    assert.deepEqual(badgeWrites, [1], 'background playback badge update must bypass 100ms coalesce delay');
+
+    // While foreground active, updates still coalesce behind the 100ms timer.
+    appState.currentState = 'active';
+    await setEpisodePlayed('ep_f4_2', true, 'threshold');
+    await settle();
+    assert.deepEqual(badgeWrites, [1], 'foreground active badge update should still coalesce');
+  });
+
+  it('F8: selecting saved global 2x speed updates an active video playing at 2.5x without touching per-show overrides', async () => {
+    const { store, player } = playbackRuntime();
+    const appliedRates: number[] = [];
+    player.applyPlaybackRate = (rate: number) => {
+      appliedRates.push(rate);
+      return rate;
+    };
+
+    const showId = 'pod_f8';
+    const show = {
+      ...podcastFixture(showId),
+      settings: { ...DEFAULT_PODCAST_SETTINGS, playbackSpeed: null },
+    };
+    const videoEp = episodeFixture('ep_f8_vid', {
+      podcastId: showId,
+      mediaType: 'video',
+    });
+    store.setState({
+      initialized: true,
+      podcasts: [show],
+      episodes: [videoEp],
+      settings: { ...(store.getState().settings as object), defaultPlaybackSpeed: 2.0 },
+      playback: {
+        ...(store.getState().playback as object),
+        currentEpisodeId: 'ep_f8_vid',
+        activeMediaType: 'video',
+        playbackSpeed: 2.5,
+      },
+    });
+
+    const updateSettings = store.getState().updateGlobalSettings as (p: Record<string, unknown>) => Promise<void>;
+    await updateSettings({ defaultPlaybackSpeed: 2.0 });
+    assert.deepEqual(appliedRates, [2.0], 'explicit global 2x preset must bring active 2.5x video back to 2.0x');
+    assert.equal((store.getState().playback as { playbackSpeed: number }).playbackSpeed, 2.0);
+
+    // Repeating 2x when active rate already matches 2x skips redundant applyPlaybackRate.
+    await updateSettings({ defaultPlaybackSpeed: 2.0 });
+    assert.deepEqual(appliedRates, [2.0]);
+
+    // A show with a per-show speed override is untouched when global 2x is tapped.
+    store.setState({
+      podcasts: [{ ...show, settings: { ...show.settings, playbackSpeed: 1.5 } }],
+      playback: { ...(store.getState().playback as object), playbackSpeed: 1.5 },
+    });
+    await updateSettings({ defaultPlaybackSpeed: 2.0 });
+    assert.deepEqual(appliedRates, [2.0]);
+    assert.equal((store.getState().playback as { playbackSpeed: number }).playbackSpeed, 1.5);
+  });
+});
+
 describe('The store harness reaches no server and leaves nothing running', () => {
   const loadedAt = (generation: number) => ({ generation, effectiveRate: 1, superseded: false, playingLocal: false });
 

@@ -2467,3 +2467,103 @@ describe('Item 12 quick wins: Cloud Backup gating, ArtworkReloadTracker, cached 
     assert.deepEqual([...afterMutation], []);
   });
 });
+
+describe('Perf quick wins R2: timezone formatter invalidation (GLM F3), 7-day row label updates (F10), and live bulk-action scope (DS F1)', () => {
+  const repoRoot = path.resolve(__dirname, '..', '..', '..');
+
+  it('GLM F3: formatRelativeDate invalidates cached Intl.DateTimeFormat immediately when timezone offset changes within 60s', () => {
+    // 2026-07-12T22:00:00Z is Sunday in America/New_York (UTC-4) and Monday in Asia/Tokyo (UTC+9).
+    const ts = Date.UTC(2026, 6, 12, 22, 0, 0);
+    const now = Date.UTC(2026, 6, 15, 14, 0, 0);
+    const origIntlDtf = Intl.DateTimeFormat;
+    const dateProto = Object.getPrototypeOf(new Date()) as { getTimezoneOffset: () => number };
+    const origGetTzOffset = dateProto.getTimezoneOffset;
+    let activeZone = 'America/New_York';
+    let activeOffsetMin = 240;
+
+    function MockDateTimeFormat(
+      locales?: Intl.LocalesArgument,
+      options?: Intl.DateTimeFormatOptions
+    ) {
+      return new origIntlDtf(locales, { ...options, timeZone: activeZone });
+    }
+    MockDateTimeFormat.supportedLocalesOf = origIntlDtf.supportedLocalesOf;
+
+    try {
+      dateProto.getTimezoneOffset = () => activeOffsetMin;
+      (Intl as { DateTimeFormat: unknown }).DateTimeFormat = MockDateTimeFormat;
+
+      const nyWeekday = formatRelativeDate(ts, now);
+      const expectedNy = new origIntlDtf(undefined, {
+        weekday: 'short',
+        timeZone: 'America/New_York',
+      }).format(new Date(ts));
+      assert.equal(nyWeekday, expectedNy);
+
+      // Immediately flip timezone without waiting LOCALE_CACHE_TTL_MS (60 s).
+      activeZone = 'Asia/Tokyo';
+      activeOffsetMin = -540;
+      const tokyoWeekday = formatRelativeDate(ts, now);
+      const expectedTokyo = new origIntlDtf(undefined, {
+        weekday: 'short',
+        timeZone: 'Asia/Tokyo',
+      }).format(new Date(ts));
+      assert.notEqual(expectedNy, expectedTokyo);
+      assert.equal(
+        tokyoWeekday,
+        expectedTokyo,
+        'cached Intl.DateTimeFormat must rebuild immediately when timezone offset changes'
+      );
+    } finally {
+      dateProto.getTimezoneOffset = origGetTzOffset;
+      (Intl as { DateTimeFormat: unknown }).DateTimeFormat = origIntlDtf;
+      // Refresh module formatter cache back to the real host timezone.
+      formatRelativeDate(ts, now);
+    }
+  });
+
+  it('F10: PodcastsTabScreen passes computed dateLabel on foreground minute tick so memoized rows update at the 7-day elapsed-ms boundary', () => {
+    // Verify the exact 7-day elapsed-ms boundary shares one calendar dayKey.
+    const pub = new Date(2026, 11, 14, 12, 0, 0).getTime();
+    const beforeCutoff = new Date(2026, 11, 21, 11, 59, 0).getTime();
+    const afterCutoff = new Date(2026, 11, 21, 12, 1, 0).getTime();
+    assert.equal(localCalendarDayKey(beforeCutoff), localCalendarDayKey(afterCutoff));
+    assert.notEqual(formatRelativeDate(pub, beforeCutoff), formatRelativeDate(pub, afterCutoff));
+
+    const src = fs.readFileSync(path.join(repoRoot, 'src/app/(tabs)/podcasts.tsx'), 'utf8');
+    assert.ok(src.includes('dateLabel: string;'), 'PodcastShowRowProps must accept computed dateLabel string');
+    assert.ok(!src.includes('dayKey: number;'), 'PodcastShowRowProps must not rely on calendar-only dayKey');
+    assert.ok(
+      src.includes('dateLabel={formatRelativeDate(item.latestEpisodeDate)}'),
+      'renderPodcastItem must compute fresh dateLabel for memoized PodcastShowRow'
+    );
+  });
+
+  it('DS F1: PodcastDetailScreen scopes all bulk actions to live searchQuery instead of lagging deferredSearchQuery', () => {
+    const src = fs.readFileSync(path.join(repoRoot, 'src/app/podcast/[id].tsx'), 'utf8');
+    assert.ok(src.includes('const getLiveFilteredEpisodes = useCallback('), 'must define getLiveFilteredEpisodes helper');
+    assert.ok(src.includes('const batchScopeEpisodes = useMemo('), 'must define batchScopeEpisodes for open sheet UI');
+
+    // Toolbar Episode Actions check, confirmMarkVisible, runDeleteAllDownloads, Star All, Unstar All, Download All
+    const confirmIdx = src.indexOf('const confirmMarkVisible =');
+    const confirmEnd = src.indexOf('const runDeleteAllDownloads =');
+    assert.ok(confirmIdx > 0 && confirmEnd > confirmIdx);
+    const confirmBlock = src.slice(confirmIdx, confirmEnd);
+    assert.ok(confirmBlock.includes('getLiveFilteredEpisodes()'), 'confirmMarkVisible must scope to live searchQuery');
+    assert.ok(!confirmBlock.includes('filteredEpisodes'), 'confirmMarkVisible must not use deferred filteredEpisodes');
+
+    const deleteEnd = src.indexOf('const handleShareShow =');
+    assert.ok(deleteEnd > confirmEnd);
+    const deleteBlock = src.slice(confirmEnd, deleteEnd);
+    assert.ok(deleteBlock.includes('getLiveFilteredEpisodes()'), 'runDeleteAllDownloads must scope to live searchQuery');
+    assert.ok(!deleteBlock.includes('filteredEpisodes'), 'runDeleteAllDownloads must not use deferred filteredEpisodes');
+
+    const sheetIdx = src.indexOf('title="Episode Actions"');
+    const sheetEnd = src.indexOf('onClose={() => setBatchActionsSheetVisible(false)}', sheetIdx);
+    assert.ok(sheetIdx > 0 && sheetEnd > sheetIdx);
+    const sheetBlock = src.slice(sheetIdx, sheetEnd);
+    assert.ok(sheetBlock.includes('batchScopeEpisodes.length'), 'Episode Actions subtitle must use live count');
+    assert.ok(sheetBlock.includes('getLiveFilteredEpisodes()'), 'Episode Actions handlers must use live filtered episodes');
+    assert.ok(!sheetBlock.includes('filteredEpisodes'), 'Episode Actions sheet must not reference deferred filteredEpisodes');
+  });
+});

@@ -8,7 +8,7 @@
  *  - Bounded Wi-Fi-aware download queue, retention cleanup, Downcast smart playlists & bookmarks
  */
 
-import { AppState } from 'react-native';
+import { AppState, Platform } from 'react-native';
 import { create } from 'zustand';
 import { File, FileMode } from 'expo-file-system';
 import { cacheChapterImages, isChapterImageMissing } from '../engine/storage/chapterImages';
@@ -2314,13 +2314,29 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     ).catch(() => {});
   };
 
-  const runAppIconBadgeSync = (): Promise<void> => {
+  type BadgeSyncOptions = {
+    immediate?: boolean;
+    forceClearWhenDisabled?: boolean;
+  };
+
+  const runAppIconBadgeSync = (options?: { forceClearWhenDisabled?: boolean }): Promise<void> => {
     if (badgeSyncTimer !== null) {
       clearTimeout(badgeSyncTimer);
       badgeSyncTimer = null;
     }
     const seq = ++badgeSyncSeq;
     const s = get();
+    if (
+      !s.settings.showTabBadges &&
+      Platform?.OS === 'android' &&
+      !options?.forceClearWhenDisabled
+    ) {
+      // On Android, Expo Notifications' setBadgeCountAsync(0) calls notificationManager.cancelAll(),
+      // which wipes active episode notifications. Skip routine zero writes when badges are disabled
+      // (while still bumping badgeSyncSeq above to invalidate any stale permission check), and only
+      // clear explicitly when badges are turned off.
+      return Promise.resolve();
+    }
     let unplayed = 0;
     if (s.settings.showTabBadges) {
       const backlog = getBacklogIndex(s.podcasts, s.episodes);
@@ -2339,11 +2355,19 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
   /**
    * Coalesces rapid badge updates (feed refresh batches, star/play taps) within 100ms while
-   * keeping `badgeSyncSeq` serialized writes and flushing immediately on startup, background
-   * exit, badge toggle, or explicit `refreshAppIconBadge()`.
+   * the app is foreground-active. When backgrounded (including background playback where JS
+   * timers are suspended), or on startup, background exit, badge toggle, or explicit
+   * `refreshAppIconBadge()`, submits immediately through the serialized `badgeSyncSeq` writer.
    */
-  const syncAppIconBadge = (immediate = false) => {
-    if (immediate) {
+  const syncAppIconBadge = (options: boolean | BadgeSyncOptions = false) => {
+    const immediate = typeof options === 'boolean' ? options : Boolean(options.immediate);
+    const forceClearWhenDisabled =
+      typeof options === 'boolean' ? false : Boolean(options.forceClearWhenDisabled);
+    if (immediate || forceClearWhenDisabled || !isAppForegroundActive()) {
+      void runAppIconBadgeSync({ forceClearWhenDisabled });
+      return;
+    }
+    if (!get().settings.showTabBadges && Platform?.OS === 'android') {
       void runAppIconBadgeSync();
       return;
     }
@@ -6394,7 +6418,6 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           await applyPendingStatesForPodcast(podcastId);
 
           if (newEpisodeIds.size > 0) {
-            syncAppIconBadge();
             recordLog(
               'info',
               'Refresh',
@@ -6406,10 +6429,17 @@ export const usePineStore = create<PineStoreState>((set, get) => {
               isFirstEpisodeStore,
               mergedPodcast.settings.notificationsEnabled
             );
+            syncAppIconBadge(effects.notify);
             if (effects.notify) {
-              notifyNewEpisodes(mergedPodcast, effects.archive, res.parsed.fallbackGuids, () =>
-                !isStaleOrRemoved() &&
-                get().podcasts.some((p) => p.id === podcastId && p.settings.notificationsEnabled)
+              const fallbackGuids = res.parsed.fallbackGuids;
+              const deliverNotification = () =>
+                notifyNewEpisodes(mergedPodcast, effects.archive, fallbackGuids, () =>
+                  !isStaleOrRemoved() &&
+                  get().podcasts.some((p) => p.id === podcastId && p.settings.notificationsEnabled)
+                );
+              (Platform?.OS === 'android'
+                ? flushAppIconBadge().then(deliverNotification)
+                : deliverNotification()
               ).catch(() => {});
             }
 
@@ -10393,7 +10423,10 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       }
 
       if (patch.showTabBadges !== undefined) {
-        syncAppIconBadge(true);
+        syncAppIconBadge({
+          immediate: true,
+          forceClearWhenDisabled: !next.showTabBadges,
+        });
       }
 
       if (patch.wifiOnlyStreaming === true) {
@@ -10442,9 +10475,14 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         get().runRetentionCleanupAll().catch(() => {});
       }
 
-      const playbackRateChanged =
+      const defaultSpeedChanged =
         patch.defaultPlaybackSpeed !== undefined &&
         next.defaultPlaybackSpeed !== prev.defaultPlaybackSpeed;
+      const explicitSpeedNeedsCheck =
+        patch.defaultPlaybackSpeed !== undefined &&
+        (defaultSpeedChanged ||
+          (get().playback.currentEpisodeId !== null &&
+            get().playback.playbackSpeed !== next.defaultPlaybackSpeed));
       const lockScreenOptionsChanged =
         (patch.skipForwardSeconds !== undefined &&
           next.skipForwardSeconds !== prev.skipForwardSeconds) ||
@@ -10455,7 +10493,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         (patch.remoteMediaSkip !== undefined &&
           next.remoteMediaSkip !== prev.remoteMediaSkip);
 
-      if (playbackRateChanged || lockScreenOptionsChanged) {
+      if (explicitSpeedNeedsCheck || lockScreenOptionsChanged) {
         const curEp = findEpisodeById(get().episodes, get().playback.currentEpisodeId);
         if (curEp) {
           const podcast = findPodcastById(get().podcasts, curEp.podcastId);
@@ -10465,9 +10503,10 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             get().playback.activeMediaType
           );
           if (
-            playbackRateChanged &&
+            explicitSpeedNeedsCheck &&
             (podcast?.settings.playbackSpeed === null ||
-              podcast?.settings.playbackSpeed === undefined)
+              podcast?.settings.playbackSpeed === undefined) &&
+            (defaultSpeedChanged || get().playback.playbackSpeed !== rules.playbackSpeed)
           ) {
             const appliedRate = audioController.applyPlaybackRate(rules.playbackSpeed);
             set((s) => ({ playback: { ...s.playback, playbackSpeed: appliedRate } }));

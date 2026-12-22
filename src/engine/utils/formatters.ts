@@ -164,22 +164,28 @@ export function formatKilobytes(bytes: number): string {
 
 const LOCALE_CACHE_TTL_MS = 60_000;
 let cachedDateFormatterKey: string | null = null;
+let cachedTzOffsetMin: number | null = null;
 let lastLocaleCheckAt = 0;
 let cachedWeekdayFmt: Intl.DateTimeFormat | null = null;
 let cachedMonthDayFmt: Intl.DateTimeFormat | null = null;
 let cachedMonthDayYearFmt: Intl.DateTimeFormat | null = null;
 
-function ensureDateFormatters(): boolean {
+function ensureDateFormatters(tzOffsetMin: number): boolean {
   if (typeof Intl === 'undefined' || typeof Intl.DateTimeFormat !== 'function') {
     return false;
   }
   const nowWall = Date.now();
-  if (cachedDateFormatterKey !== null && nowWall - lastLocaleCheckAt < LOCALE_CACHE_TTL_MS) {
+  if (
+    cachedDateFormatterKey !== null &&
+    cachedTzOffsetMin === tzOffsetMin &&
+    nowWall - lastLocaleCheckAt < LOCALE_CACHE_TTL_MS
+  ) {
     return true;
   }
   lastLocaleCheckAt = nowWall;
+  cachedTzOffsetMin = tzOffsetMin;
   const resolved = new Intl.DateTimeFormat().resolvedOptions();
-  const nextKey = `${resolved.locale ?? ''}|${resolved.timeZone ?? ''}`;
+  const nextKey = `${resolved.locale ?? ''}|${resolved.timeZone ?? tzOffsetMin}`;
   if (nextKey !== cachedDateFormatterKey) {
     cachedDateFormatterKey = nextKey;
     cachedWeekdayFmt = null;
@@ -219,7 +225,7 @@ export function formatRelativeDate(timestampMs: number, nowMs = Date.now()): str
   if (isYesterday) return 'Yesterday';
 
   const daysAgo = Math.floor(diffMs / 86400000);
-  const hasIntl = ensureDateFormatters();
+  const hasIntl = ensureDateFormatters(now.getTimezoneOffset());
   if (daysAgo > 0 && daysAgo < 7) {
     if (hasIntl) {
       cachedWeekdayFmt ??= new Intl.DateTimeFormat(undefined, { weekday: 'short' });

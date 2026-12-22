@@ -553,9 +553,11 @@ export function countPlaylistMatches(params: {
   const nowMs = params.nowMs ?? Date.now();
   let maxEpisodes = 0;
   if (rules.maxEpisodes && rules.maxEpisodes > 0) {
-    // Match `Array.prototype.slice(0, rules.maxEpisodes)` integer truncation (e.g. 0.5 -> 0, 1.5 -> 1).
-    const truncated = Number.isFinite(rules.maxEpisodes)
-      ? Math.trunc(rules.maxEpisodes)
+    // Match `Array.prototype.slice(0, rules.maxEpisodes)` numeric coercion and integer truncation
+    // (e.g. "1" -> 1, "1.5" -> 1, 0.5 -> 0).
+    const numericLimit = Number(rules.maxEpisodes);
+    const truncated = Number.isFinite(numericLimit)
+      ? Math.trunc(numericLimit)
       : Number.POSITIVE_INFINITY;
     if (truncated <= 0) return 0;
     maxEpisodes = truncated;

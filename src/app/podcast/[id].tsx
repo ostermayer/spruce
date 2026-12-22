@@ -245,29 +245,45 @@ export default function PodcastDetailScreen() {
     });
   }, [podcastEpisodes, sortOrder]);
 
+  const inTabEpisodes = useMemo(
+    () =>
+      sortedPodcastEpisodes.filter((ep) => {
+        if (filterTab === 'unplayed' && !countsAsUnplayed(ep, backlog)) return false;
+        if (filterTab === 'downloaded' && ep.downloadStatus !== 'downloaded') return false;
+        return true;
+      }),
+    [sortedPodcastEpisodes, filterTab, backlog]
+  );
+
   // Direct matches drive counts and batch actions; Super Search matches are only listed.
   const episodeMatches = useMemo(() => {
-    const inTab = sortedPodcastEpisodes.filter((ep) => {
-      if (filterTab === 'unplayed' && !countsAsUnplayed(ep, backlog)) return false;
-      if (filterTab === 'downloaded' && ep.downloadStatus !== 'downloaded') return false;
-      return true;
-    });
-    if (!deferredSearchQuery.trim()) return { direct: inTab, related: [] as Episode[] };
+    if (!deferredSearchQuery.trim()) return { direct: inTabEpisodes, related: [] as Episode[] };
     return splitHits(
-      searchShowEpisodes(inTab, deferredSearchQuery, {
+      searchShowEpisodes(inTabEpisodes, deferredSearchQuery, {
         extraTerms: superSearchTerms,
         order: 'original',
       })
     );
-  }, [sortedPodcastEpisodes, filterTab, deferredSearchQuery, superSearchTerms, backlog]);
+  }, [inTabEpisodes, deferredSearchQuery, superSearchTerms]);
   const filteredEpisodes: Episode[] = episodeMatches.direct;
+  // Bulk actions always scope to the live `searchQuery`, never a lagging `deferredSearchQuery`.
+  const getLiveFilteredEpisodes = useCallback((): Episode[] => {
+    const trimmedLive = searchQuery.trim();
+    if (trimmedLive === deferredSearchQuery.trim()) return filteredEpisodes;
+    if (!trimmedLive) return inTabEpisodes;
+    return splitHits(searchShowEpisodes(inTabEpisodes, searchQuery, { order: 'original' })).direct;
+  }, [searchQuery, deferredSearchQuery, filteredEpisodes, inTabEpisodes]);
+  const batchScopeEpisodes = useMemo(
+    () => (batchActionsSheetVisible ? getLiveFilteredEpisodes() : filteredEpisodes),
+    [batchActionsSheetVisible, getLiveFilteredEpisodes, filteredEpisodes]
+  );
   const hasDownloadable = useMemo(
     () =>
       !podcast?.isImportedMedia &&
-      filteredEpisodes.some(
+      batchScopeEpisodes.some(
         (e) => e.downloadStatus === 'not_downloaded' || e.downloadStatus === 'failed'
       ),
-    [podcast?.isImportedMedia, filteredEpisodes]
+    [podcast?.isImportedMedia, batchScopeEpisodes]
   );
   const listedEpisodes = useMemo(
     () => [...episodeMatches.direct, ...episodeMatches.related],
@@ -480,18 +496,20 @@ export default function PodcastDetailScreen() {
   const isBacklog = (ep: Episode) => isBacklogEpisode(ep, backlog);
 
   const confirmMarkVisible = (played: boolean) => {
+    const targets = getLiveFilteredEpisodes();
     confirmMarkEpisodes(
-      filteredEpisodes,
+      targets,
       played,
-      () => batchMarkEpisodesPlayed(filteredEpisodes.map((e) => e.id), played),
+      () => batchMarkEpisodesPlayed(targets.map((e) => e.id), played),
       isBacklog
     );
   };
 
   const runDeleteAllDownloads = () => {
+    const targets = getLiveFilteredEpisodes();
     const deletableIds = podcast.isImportedMedia
       ? []
-      : filteredEpisodes
+      : targets
           .filter(
             (e) =>
               e.downloadStatus === 'downloaded' &&
@@ -752,7 +770,7 @@ export default function PodcastDetailScreen() {
 
         <TouchableOpacity
           onPress={() => {
-            if (filteredEpisodes.length === 0) {
+            if (getLiveFilteredEpisodes().length === 0) {
               Alert.alert('No Episodes', 'No episodes in the current view.');
               return;
             }
@@ -903,7 +921,7 @@ export default function PodcastDetailScreen() {
         visible={batchActionsSheetVisible}
         title="Episode Actions"
         subtitle={episodeBatchScopeLabel(
-          filteredEpisodes.length,
+          batchScopeEpisodes.length,
           filterTab,
           searchQuery.trim().length > 0
         )}
@@ -933,7 +951,7 @@ export default function PodcastDetailScreen() {
             icon: 'star',
             onPress: () =>
               batchSetEpisodesLocked(
-                filteredEpisodes.map((e) => e.id),
+                getLiveFilteredEpisodes().map((e) => e.id),
                 true
               ).catch(() => {}),
           },
@@ -942,7 +960,7 @@ export default function PodcastDetailScreen() {
             icon: 'star-outline',
             onPress: () =>
               batchSetEpisodesLocked(
-                filteredEpisodes.map((e) => e.id),
+                getLiveFilteredEpisodes().map((e) => e.id),
                 false
               ).catch(() => {}),
           },
@@ -954,7 +972,7 @@ export default function PodcastDetailScreen() {
                   onPress: () => {
                     const downloadableIds = podcast.isImportedMedia
                       ? []
-                      : filteredEpisodes
+                      : getLiveFilteredEpisodes()
                           .filter(
                             (e) =>
                               e.downloadStatus === 'not_downloaded' ||

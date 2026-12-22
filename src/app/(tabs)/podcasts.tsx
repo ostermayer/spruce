@@ -32,7 +32,7 @@ import {
 } from '../../components/SwipeToDeleteRow';
 import { STARTER_PODCASTS } from '../../engine/discovery/directoryService';
 import { resolvePodcastArtwork } from '../../engine/utils/artwork';
-import { formatRelativeDate, localCalendarDayKey } from '../../engine/utils/formatters';
+import { formatRelativeDate } from '../../engine/utils/formatters';
 import { countsAsUnplayed, getBacklogIndex } from '../../engine/library/backlog';
 import { createSearcher, splitHits } from '../../engine/search/localSearch';
 import {
@@ -82,9 +82,12 @@ interface PodcastSection {
   data: PodcastListItem[];
 }
 
-function formatShowSubline(item: PodcastListItem, dayKey?: number): string {
-  void dayKey;
-  const datePart = formatRelativeDate(item.latestEpisodeDate);
+function currentDateClockKey(): string {
+  const now = new Date();
+  return `${Math.floor(now.getTime() / 60_000)}|${now.getTimezoneOffset()}`;
+}
+
+function formatShowSubline(item: PodcastListItem, dateLabel: string): string {
   const statusParts: string[] = [];
   if (item.unplayedCount > 0) {
     statusParts.push(`${item.unplayedCount} unplayed`);
@@ -98,12 +101,12 @@ function formatShowSubline(item: PodcastListItem, dayKey?: number): string {
       : item.totalCount > 0
         ? 'All played'
         : 'No Episodes';
-  return datePart ? `${datePart} · ${statusStr}` : statusStr;
+  return dateLabel ? `${dateLabel} · ${statusStr}` : statusStr;
 }
 
 interface PodcastShowRowProps {
   item: PodcastListItem;
-  dayKey: number;
+  dateLabel: string;
   muted: boolean;
   editMode: boolean;
   editingPriority: boolean;
@@ -115,7 +118,7 @@ interface PodcastShowRowProps {
 
 const PodcastShowRow = React.memo(function PodcastShowRow({
   item,
-  dayKey,
+  dateLabel,
   muted,
   editMode,
   editingPriority,
@@ -229,7 +232,7 @@ const PodcastShowRow = React.memo(function PodcastShowRow({
           >
             {editingPriority
               ? `Priority: ${priorityLabelOf(priorityLevel)}`
-              : formatShowSubline(item, dayKey)}
+              : formatShowSubline(item, dateLabel)}
           </Text>
         </View>
 
@@ -332,17 +335,18 @@ export default function PodcastsTabScreen() {
     setRefreshedText(formatRefreshedSubtitle(lastRefreshedMs, isRefreshingAll));
   }
 
-  const [dayKey, setDayKey] = useState(() => localCalendarDayKey());
+  const [dateClockKey, setDateClockKey] = useState(currentDateClockKey);
 
-  // Invalidate memoized show rows when local calendar day rolls over across midnight or on foreground return.
+  // Re-evaluate show date labels every minute while visible & active (and on foreground return
+  // or timezone change) so memoized rows update across both midnight and the 7-day elapsed-ms cutoff.
   useEffect(() => {
     if (!isFocused || !appActive) return;
-    const syncDay = () => {
-      const next = localCalendarDayKey();
-      setDayKey((prev) => (prev === next ? prev : next));
+    const syncClock = () => {
+      const next = currentDateClockKey();
+      setDateClockKey((prev) => (prev === next ? prev : next));
     };
-    syncDay();
-    const id = setInterval(syncDay, 60_000);
+    syncClock();
+    const id = setInterval(syncClock, 60_000);
     return () => clearInterval(id);
   }, [isFocused, appActive]);
 
@@ -650,21 +654,24 @@ export default function PodcastsTabScreen() {
   );
 
   const renderPodcastItem = useCallback(
-    ({ item, section }: { item: PodcastListItem; section: PodcastSection }) => (
-      <PodcastShowRow
-        item={item}
-        dayKey={dayKey}
-        muted={section.isPlayedSection}
-        editMode={editMode}
-        editingPriority={editingPriority}
-        theme={theme}
-        onOpenPodcast={handleOpenPodcast}
-        onUnsubscribe={handleConfirmUnsubscribe}
-        onStepPriority={handleStepPriority}
-      />
-    ),
+    ({ item, section }: { item: PodcastListItem; section: PodcastSection }) => {
+      void dateClockKey;
+      return (
+        <PodcastShowRow
+          item={item}
+          dateLabel={formatRelativeDate(item.latestEpisodeDate)}
+          muted={section.isPlayedSection}
+          editMode={editMode}
+          editingPriority={editingPriority}
+          theme={theme}
+          onOpenPodcast={handleOpenPodcast}
+          onUnsubscribe={handleConfirmUnsubscribe}
+          onStepPriority={handleStepPriority}
+        />
+      );
+    },
     [
-      dayKey,
+      dateClockKey,
       editMode,
       editingPriority,
       theme,

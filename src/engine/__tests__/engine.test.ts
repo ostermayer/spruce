@@ -74,7 +74,7 @@ import {
   normalizeSmartSpeedLevel,
   SMART_SPEED_PROFILES,
 } from '../playback/smartSpeedProfiles';
-import { normalizeBackupSettings } from '../sync/backupValidation';
+import { normalizeBackupPlaylist, normalizeBackupSettings } from '../sync/backupValidation';
 import {
   applySoftLimiter,
   computeBidirectionalAgcTargetDb,
@@ -4194,6 +4194,39 @@ describe('Perf quick wins R1: fractional maxEpisodes truncation (F16)', () => {
         nowMs: 3000,
       });
       assert.equal(actual, expected, `maxEpisodes=${maxEpisodes}`);
+    }
+  });
+
+  it('F9: countPlaylistMatches coerces restored numeric-string and primitive maxEpisodes identically to evaluatePlaylist slice', () => {
+    const pod = makePodcast({ id: 'pod_str_limit', subscribedAt: 0 });
+    const eps = [
+      makeEpisode({ id: 's1', podcastId: 'pod_str_limit', pubDate: 3000, isPlayed: false }),
+      makeEpisode({ id: 's2', podcastId: 'pod_str_limit', pubDate: 2000, isPlayed: false }),
+      makeEpisode({ id: 's3', podcastId: 'pod_str_limit', pubDate: 1000, isPlayed: false }),
+    ];
+    const podcastsById = { [pod.id]: pod };
+    for (const rawLimit of ['1', '1.5', '0.5', '0', '-1', 'Infinity', 'abc', true]) {
+      const restored = normalizeBackupPlaylist(
+        {
+          id: 'pl_str_limit',
+          name: 'Restored',
+          isSmart: true,
+          rules: { ...DEFAULT_SMART_RULES, playStatus: 'any', maxEpisodes: rawLimit },
+        },
+        0
+      );
+      assert.ok(restored && restored.rules);
+      const expected = evaluatePlaylist(restored, eps, podcastsById, 4000).length;
+      const preview = countPlaylistMatches({
+        isSmart: true,
+        rules: restored.rules,
+        episodes: eps,
+        podcastsById,
+        nowMs: 4000,
+      });
+      const summary = evaluatePlaylistSummary(restored, eps, podcastsById, 4000).count;
+      assert.equal(preview, expected, `preview mismatch for maxEpisodes=${JSON.stringify(rawLimit)}`);
+      assert.equal(summary, expected, `summary mismatch for maxEpisodes=${JSON.stringify(rawLimit)}`);
     }
   });
 
