@@ -8968,4 +8968,190 @@ describe('Caching fixes Round 2 — Astra F1, F4, F5, F6, F11', () => {
       h.cleanup();
     }
   });
+
+  it('Carbon Phase 2 Blocker 1: offline 120s trigger does not burn notesNotifiedEpisodeIds and in-place resume retries online', async () => {
+    const storeSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../../src/store/usePineStore.ts'),
+      'utf8'
+    );
+    const triggerStart = storeSrc.indexOf('const triggerPineNotesCapture = ');
+    const triggerEnd = storeSrc.indexOf('const flushSmartSpeedSaved = ', triggerStart);
+    assert.ok(triggerStart !== -1 && triggerEnd > triggerStart);
+    const triggerFn = storeSrc.slice(triggerStart, triggerEnd);
+    const offlineGuardIdx = triggerFn.indexOf("if (get().networkBlockKind === 'offline') return;");
+    const addNotifiedIdx = triggerFn.indexOf('notesNotifiedEpisodeIds.add(episode.id);');
+    assert.ok(
+      offlineGuardIdx !== -1 && addNotifiedIdx !== -1 && offlineGuardIdx < addNotifiedIdx,
+      'triggerPineNotesCapture must check offline BEFORE adding to notesNotifiedEpisodeIds'
+    );
+
+    // In-place resume (`togglePlayPause` both local-switch and direct play) and `external_resume` clear `notesNotifiedEpisodeIds`.
+    const extStart = storeSrc.indexOf("if (transition !== 'external_resume') return;");
+    const extEnd = storeSrc.indexOf('audioController.setSmartSpeedListener', extStart);
+    assert.ok(extStart !== -1 && extEnd > extStart);
+    assert.ok(
+      storeSrc.slice(extStart, extEnd).includes('notesNotifiedEpisodeIds.delete(ep.id);'),
+      'external_resume must clear notesNotifiedEpisodeIds so online resume retries Automatic Notes'
+    );
+
+    const toggleStart = storeSrc.indexOf("if (switchResult === 'switched') {");
+    const toggleEnd = storeSrc.indexOf('audioController.play();', toggleStart);
+    assert.ok(toggleStart !== -1 && toggleEnd > toggleStart);
+    const toggleSlice = storeSrc.slice(toggleStart, toggleEnd);
+    assert.equal(
+      toggleSlice.split('notesNotifiedEpisodeIds.delete(epId);').length - 1,
+      2,
+      'togglePlayPause must clear notesNotifiedEpisodeIds on both local-switch resume and standard in-place resume'
+    );
+
+    // Also verify onEpisodeListened returns null (not an unpersisted baseNote) when aborted mid-flight.
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    let releaseLookup: (() => void) | null = null;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/api/notes/lookup')) {
+        await new Promise<void>((resolve) => {
+          releaseLookup = resolve;
+        });
+        return new Response(JSON.stringify({ status: 'miss' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    const store = h.notesService.usePineNotesStore;
+    store.setState({ initialized: true, wallet: fundedWallet, preferences: autoPrefs });
+    const api = store.getState() as unknown as {
+      onEpisodeListened: (input: Record<string, unknown>) => Promise<EpisodeNote | null>;
+      pauseJobPolling: () => void;
+    };
+    const ep = {
+      episodeId: 'ep-r2-b1',
+      podcastId: 'pod-b1',
+      podcastTitle: 'Show',
+      episodeTitle: 'Abort Null Ep',
+      feedUrl: 'https://feeds.example.com/b1.xml',
+      episodeGuid: 'guid-r2-b1',
+      mediaUrl: 'https://cdn.example.com/b1.mp3',
+      durationSec: 1800,
+    };
+
+    try {
+      const p = api.onEpisodeListened(ep);
+      for (let i = 0; i < 50 && !releaseLookup; i += 1) await new Promise((r) => setImmediate(r));
+      assert.ok(releaseLookup);
+      store.setState({ preferences: { ...autoPrefs, autoCaptureListened: false } });
+      releaseLookup!();
+      const res = await p;
+      assert.equal(res, null, 'mid-flight aborted onEpisodeListened must return null, never a phantom unpersisted baseNote');
+    } finally {
+      if (releaseLookup) (releaseLookup as () => void)();
+      api.pauseJobPolling();
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+
+  it('Carbon Phase 2 Blocker 2: wallet switch mid-/queue never stores Wallet A jobId or polls/bills Wallet B', async () => {
+    const h = createNotesRuntimeHarness();
+    const origFetch = globalThis.fetch;
+    const keyA = SAMPLE_CREDIT_KEY;
+    const keyB = `pine_${'d'.repeat(64)}`;
+    let releaseQueue: (() => void) | null = null;
+    const polledUrls: { url: string; auth: string }[] = [];
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const auth = new Headers(init?.headers).get('authorization') ?? '';
+      if (url.endsWith('/api/notes/wallet/balance') || url.endsWith('/api/notes/wallet')) {
+        return new Response(JSON.stringify({ balanceMicros: 800_000, balanceUsd: 0.8 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/notes/archive/list')) {
+        return new Response(JSON.stringify({ items: [], totalBytes: 0, estimatedMonthlyMicros: 0 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/notes/lookup')) {
+        return new Response(JSON.stringify({ status: 'miss' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/notes/queue')) {
+        await new Promise<void>((resolve) => {
+          releaseQueue = resolve;
+        });
+        return new Response(JSON.stringify({ status: 'queued', jobId: 'job-owned-by-wallet-A' }), {
+          status: 202,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/notes/jobs/')) {
+        polledUrls.push({ url, auth });
+        return new Response(JSON.stringify({ status: 'processing', jobId: 'job-owned-by-wallet-A' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    const store = h.notesService.usePineNotesStore;
+    store.setState({ initialized: true, wallet: { ...fundedWallet, creditKey: keyA }, preferences: autoPrefs });
+    const api = store.getState() as unknown as {
+      captureEpisodeNow: (input: Record<string, unknown>, opts?: Record<string, unknown>) => Promise<EpisodeNote>;
+      restoreCreditKey: (k: string) => Promise<NotesWalletState>;
+      pollPendingJobs: () => Promise<{ completed: number; failed: number }>;
+      pauseJobPolling: () => void;
+    };
+    const ep = {
+      episodeId: 'ep-r2-b2',
+      podcastId: 'pod-b2',
+      podcastTitle: 'Members Show',
+      episodeTitle: 'Wallet Switch Queue Ep',
+      feedUrl: 'https://members.example.com/b2.xml?token=secret',
+      episodeGuid: 'guid-r2-b2',
+      mediaUrl: 'https://cdn.example.com/sig-a/b2.mp3',
+      durationSec: 1800,
+    };
+    const epKey = computeEpisodeKey({ feedUrl: ep.feedUrl, guid: ep.episodeGuid });
+
+    try {
+      // 1. Wallet A starts capture -> lookup misses -> `/queue` is dispatched under Wallet A.
+      const p = api.captureEpisodeNow(ep, { isAutoCapture: true });
+      for (let i = 0; i < 50 && !releaseQueue; i += 1) await new Promise((r) => setImmediate(r));
+      assert.ok(releaseQueue, '/queue dispatched under Wallet A');
+
+      // 2. While Wallet A's `/queue` is in flight, listener switches to Wallet B.
+      await api.restoreCreditKey(keyB);
+      assert.equal(store.getState().wallet.creditKey, keyB);
+
+      // 3. Wallet A's `/queue` responds `{ status: 'queued', jobId: 'job-owned-by-wallet-A' }`.
+      releaseQueue!();
+      await p;
+
+      const saved = store.getState().notesByKey[epKey];
+      assert.ok(saved, 'pinned note persisted as pending_backfill to preserve original server key');
+      assert.equal(saved?.status, 'pending_backfill', 'must NOT save status queued under Wallet B');
+      assert.equal(saved?.jobId, undefined, 'must NOT save Wallet A jobId under Wallet B');
+      assert.equal(saved?.mediaUrl, ep.mediaUrl, 'original private mediaUrl stays pinned');
+      assert.ok(saved?.privateSourceHash, 'original privateSourceHash stays pinned');
+
+      // 4. Polling under Wallet B MUST NOT touch Wallet A's jobId!
+      await api.pollPendingJobs();
+      assert.equal(polledUrls.length, 0, 'pollPendingJobs under Wallet B must NEVER poll Wallet A jobId');
+    } finally {
+      if (releaseQueue) (releaseQueue as () => void)();
+      api.pauseJobPolling();
+      globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
 });

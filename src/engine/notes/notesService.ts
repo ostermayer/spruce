@@ -2976,7 +2976,8 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       }
 
       try {
-        return await get().captureEpisodeNow(input, { isAutoCapture: true });
+        const captured = await get().captureEpisodeNow(input, { isAutoCapture: true });
+        return get().notes.some((n) => n.episodeKey === captured.episodeKey) ? captured : null;
       } catch (err) {
         if (err instanceof NotesApiError && err.code === 'INSUFFICIENT_CREDITS') {
           return get().notes.find((n) => n.episodeKey === episodeKey) ?? null;
@@ -3152,15 +3153,14 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
             allowPrivateOverride: entry.allowPrivateOverride,
           });
 
+        const hasWalletChanged = (): boolean =>
+          keySaveInFlight !== null ||
+          !walletEpoch.isCurrent(startWalletEpoch) ||
+          get().wallet.creditKey !== startCreditKey;
+
         const isAutoCaptureAborted = (): boolean => {
           if (!isEffectiveAuto()) return false;
-          if (
-            keySaveInFlight !== null ||
-            !walletEpoch.isCurrent(startWalletEpoch) ||
-            get().wallet.creditKey !== startCreditKey
-          ) {
-            return true;
-          }
+          if (hasWalletChanged()) return true;
           const livePrefs = get().preferences;
           if (!livePrefs.autoCaptureListened) return true;
           if (isPodcastExcludedFromNotes(sentNote.feedUrl, livePrefs.excludedFeedUrls)) {
@@ -3243,16 +3243,36 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           const { answer, note } = result;
           if (answer.status === 'ready') {
             await persistBalanceUpdate(sent, answer.balanceMicros, answer.balanceUsd);
+            return await saveServerReadyNote(note, answer.note);
           }
-          // Re-check mid-flight exclusion / auto-capture / wallet / privacy changes for unbilled
-          // in-flight job adoption only: a `/lookup` `ready` hit and any `/queue` response are
-          // already billed, so always persist them (Round 2 Astra F4).
-          if (result.via === 'lookup' && answer.status !== 'ready' && isAutoCaptureAborted()) {
+          // Never store an old wallet's `jobId` under a newly active/disconnected wallet:
+          // `pollPendingJobs` would poll it with the new key and could bill the new wallet
+          // half-price on completion. Preserve the pinned key/source as `pending_backfill`
+          // for `/queue` (or manual `/lookup`) without polling (Round 2 Carbon Phase 2).
+          if (hasWalletChanged()) {
+            if (result.via === 'queue' || !isEffectiveAuto()) {
+              const saved = await persistNoteUnlessDeleted(
+                {
+                  ...note,
+                  status: 'pending_backfill',
+                  jobId: undefined,
+                  provider: undefined,
+                  etaSeconds: undefined,
+                  errorMessage: undefined,
+                  updatedAt: Date.now(),
+                },
+                startDeleteGen
+              );
+              return saved ?? existing ?? note;
+            }
             return existing ?? baseNote;
           }
-          return answer.status === 'ready'
-            ? await saveServerReadyNote(note, answer.note)
-            : await saveInFlightNote(note, answer);
+          // Re-check mid-flight exclusion / auto-capture / privacy changes for unbilled
+          // in-flight job adoption only.
+          if (result.via === 'lookup' && isAutoCaptureAborted()) {
+            return existing ?? baseNote;
+          }
+          return await saveInFlightNote(note, answer);
         } catch (err) {
           if (blockedBeforeDispatch !== null) {
             if (isEffectiveAuto()) return existing ?? baseNote;

@@ -3087,6 +3087,9 @@ export const usePineStore = create<PineStoreState>((set, get) => {
   const triggerPineNotesCapture = (episode: Episode, podcast: Podcast | undefined) => {
     // A session-only archived copy streams from a short-lived private link: never send it.
     if (isArchivePlaybackEpisode(episode)) return;
+    // Offline listens store nothing and must not burn the session trigger so reconnecting
+    // while listening or resuming online can still capture Automatic Notes (ADR-056).
+    if (get().networkBlockKind === 'offline') return;
     if (notesNotifiedEpisodeIds.has(episode.id)) return;
     notesNotifiedEpisodeIds.add(episode.id);
     usePineNotesStore
@@ -4445,6 +4448,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     if (transition !== 'external_resume') return;
     // A play from the lock screen, a headset, CarPlay or Android Auto plays it again (round 17).
     releaseGPodderMark(ep.id);
+    notesNotifiedEpisodeIds.delete(ep.id);
     stickyPlaybackError = false;
     // While YouTube plays inline, the handback seeks the podcast to the video's time: no
     // Resume-Back or switch to a local file races it.
@@ -9014,6 +9018,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         const switchResult = await trySwitchCurrentToLocalFile(targetResumePosMs, true);
         if (switchResult === 'switched') {
           noteListenerAction();
+          notesNotifiedEpisodeIds.delete(epId);
           if (
             options?.warmVideoLookup &&
             get().playback.isPlaying &&
@@ -9042,6 +9047,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         set((s) => ({ playback: { ...s.playback, positionMs: resumeBackMs } }));
       }
       if (resumeReqId !== playRequestCounter || activePlaybackGen !== resumeGen) return;
+      notesNotifiedEpisodeIds.delete(epId);
       pausedAtMs = null;
       // The listener plays it again (round 17): the status rule cannot tell, as this resume
       // marks the player playing before its status arrives.
