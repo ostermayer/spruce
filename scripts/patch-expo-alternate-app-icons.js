@@ -15,13 +15,15 @@ const androidSources = [
   '1bb58cf3da690c135e3073013236ce21f7aca5619142a761761d60b5873a1d2a',
 ];
 const badge = 'android/src/main/java/expo/modules/notifications/badge/BadgeHelper.kt';
-const badgeSources = ['876e6b023095228b84a9ac181c05021f1b0c1f1afff6115bd57a4c1e0b42414e'];
+const previousBadge = '2e4740b08f781177df9e1ae2e7a4962b4ae46497d9edffbcd71f35209023347c';
+const badgeSources = ['876e6b023095228b84a9ac181c05021f1b0c1f1afff6115bd57a4c1e0b42414e', previousBadge];
 
 function replaceMethods(writes, file, hashes, anchor, template) {
   const source = fs.readFileSync(file, 'utf8');
   const methods = fs.readFileSync(path.join(__dirname, 'app-icons', template), 'utf8');
   if (source.endsWith(methods)) return;
   const digest = crypto.createHash('sha256').update(source).digest('hex');
+  if (digest === previousBadge) anchor = '  // Spruce launcher badges.';
   if (!hashes.includes(digest) || !source.includes(anchor)) {
     throw new Error(file + ' changed upstream. Check the Spruce launcher patch.');
   }

@@ -458,6 +458,11 @@ describe('Alternate app icons postinstall', () => {
     assert.match(android, /single \{ it\.enabled \}/);
     const badgeSource = fs.readFileSync(helper, 'utf8');
     assert.match(badgeSource, /CATEGORY_LAUNCHER[\s\S]*executeBadge\(context, component, badgeCount\)/);
+    assert.match(badgeSource, /Build\.MANUFACTURER\.uppercase\(java\.util\.Locale\.ROOT\)/);
+    // Simulate a checkout already patched by the preceding Spruce release.
+    fs.writeFileSync(helper, badgeSource.replace('uppercase(java.util.Locale.ROOT)', 'uppercase()'));
+    assert.equal(patch().status, 0);
+    assert.equal(fs.readFileSync(helper, 'utf8'), badgeSource);
     assert.doesNotMatch(badgeSource, /ShortcutBadger\.applyCount|cancelAll\(/);
     assert.doesNotMatch(android, /printStackTrace|\?: return/);
     assert.match(ios, /onMain \{ UIApplication\.shared\.supportsAlternateIcons \}/);

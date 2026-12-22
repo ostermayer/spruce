@@ -312,3 +312,45 @@ it('refreshes the Android badge after a verified switch, even if the picker unmo
   assert.equal(updates, 1);
   assert.match(read('src/components/useAppIcon.ts'), /refreshAppIconBadge\(\)/);
 });
+
+it('allows repair back to the original icon immediately after a partial switch or failed verification', async () => {
+  const target: IconChoice = { picture: 'nightSky', color: 'ember' };
+  for (const reject of [true, false]) {
+    for (const result of [undefined, '', 'Unknown', 'RetroAurora', 'ambiguous']) {
+      let repair = false;
+      const picker = createSingleFlightIconSwitcher({
+        setAlternateAppIcon: async name => {
+          if (reject && !repair) throw Error('partial switch');
+          return name;
+        },
+        getAppIconName: () => {
+          if (repair) return 'Default';
+          if (result === 'ambiguous') throw Error('two aliases');
+          return result;
+        },
+      });
+      assert.equal((await picker.apply(target)).status, 'failed');
+      assert.deepEqual(picker.getSnapshot().selected, target);
+      assert.equal(picker.getSnapshot().error, APP_ICON_SWITCH_ERROR);
+      picker.pickPicture('classic');
+      picker.pickColor('forest');
+      assert.ok(canApply(picker.getSnapshot()), 'repair must not need a focus change');
+      repair = true;
+      assert.equal((await picker.apply(DEFAULT_ICON_CHOICE)).status, 'ok');
+      assert.equal(canApply(picker.getSnapshot()), false);
+    }
+  }
+});
+
+it('verifies the old icon after rejection before disabling an unnecessary reset', async () => {
+  let reads = 0;
+  const picker = createSingleFlightIconSwitcher({
+    getAppIconName: () => { reads++; return null; },
+    setAlternateAppIcon: async () => { throw Error('rejected'); },
+  });
+  await picker.apply({ picture: 'nightSky', color: 'ember' });
+  assert.equal(reads, 1);
+  picker.pickPicture('classic');
+  picker.pickColor('forest');
+  assert.equal(canApply(picker.getSnapshot()), false);
+});

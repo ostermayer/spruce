@@ -139,6 +139,19 @@ export function createSingleFlightIconSwitcher(
 ): SingleFlightIconSwitcher {
   let state = initialPickerState(DEFAULT_ICON_CHOICE);
   const listeners = new Set<() => void>();
+  function readCurrent(): IconChoice | undefined {
+    try {
+      const name = adapter.getAppIconName();
+      const choice = iconChoiceFromNative(name);
+      // Unknown aliases also map to Classic for display. They cannot
+      // confirm that the default alias is actually the only active one.
+      if (nativeIconName(choice) === (name === 'Default' ? null : name)) return choice;
+    } catch {
+      // A partial switch can leave more than one active alias.
+    }
+    return undefined;
+  }
+
   function publish(next: AppIconPickerState) {
     if (next === state) return;
     state = next;
@@ -154,15 +167,8 @@ export function createSingleFlightIconSwitcher(
     },
     refresh() {
       if (state.applying) return;
-      let name;
-      try {
-        name = adapter.getAppIconName();
-      } catch {
-        // Keep the last verified choice. A fresh ambiguous read must also
-        // allow an explicit reset to repair a multi-alias installation.
-      }
-      publish(name === undefined ? { ...state, uncertain: true }
-        : syncCurrentIcon(state, iconChoiceFromNative(name)));
+      const current = readCurrent();
+      publish(current ? syncCurrentIcon(state, current) : { ...state, uncertain: true });
     },
     endBrowse() {
       if (!state.applying) publish({ ...state, selected: state.current, error: null });
@@ -173,15 +179,17 @@ export function createSingleFlightIconSwitcher(
       if (state.applying) return { status: 'ignored' };
       publish({ ...state, selected: choice, applying: true, error: null });
       const target = nativeIconName(choice);
-      let ok = false;
+      let accepted = false;
       try {
         await adapter.setAlternateAppIcon(target);
-        const observed = adapter.getAppIconName();
-        ok = (observed === 'Default' ? null : observed) === target;
+        accepted = true;
       } catch {
-        // Verification failed. A later OS read can still confirm the switch.
+        // A rejection can follow a partial change. Check the OS either way.
       }
-      publish(applyFinished(state, ok));
+      const observed = readCurrent();
+      const ok = accepted && observed !== undefined && iconChoicesEqual(observed, choice);
+      const next = applyFinished(state, ok);
+      publish(ok ? next : { ...next, current: observed ?? state.current, uncertain: !observed });
       if (ok) adapter.onApplied?.();
       return ok ? { status: 'ok' } : { status: 'failed' };
     },

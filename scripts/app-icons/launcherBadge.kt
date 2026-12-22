@@ -15,7 +15,7 @@
       ZTEHomeBadger(), EverythingMeHomeBadger()
     )
     val badger = implementations.firstOrNull { launcher in it.supportLaunchers } ?:
-      when (android.os.Build.MANUFACTURER.uppercase()) {
+      when (android.os.Build.MANUFACTURER.uppercase(java.util.Locale.ROOT)) {
         "HUAWEI", "HONOR" -> HuaweiHomeBadger()
         "ZUK" -> ZukHomeBadger()
         "OPPO" -> OPPOHomeBader()
