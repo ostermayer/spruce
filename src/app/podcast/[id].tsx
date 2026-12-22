@@ -1,3 +1,5 @@
+import { showRoute } from '../../engine/discovery/previewModel';
+import { isSubscribedShow } from '../../engine/library/hiddenShows';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
@@ -14,7 +16,7 @@ import {
   View,
 } from 'react-native';
 import { Text, TextInput } from '../../components/ScaledText';
-import { router, useIsFocused, useLocalSearchParams, useNavigation } from 'expo-router';
+import { Redirect, router, useIsFocused, useLocalSearchParams, useNavigation } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { usePineStore } from '../../store/usePineStore';
@@ -151,6 +153,12 @@ const PodcastEpisodeListRow = React.memo(function PodcastEpisodeListRow({
 export default function PodcastDetailScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const podcastId = safeDecodeParam(id);
+  const show = usePineStore(s => findPodcastById(s.podcasts, podcastId));
+  if (show && !isSubscribedShow(show)) return <Redirect href={showRoute(show)} />;
+  return <SubscribedPodcast podcastId={podcastId} />;
+}
+
+function SubscribedPodcast({ podcastId }: { podcastId: string }) {
   const navigation = useNavigation();
   const insets = useSafeAreaInsets();
   const listSidePadding = useHorizontalSafeArea();

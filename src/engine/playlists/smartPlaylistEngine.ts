@@ -366,7 +366,7 @@ export function evaluatePlaylist(
     const manualList: Episode[] = [];
     for (const id of playlist.manualEpisodeIds) {
       const ep = byId.get(id);
-      if (ep) manualList.push(ep);
+      if (ep && !podcastsById[ep.podcastId]?.notSubscribed) manualList.push(ep);
     }
     if (playlist.sortOrder === 'manual') return manualList;
     return sortEpisodesForPlaylist(manualList, playlist.sortOrder, podcastsById);
@@ -376,7 +376,7 @@ export function evaluatePlaylist(
   const backlog =
     rules.playStatus === 'any' ? undefined : getBacklogIndex(podcastsById, allEpisodes);
   const matched = allEpisodes.filter(
-    (ep) => !ep.isArchived && episodeMatchesSmartRules(ep, rules, nowMs, backlog)
+    (ep) => !podcastsById[ep.podcastId]?.notSubscribed && !ep.isArchived && episodeMatchesSmartRules(ep, rules, nowMs, backlog)
   );
   const sorted = sortEpisodesForPlaylist(matched, playlist.sortOrder, podcastsById);
 

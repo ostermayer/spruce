@@ -7,6 +7,7 @@
  * Never includes private-feed passwords or sync keys in any payload.
  */
 
+import { shareablePlaylists, syncsAsSubscription } from '../library/hiddenShows';
 import {
   Episode,
   EpisodeBookmark,
@@ -198,7 +199,7 @@ export function buildLocalPearSnapshot(params: {
 
   // Active subscriptions override older tombstones
   for (const pod of params.podcasts) {
-    if (pod.isImportedMedia || !/^https?:\/\//i.test(pod.feedUrl)) continue;
+    if (!syncsAsSubscription(pod) || !/^https?:\/\//i.test(pod.feedUrl)) continue;
     const clean = normalizeFeedUrl(pod.feedUrl);
     feedUrlByPodcastId.set(pod.id, clean);
     const { hasPassword: _omit, ...safeSettings } = pod.settings;
@@ -260,7 +261,7 @@ export function buildLocalPearSnapshot(params: {
       updatedAt: deletedAt,
     };
   }
-  for (const pl of params.playlists) {
+  for (const pl of shareablePlaylists(params.playlists, params.podcasts, params.episodes, 'pear')) {
     const existing = playlists[pl.id];
     const updatedAt = pl.updatedAt ?? 0;
     if (!existing || updatedAt >= existing.updatedAt) {

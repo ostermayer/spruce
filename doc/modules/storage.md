@@ -10,7 +10,7 @@ Persist the podcast library in SQLite, keep secrets in the OS keychain, and writ
 
 ## `PineDatabase` (`database.ts`)
 
-`expo-sqlite` database `pine_podcasts.db`, `SCHEMA_VERSION = 7`, WAL mode, foreign keys on.
+`expo-sqlite` database `pine_podcasts.db`, `SCHEMA_VERSION = 11`, WAL mode, foreign keys on.
 
 Tables: `podcasts`, `episodes` (FK to `podcasts` with `ON DELETE CASCADE`), `playlists`, `kv_store`, `sync_actions`, `subscription_deltas`, `listening_stats`, `diagnostic_logs`, `pending_episode_states` (v5).
 `kv_store` keys: `global_settings`, `playback_session` (`lastEpisodeId`, `lastQueueIds`, `lastPlaylistId`, `queueEdits`), `sync_tombstones`, `gpodder_pending_adds` (`{ identity, urls, anchors }`; older builds wrote only `identity` and `urls`).
@@ -18,7 +18,8 @@ Tables: `podcasts`, `episodes` (FK to `podcasts` with `ON DELETE CASCADE`), `pla
 | Method | Purpose |
 |---|---|
 | `loadAll()` | Reads everything for `initialize()`: podcasts, episodes, playlists, settings, stats, sync actions, subscription deltas, tombstones, logs, last session. Seeds built-in playlists. |
-| `upsertPodcast(podcast)` | `INSERT ... ON CONFLICT(id) DO UPDATE`. It never uses `INSERT OR REPLACE`, because a replace deletes the row and cascades to its episodes. `subscribed_at`, `peer_subscribed_at` and `awaiting_first_episodes` are written only with a new row. |
+| `upsertPodcast(podcast)` | `INSERT ... ON CONFLICT(id) DO UPDATE`. It never uses `INSERT OR REPLACE`, because a replace deletes the row and cascades to its episodes. `not_subscribed`, `subscribed_at`, `peer_subscribed_at` and `awaiting_first_episodes` are written only with a new row. |
+| `patchPodcastSubscribed(id, subscribedAt)` | After Add fetches a hidden show, clear `not_subscribed` and set the subscription time. Existing shows default to subscribed in schema 11. |
 | `deletePodcast(id)`, `deleteEpisode(id)` | Deletes. Deleting a podcast cascades to its episodes. |
 | `upsertEpisode`, `upsertEpisodesBatch`, `upsertRefreshedEpisodesBatch` | Episode writes. The refresh batch is used by `refreshPodcast`. With `{ firstStoreOf: podcastId }` both batches clear that show's `awaiting_first_episodes` in the same transaction, also with no episodes: the fetch succeeded. |
 | `updateEpisodePlaybackPosition`, `updateEpisodeStarred`, `updateEpisodeBookmarks`, `updateEpisodeChapters`, `updateEpisodeDownloadState`, `clearDownloadsBatch` | Narrow updates, so frequent writes do not rewrite whole rows. |

@@ -5,6 +5,7 @@
  * Pure (no React Native or Expo imports).
  */
 
+import { syncsAsSubscription } from '../library/hiddenShows';
 import { Episode, Podcast } from '../../models/types';
 import { mergeDirectoryResults } from '../discovery/directoryService';
 import { IdentifiedDirectoryPodcast } from '../discovery/showIdentity';
@@ -86,7 +87,7 @@ export function offlineDirectoryResults(
   filter: DirectoryMediaFilter,
   videoShowIds: ReadonlySet<string> = new Set()
 ): IdentifiedDirectoryPodcast[] {
-  const subscribed = library.filter((p) => !p.isImportedMedia && Boolean(p.feedUrl));
+  const subscribed = library.filter((p) => syncsAsSubscription(p) && Boolean(p.feedUrl));
   const fromLibrary = searchLibraryShows(subscribed, query)
     .map((hit) => libraryShowAsDirectoryRow(hit.item, videoShowIds.has(hit.item.id)))
     .filter((row) => passesMediaFilter(row, filter));

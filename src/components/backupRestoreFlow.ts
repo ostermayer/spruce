@@ -65,13 +65,13 @@ async function savePreRestoreCopy(json: string): Promise<void> {
 }
 
 function showRestoreDone(
-  res: { podcastsRestored: number; podcastsSkipped: number; playlistsRestored: number },
+  res: { podcastsRestored: number; podcastsSkipped: number; podcastsDeferred: number; playlistsRestored: number },
   previousJson: string
 ): void {
   Alert.alert(
     'Backup restored',
     `Restored ${res.podcastsRestored} shows and ${res.playlistsRestored} playlists.` +
-      `${skippedRestoreShowsNote(res.podcastsSkipped)} ` +
+      `${skippedRestoreShowsNote(res.podcastsSkipped, res.podcastsDeferred)} ` +
       'To undo, save your previous library and restore it later.',
     [
       {

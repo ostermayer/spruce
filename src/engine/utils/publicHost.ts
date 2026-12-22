@@ -25,3 +25,14 @@ export function isPublicHostname(hostname: unknown): boolean {
   return PUBLIC_HOSTNAME_RE.test(lower);
 }
 // clip-hostname-rule:end
+
+/** Directory handoff can permit an HTTP feed, never a private host or credentials. */
+export function canLoadPreviewFeed(feedUrl: string, allowHttp: boolean) {
+  try {
+    const url = new URL(feedUrl);
+    return !url.username && !url.password && isPublicHostname(url.hostname) &&
+      (url.protocol === 'https:' || (allowHttp && url.protocol === 'http:'));
+  } catch {
+    return false;
+  }
+}
