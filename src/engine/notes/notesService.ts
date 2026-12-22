@@ -1378,6 +1378,14 @@ export class WalletSaveError extends Error {
   }
 }
 
+/** A manual capture was aborted before any billable request because the credits wallet changed. */
+export class WalletChangedCaptureError extends Error {
+  constructor() {
+    super('Your credits wallet changed before this request was sent. Please try again.');
+    this.name = 'WalletChangedCaptureError';
+  }
+}
+
 /**
  * What became of a device backup's recovery key: put in use after the server knew it
  * (`verified`) or, offline, without that check (`unverified`); refused by the server
@@ -3213,7 +3221,8 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
 
         if (isCaptureAborted()) {
           entry.joinable = false;
-          return existing ?? baseNote;
+          if (isEffectiveAuto()) return existing ?? baseNote;
+          throw new WalletChangedCaptureError();
         }
         const initialEffectiveBlock = effectiveBlockFor(baseNote);
         if (initialEffectiveBlock) {
@@ -3283,7 +3292,8 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           );
           if (result.via === 'aborted') {
             entry.joinable = false;
-            return existing ?? baseNote;
+            if (isEffectiveAuto()) return existing ?? baseNote;
+            throw new WalletChangedCaptureError();
           }
           const { answer, note } = result;
           if (answer.status === 'ready') {
@@ -3323,6 +3333,10 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
         } catch (err) {
           // Stop admitting concurrent joiners before any await in error persistence (Carbon F2).
           entry.joinable = false;
+          if (err instanceof WalletChangedCaptureError) {
+            if (isEffectiveAuto()) return existing ?? baseNote;
+            throw err;
+          }
           if (blockedBeforeDispatch !== null) {
             if (isEffectiveAuto()) return existing ?? baseNote;
             throw err;
@@ -3741,6 +3755,9 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
             queuedCount++;
           }
         } catch (err) {
+          if (err instanceof WalletChangedCaptureError) {
+            break;
+          }
           if (err instanceof NotesApiError && err.code === 'INSUFFICIENT_CREDITS') {
             stoppedForCredits = true;
             break;

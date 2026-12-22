@@ -9205,9 +9205,10 @@ describe('Caching fixes Round 2 — Astra F1, F4, F5, F6, F11', () => {
     }) as typeof fetch;
 
     const store = h.notesService.usePineNotesStore;
-    store.setState({ initialized: true, wallet: { ...fundedWallet, creditKey: keyA }, preferences: autoPrefs });
+    store.setState({ initialized: true, wallet: { ...fundedWallet, creditKey: keyA }, preferences: autoPrefs, lastError: null });
     const api = store.getState() as unknown as {
       captureEpisodeNow: (input: Record<string, unknown>, opts?: Record<string, unknown>) => Promise<EpisodeNote>;
+      runBackfillForPending: () => Promise<{ readyCount: number; queuedCount: number; stoppedForCredits: boolean; stoppedForOutage: boolean; failedCount: number }>;
       restoreCreditKey: (k: string) => Promise<NotesWalletState>;
       disconnectCreditKey: () => Promise<void>;
       pauseJobPolling: () => void;
@@ -9222,6 +9223,7 @@ describe('Caching fixes Round 2 — Astra F1, F4, F5, F6, F11', () => {
       mediaUrl: 'https://cdn.example.com/fc-f1.mp3',
       durationSec: 1800,
     };
+    const epKey1 = computeEpisodeKey({ feedUrl: ep.feedUrl, guid: ep.episodeGuid });
 
     try {
       // Case 1: Manual capture starts /lookup under Wallet A; listener switches to Wallet B before /lookup misses.
@@ -9231,13 +9233,16 @@ describe('Caching fixes Round 2 — Astra F1, F4, F5, F6, F11', () => {
       await api.restoreCreditKey(keyB);
       releaseLookup!();
       releaseLookup = null;
-      await manualP;
+      await assert.rejects(manualP, /wallet changed/i, 'manual abort must reject cleanly instead of resolving a phantom baseNote');
 
       assert.equal(queueAuths.length, 0, 'manual capture MUST NOT bill old Wallet A on /queue after wallet switch');
       assert.equal(lookupAuths.length, 1, 'no fallback /lookup under old wallet');
+      assert.equal(store.getState().notesByKey[epKey1], undefined, 'manual wallet-change abort must NOT persist a failed note');
+      assert.equal(store.getState().lastError, null, 'manual wallet-change abort must NOT pollute lastError');
 
       // Case 2: Auto capture joined by manual tap under Wallet B; listener disconnects Wallet B before /lookup misses.
       const ep2 = { ...ep, episodeId: 'ep-fc-f1-2', episodeGuid: 'guid-fc-f1-2' };
+      const epKey2 = computeEpisodeKey({ feedUrl: ep2.feedUrl, guid: ep2.episodeGuid });
       const autoP = api.captureEpisodeNow(ep2, { isAutoCapture: true });
       const joinedManualP = api.captureEpisodeNow(ep2);
       for (let i = 0; i < 50 && !releaseLookup; i += 1) await new Promise((r) => setImmediate(r));
@@ -9245,9 +9250,32 @@ describe('Caching fixes Round 2 — Astra F1, F4, F5, F6, F11', () => {
       await api.disconnectCreditKey();
       releaseLookup!();
       releaseLookup = null;
-      await Promise.all([autoP, joinedManualP]);
+      await assert.rejects(autoP, /wallet changed/i);
+      await assert.rejects(joinedManualP, /wallet changed/i);
 
       assert.equal(queueAuths.length, 0, 'manual-joined capture MUST NOT bill disconnected Wallet B on /queue');
+      assert.equal(store.getState().notesByKey[epKey2], undefined, 'manual-joined wallet-change abort must NOT persist a failed note');
+
+      // Case 3: runBackfillForPending stops cleanly without incrementing failedCount on mid-lookup wallet switch.
+      store.setState({ wallet: { ...fundedWallet, creditKey: keyA }, lastError: null });
+      const pending1 = createLocalEpisodeNoteStub({ ...ep, episodeId: 'ep-bf-1', episodeGuid: 'guid-bf-1', status: 'pending_backfill' });
+      const pending2 = createLocalEpisodeNoteStub({ ...ep, episodeId: 'ep-bf-2', episodeGuid: 'guid-bf-2', status: 'pending_backfill' });
+      await h.notesStorage.NotesStorage.upsertNote(pending1);
+      await h.notesStorage.NotesStorage.upsertNote(pending2);
+      store.setState({
+        notes: [pending1, pending2],
+        notesByKey: { [pending1.episodeKey]: pending1, [pending2.episodeKey]: pending2 },
+      });
+      const bfP = api.runBackfillForPending();
+      for (let i = 0; i < 50 && !releaseLookup; i += 1) await new Promise((r) => setImmediate(r));
+      assert.ok(releaseLookup);
+      await api.restoreCreditKey(keyB);
+      releaseLookup!();
+      releaseLookup = null;
+      const bfRes = await bfP;
+      assert.equal(bfRes.failedCount, 0, 'runBackfillForPending must break without incrementing failedCount on wallet change');
+      assert.equal(lookupAuths.length, 3, 'runBackfillForPending must not continue looping to pending2 after wallet switch');
+      assert.equal(queueAuths.length, 0);
     } finally {
       if (releaseLookup) (releaseLookup as () => void)();
       api.pauseJobPolling();
