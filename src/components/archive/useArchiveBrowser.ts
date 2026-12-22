@@ -1,7 +1,8 @@
 import { useCallback, useMemo, useState } from 'react';
 import { Episode, Podcast } from '../../models/types';
 import { ArchivedEpisodeItem } from '../../engine/notes/notesService';
-import { ArchiveShow, groupArchiveShows, recentlyArchived, searchTerms } from '../../engine/notes/archiveShows';
+import { ArchiveShow, groupArchiveShows, recentlyArchived, searchArchive, searchTerms } from '../../engine/notes/archiveShows';
+import { canSuperSearchAddMatches } from '../../engine/search/superSearch';
 import { searchArchiveWithSuperSearch } from '../../engine/search/superSearchArchive';
 import {
   allShows,
@@ -64,11 +65,22 @@ export function useArchiveBrowser(
 ) {
   const [query, setQuery] = useState('');
   const shows = useMemo(() => groupArchiveShows(items, podcasts), [items, podcasts]);
-  // Offline, or with Super Search off, there are no terms and this is the plain local search.
-  const superSearchTerms = useSuperSearchTerms(query);
+  const directArchiveMatches = useMemo(() => searchArchive(shows, query), [shows, query]);
+  const directArchiveCount = useMemo(
+    () => directArchiveMatches.reduce((sum, m) => sum + m.episodes.length, 0),
+    [directArchiveMatches]
+  );
+  // Offline, with Super Search off, or when the list is empty / already fully matched, skip expansion.
+  const superSearchTerms = useSuperSearchTerms(
+    query,
+    canSuperSearchAddMatches(items.length, directArchiveCount)
+  );
   const { matches, relatedEpisodeKeys } = useMemo(
-    () => searchArchiveWithSuperSearch(shows, query, superSearchTerms),
-    [shows, query, superSearchTerms]
+    () =>
+      superSearchTerms.length > 0
+        ? searchArchiveWithSuperSearch(shows, query, superSearchTerms)
+        : { matches: directArchiveMatches, relatedEpisodeKeys: new Set<string>() },
+    [shows, query, superSearchTerms, directArchiveMatches]
   );
   const expansion = useShowExpansion(items.length, query);
   const { current, update } = expansion;

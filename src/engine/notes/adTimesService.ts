@@ -104,8 +104,12 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
   const notBeforeMs = new Map<string, number>();
   /** Keys looked at once after their poll window passed (a resume does it once). */
   const rechecked = new Set<string>();
-  /** Keys whose anchors were fetched this session for an exact match (`fetchAnchorsOnce`). */
+  /** Keys whose final anchors/track lookup settled this session (`fetchAnchorsOnce`). */
   const anchorsFetched = new Set<string>();
+  /** Keys with an in-flight `fetchAnchorsOnce` lookup (dedupes overlapping calls without marking fetched). */
+  const anchorsInFlight = new Set<string>();
+  /** Keys that received another `fetchAnchorsOnce` trigger while a non-final lookup was in flight. */
+  const anchorsRefetchQueued = new Set<string>();
   let holdAllUntilMs = 0;
 
   const waitFor = (episodeKey: string, retryAfterSec?: number): number | undefined => {
@@ -215,29 +219,43 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
     }
     // A final that came between the lookup and this ask has anchors the ask's answer leaves out:
     // one lookup brings them, for a download's alignment (review round 2, Astra F14).
-    if (answer.status === 'ready') void fetchAnchors(episodeKey);
+    if (answer.status === 'ready') fetchAnchorsOnce(episodeKey);
   };
 
-  /** The episode final's anchors / full-track descriptor, from one lookup; nothing else is taken. False when it failed. */
-  const fetchAnchors = async (episodeKey: string): Promise<boolean> => {
+  /** The episode final's anchors / full-track descriptor, from one lookup; nothing else is taken. */
+  const fetchAnchors = async (episodeKey: string): Promise<'final' | 'not_final' | 'error'> => {
     try {
       const reading = classifyLookup(episodeKey, (await deps.lookup(episodeKey)).result);
-      if (reading.job === 'final' && (reading.update?.daiAnchors || reading.update?.daiTrack)) {
+      if (reading.job !== 'final') return 'not_final';
+      if (reading.update?.daiAnchors || reading.update?.daiTrack) {
         deps.apply(reading.update);
       }
-      return true;
+      return 'final';
     } catch {
       // The download keeps the 1.0.3 rule until its next lookup.
-      return false;
+      return 'error';
     }
   };
 
   const fetchAnchorsOnce = (episodeKey: string) => {
     if (anchorsFetched.has(episodeKey)) return;
-    anchorsFetched.add(episodeKey);
-    void fetchAnchors(episodeKey).then((fetched) => {
-      // A failed lookup is asked again at the next play.
-      if (!fetched) anchorsFetched.delete(episodeKey);
+    if (anchorsInFlight.has(episodeKey)) {
+      anchorsRefetchQueued.add(episodeKey);
+      return;
+    }
+    anchorsInFlight.add(episodeKey);
+    anchorsRefetchQueued.delete(episodeKey);
+    void fetchAnchors(episodeKey).then((outcome) => {
+      anchorsInFlight.delete(episodeKey);
+      // Mark fetched only after a final reading; pending, unavailable, miss, or error stays retryable.
+      if (outcome === 'final') {
+        anchorsFetched.add(episodeKey);
+        anchorsRefetchQueued.delete(episodeKey);
+      } else if (outcome === 'not_final' && anchorsRefetchQueued.delete(episodeKey)) {
+        fetchAnchorsOnce(episodeKey);
+      } else {
+        anchorsRefetchQueued.delete(episodeKey);
+      }
     });
   };
 

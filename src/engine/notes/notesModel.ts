@@ -795,6 +795,22 @@ export function isRetryableNotesError(err: unknown): boolean {
   );
 }
 
+/**
+ * Whether an Automatic Notes capture failure is transient (offline/network/timeout, HTTP 429,
+ * HTTP 408, or HTTP 5xx except NOT_CONFIGURED) and should not persist a terminal `failed` note
+ * before any paid `/queue` request is dispatched (ADR-056).
+ */
+export function isTransientAutoCaptureError(err: unknown): boolean {
+  if (isRetryableNotesError(err)) return true;
+  if (!(err instanceof NotesApiError)) return false;
+  if (err.code === 'NOT_CONFIGURED') return false;
+  if (err.statusCode === 408) return true;
+  if (err.code === 'SERVER_ERROR') {
+    return err.statusCode === undefined || err.statusCode >= 500;
+  }
+  return false;
+}
+
 export type NotesFetchLike = (
   input: string,
   init?: {
@@ -1399,6 +1415,9 @@ export function shouldAutoQueueEpisodeForNotes(params: {
 } {
   if (params.existingNoteStatus === 'ready' || params.existingNoteStatus === 'queued' || params.existingNoteStatus === 'processing') {
     return { action: 'skip', reason: 'already_captured' };
+  }
+  if (params.existingNoteStatus === 'failed') {
+    return { action: 'skip', reason: 'previous_failure' };
   }
 
   if (isPodcastExcludedFromNotes(params.feedUrl, params.preferences.excludedFeedUrls)) {
@@ -3716,6 +3735,32 @@ export function normalizeServerNotePayload(
   };
 }
 
+const MIN_RETRY_AFTER_SEC = 1;
+const MAX_RETRY_AFTER_SEC = 3600;
+
+/**
+ * Parses an HTTP `Retry-After` header (delta-seconds or HTTP-date), clamped to `[1, 3600]` s.
+ * Returns `undefined` when absent, malformed, or already in the past.
+ */
+export function parseRetryAfterSec(
+  header: string | null | undefined,
+  nowMs = Date.now()
+): number | undefined {
+  if (!header) return undefined;
+  const trimmed = header.trim();
+  if (!trimmed) return undefined;
+  const numeric = Number(trimmed);
+  if (Number.isFinite(numeric)) {
+    if (numeric <= 0) return undefined;
+    return Math.min(MAX_RETRY_AFTER_SEC, Math.max(MIN_RETRY_AFTER_SEC, Math.ceil(numeric)));
+  }
+  const parsedMs = Date.parse(trimmed);
+  if (!Number.isFinite(parsedMs)) return undefined;
+  const deltaSec = Math.ceil((parsedMs - nowMs) / 1000);
+  if (deltaSec <= 0) return undefined;
+  return Math.min(MAX_RETRY_AFTER_SEC, Math.max(MIN_RETRY_AFTER_SEC, deltaSec));
+}
+
 async function fetchNotesJson(
   url: string,
   init: {
@@ -3768,15 +3813,13 @@ async function fetchNotesJson(
       }
     }
 
-    const retryHeader = res.headers?.get('retry-after');
-    const retryAfterSec = retryHeader ? Number(retryHeader) : undefined;
+    const retryAfterSec = parseRetryAfterSec(res.headers?.get('retry-after'));
 
     return {
       ok: res.ok,
       status: res.status,
       json,
-      retryAfterSec:
-        retryAfterSec && Number.isFinite(retryAfterSec) ? retryAfterSec : undefined,
+      retryAfterSec,
     };
   } catch (err) {
     if (err instanceof NotesApiError) throw err;
@@ -4910,8 +4953,9 @@ export async function searchNotesHybridPure(params: {
   });
 
   const localAllTopics = aggregateTopicsFromHits(localHits);
+  const hasReadyNotes = params.notes.some((n) => n.status === 'ready');
 
-  if (!trimmed || !params.useAi || !params.creditKey || !params.hasCredits) {
+  if (!trimmed || !hasReadyNotes || !params.useAi || !params.creditKey || !params.hasCredits) {
     return {
       query: trimmed,
       mode: 'local',

@@ -1,5 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 
 import {
   appendRelated,
@@ -12,6 +14,7 @@ import {
   tokenizeQuery,
 } from '../search/localSearch';
 import {
+  canSuperSearchAddMatches,
   fetchSuperSearchTerms,
   parseSuperSearchTerms,
   SUPER_SEARCH_DEBOUNCE_MS,
@@ -46,7 +49,7 @@ import {
   showIdsWithVideo,
   RecentDirectoryRows,
 } from '../search/directorySearch';
-import { superSearchNoteHits } from '../search/superSearchNotes';
+import { selectLocalNoteHits, superSearchNoteHits } from '../search/superSearchNotes';
 import { searchArchiveWithSuperSearch } from '../search/superSearchArchive';
 
 interface Show {
@@ -689,6 +692,188 @@ describe('Super Search for the Archive', () => {
   it('is the plain Archive search without terms or without a query', () => {
     assert.deepEqual(searchArchiveWithSuperSearch(shows, 'roses', []).relatedEpisodeKeys.size, 0);
     assert.equal(searchArchiveWithSuperSearch(shows, '  ', ['roses']).matches.length, shows.length);
+  });
+});
+
+describe('Caching fixes Round 1 — A6: Super Search empty/exhausted gating and in-flight dedupe', () => {
+  it('canSuperSearchAddMatches is false for empty lists or when every item already matched', () => {
+    assert.equal(canSuperSearchAddMatches(0, 0), false);
+    assert.equal(canSuperSearchAddMatches(5, 5), false);
+    assert.equal(canSuperSearchAddMatches(5, 6), false);
+    assert.equal(canSuperSearchAddMatches(5, 0), true);
+    assert.equal(canSuperSearchAddMatches(5, 4), true);
+  });
+
+  it('SuperSearchClient.load shares one in-flight request per normalized query and aborts upstream only when all waiters abort', async () => {
+    const started: { query: string; signal: AbortSignal; resolve: (o: SuperSearchOutcome) => void }[] = [];
+    const client = new SuperSearchClient({
+      fetchTerms: (query, signal) =>
+        new Promise<SuperSearchOutcome>((resolve) => started.push({ query, signal, resolve })),
+    });
+
+    const c1 = new AbortController();
+    const c2 = new AbortController();
+    const p1 = client.load('Bitcoin', c1.signal);
+    const p2 = client.load('  bitcoin  ', c2.signal);
+    assert.equal(started.length, 1, 'concurrent loads for same normalized query share one fetch');
+
+    // First waiter aborts; second waiter keeps upstream alive.
+    c1.abort();
+    assert.equal(await p1, null);
+    assert.equal(started[0].signal.aborted, false);
+
+    started[0].resolve({ kind: 'terms', terms: ['lightning'] });
+    assert.deepEqual(await p2, ['lightning']);
+    assert.deepEqual(client.cached('bitcoin'), ['lightning']);
+
+    // When all waiters abort, upstream aborts too.
+    const c3 = new AbortController();
+    const c4 = new AbortController();
+    const p3 = client.load('podcasts', c3.signal);
+    const p4 = client.load('PODCASTS', c4.signal);
+    assert.equal(started.length, 2);
+    c3.abort();
+    assert.equal(started[1].signal.aborted, false);
+    c4.abort();
+    assert.equal(started[1].signal.aborted, true);
+    assert.deepEqual(await Promise.all([p3, p4]), [null, null]);
+  });
+
+  it('keeps SUPER_SEARCH_DEBOUNCE_MS at 350 and gates local Super Search screens without touching Add tab directory search', () => {
+    assert.equal(SUPER_SEARCH_DEBOUNCE_MS, 350);
+    const root = path.resolve(__dirname, '../../..');
+    for (const rel of [
+      'src/app/(tabs)/podcasts.tsx',
+      'src/app/podcast/[id].tsx',
+      'src/components/archive/useArchiveBrowser.ts',
+      'src/components/notes/useNotesSearch.ts',
+    ]) {
+      const src = fs.readFileSync(path.join(root, rel), 'utf8');
+      assert.ok(src.includes('canSuperSearchAddMatches('), `${rel} should gate Super Search with canSuperSearchAddMatches`);
+    }
+  });
+
+  it('Astra F12: replacement load after last-waiter abort starts a fresh request and late abort settlement never clobbers it', async () => {
+    const started: { query: string; signal: AbortSignal; resolve: (o: SuperSearchOutcome) => void }[] = [];
+    const client = new SuperSearchClient({
+      fetchTerms: (query, signal) =>
+        new Promise<SuperSearchOutcome>((resolve) => started.push({ query, signal, resolve })),
+    });
+
+    const c1 = new AbortController();
+    const p1 = client.load('Movies', c1.signal);
+    assert.equal(started.length, 1);
+
+    // Last waiter aborts, then a replacement query normalizing to the same key starts synchronously
+    // BEFORE the aborted fetch's promise settles.
+    c1.abort();
+    assert.equal(started[0].signal.aborted, true);
+
+    const c2 = new AbortController();
+    const p2 = client.load('movies', c2.signal);
+    assert.equal(started.length, 2, 'replacement query must NOT join the already-aborted in-flight entry');
+
+    // Late settlement of aborted fetch 1 (even with unavailable) must not delete entry 2 or pause future searches.
+    started[0].resolve({ kind: 'unavailable', retryAfterMs: 60_000 });
+    assert.equal(await p1, null);
+
+    // A third waiter for 'MOVIES' while fetch 2 is still in flight still shares fetch 2.
+    const c3 = new AbortController();
+    const p3 = client.load('MOVIES', c3.signal);
+    assert.equal(started.length, 2, 'late cleanup of entry 1 must not remove live entry 2');
+
+    started[1].resolve({ kind: 'terms', terms: ['cinema', 'film'] });
+    assert.deepEqual(await Promise.all([p2, p3]), [
+      ['cinema', 'film'],
+      ['cinema', 'film'],
+    ]);
+  });
+
+  it('Round 2 DeepSeek F5: load joins an already in-flight request even while pausedUntilMs is active', async () => {
+    let now = 10_000;
+    const started: { query: string; signal: AbortSignal; resolve: (o: SuperSearchOutcome) => void }[] = [];
+    const client = new SuperSearchClient({
+      now: () => now,
+      fetchTerms: (query, signal) =>
+        new Promise<SuperSearchOutcome>((resolve) => started.push({ query, signal, resolve })),
+    });
+
+    const cA = new AbortController();
+    const cB = new AbortController();
+    const pA = client.load('movies', cA.signal);
+    const pB = client.load('cinema', cB.signal);
+    assert.equal(started.length, 2);
+
+    // Query A hits 429 unavailable and sets pausedUntilMs = now + 60_000.
+    started[0].resolve({ kind: 'unavailable', retryAfterMs: 60_000 });
+    assert.equal(await pA, null);
+
+    // While paused, a new query C is blocked, BUT a second caller for in-flight query B joins B!
+    assert.equal(await client.load('podcasts', new AbortController().signal), null);
+    assert.equal(started.length, 2, 'pause blocks new network fetches');
+
+    const pB2 = client.load('CINEMA', new AbortController().signal);
+    assert.equal(started.length, 2, 'joining in-flight query during pause sends no extra fetch');
+
+    started[1].resolve({ kind: 'terms', terms: ['film'] });
+    assert.deepEqual(await Promise.all([pB, pB2]), [['film'], ['film']]);
+    now += 60_000;
+  });
+
+  it('Astra F16: useNotesSearch gates Super Search on uncapped direct-match count when >30 notes match while keeping 30-item display cap', () => {
+    const src = fs.readFileSync(
+      path.resolve(__dirname, '../../../src/components/notes/useNotesSearch.ts'),
+      'utf8'
+    );
+    // Must NOT pass the 30-capped spruceLocalHits.length directly into canSuperSearchAddMatches.
+    assert.equal(
+      src.includes('canSuperSearchAddMatches(readyNotes.length, spruceLocalHits.length)'),
+      false,
+      'must not pass 30-capped spruceLocalHits.length to canSuperSearchAddMatches'
+    );
+    assert.ok(
+      src.includes('selectLocalNoteHits(') && src.includes('canSuperSearchAddMatches(readyNotes.length, directSpruceMatchCount)'),
+      'useNotesSearch must pass uncapped directSpruceMatchCount to canSuperSearchAddMatches'
+    );
+
+    const makeNote = (i: number, title: string): EpisodeNote => ({
+      id: `note-${i}`,
+      episodeKey: `${String(i).padStart(2, '0')}${'a'.repeat(62)}`,
+      podcastTitle: 'Film Club',
+      episodeTitle: title,
+      feedUrl: 'https://feeds.example.com/film.xml',
+      episodeGuid: `guid-${i}`,
+      mediaUrl: `https://cdn.example.com/ep-${i}.mp3`,
+      publishedAt: 1_700_000_000_000 + i * 1000,
+      listenedAt: 1_700_000_000_000 + i * 1000,
+      durationSec: 1800,
+      status: 'ready',
+      summary: title,
+      highlights: [],
+      booksAndTools: [],
+      peopleAndOrgs: [],
+      links: [],
+      figuresAndQuotes: [],
+      tags: [],
+      transcript: [],
+      notesMarkdown: '',
+      createdAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_000_000,
+    });
+
+    // 31 ready notes ALL directly matching "movies": display capped at 30, Super Search skipped!
+    const all31 = Array.from({ length: 31 }, (_, i) => makeNote(i, `Great movies #${i}`));
+    const full = selectLocalNoteHits(all31, 'movies', { limit: 30 });
+    assert.equal(full.displayHits.length, 30, 'display list stays capped at 30');
+    assert.equal(full.totalDirectMatches, 31, 'uncapped match count sees all 31 matching notes');
+    assert.equal(canSuperSearchAddMatches(all31.length, full.totalDirectMatches), false);
+
+    // 31 ready notes where 30 match "movies" and 1 does not: Super Search CAN still contribute!
+    const partial31 = [...all31.slice(0, 30), makeNote(30, 'Gardening tips')];
+    const partial = selectLocalNoteHits(partial31, 'movies', { limit: 30 });
+    assert.equal(partial.displayHits.length, 30);
+    assert.equal(partial.totalDirectMatches, 30);
+    assert.equal(canSuperSearchAddMatches(partial31.length, partial.totalDirectMatches), true);
   });
 });
 

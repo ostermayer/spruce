@@ -31,8 +31,9 @@ The Notes search keeps its own BM25 ranking (`searchNotesLocally` in `notesModel
 | Rule | Value |
 |---|---|
 | Sent | `POST {EXPO_PUBLIC_NOTES_API_URL}/search/expand` with body `{"q": "<typed text>"}` and no other field or credential |
-| Runs when | setting `superSearch` on, device not offline (`expo-network` `useNetworkState`, via `isNetworkDefinitelyOffline`), query has 3+ letters or digits and at most 100 characters |
+| Runs when | setting `superSearch` on, device not offline (`expo-network` `useNetworkState`, via `isNetworkDefinitelyOffline`), query has 3+ letters or digits and at most 100 characters, and (on local list screens) `canSuperSearchAddMatches(listLength, directMatchCount)` is true (list non-empty and not every item already matches directly; Notes search passes the uncapped direct-match count via `selectLocalNoteHits` while keeping the 30-item display cap; ADR-056) |
 | Debounce | 350 ms (`SUPER_SEARCH_DEBOUNCE_MS`); a newer query aborts the older request |
+| In-flight dedupe | `SuperSearchClient.load()` shares one in-flight request per query key across overlapping callers (joining an existing in-flight entry even while `pausedUntilMs` blocks new fetches); when the last waiter aborts, the entry is removed synchronously before aborting the upstream fetch so a replacement query never joins an aborted request, and aborted runs never write cache or pause state (ADR-056) |
 | Timeout | 2.5 s (`SUPER_SEARCH_TIMEOUT_MS`); local results never wait for it |
 | Cache | in memory, 50 queries (LRU), shared by every search box; keyed with case and accents folded but punctuation kept ("C++" and "C#" differ) |
 | Answer check | at most 8 distinct terms of at most 40 characters, none equal to the query |
@@ -52,7 +53,7 @@ The Notes search keeps its own BM25 ranking (`searchNotesLocally` in `notesModel
 | Notes capture picker (`CaptureEpisodePicker.tsx`, `capturePickerModel.ts`) | Module-scoped `createContextualSearcher` on episode and show title with `useDeferredValue` and an O(N) bounded top-60 scan (`selectTopCaptureEpisodes`) | None |
 | Transcript find (`note/[id].tsx`) | Matcher on segment text and speaker, transcript order | None |
 | Add tab search (`(tabs)/add.tsx`) | Matching library shows first, then matching directory rows seen this session (charts and searches, `recentDirectoryRows`, 300 rows), with the note "You're offline. Showing shows you already have and recent results." The media filter applies to both (a library show counts as video when it has a video episode). When every directory fails while online, the same results with "Can't reach the podcast directory. …" instead of an error alert. When the directories answer with nothing, the same local results without a note | Directory search as before, then one more directory search for the top related term (15 rows, same media filter), de-duplicated by show identity and listed below a "Super Search" header |
-| Archive (`settings/archive.tsx`, `components/archive/useArchiveBrowser.ts`) | The Archive's own `searchArchive` | Ready, not yet wired: `searchArchiveWithSuperSearch(shows, query, terms)` adds related episodes to their show (after the direct ones) or adds the show after every direct show, and returns `relatedEpisodeKeys` for a row marker |
+| Archive (`settings/archive.tsx`, `components/archive/useArchiveBrowser.ts`) | The Archive's own `searchArchive` | `searchArchiveWithSuperSearch(shows, query, terms)` adds related episodes to their show (after the direct ones) or adds the show after every direct show, gated by `canSuperSearchAddMatches`, and returns `relatedEpisodeKeys` for a row marker |
 
 The "Super Search" header (`SuperSearchDivider`) is one accessibility header: "Super Search. Related to your search".
 

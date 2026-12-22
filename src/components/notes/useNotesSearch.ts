@@ -6,7 +6,6 @@ import {
   hasUsableCredits,
   HybridSearchResult,
   NoteSearchHit,
-  searchNotesLocally,
   usePineNotesStore,
 } from '../../engine/notes/notesService';
 import { HybridSearchScheduler } from '../../engine/notes/hybridSearchScheduler';
@@ -16,7 +15,8 @@ import {
   searchPersonalNotes,
 } from '../../engine/notes/personalNotes';
 import { appendRelated } from '../../engine/search/localSearch';
-import { superSearchNoteHits } from '../../engine/search/superSearchNotes';
+import { canSuperSearchAddMatches } from '../../engine/search/superSearch';
+import { selectLocalNoteHits, superSearchNoteHits } from '../../engine/search/superSearchNotes';
 import { useSuperSearchTerms } from '../useSuperSearch';
 
 /** Merges local `My Notes` matches alongside Spruce/AI hits without duplicating episode keys. */
@@ -92,19 +92,24 @@ export function useNotesSearch(notes: EpisodeNote[], isFocused = true) {
     });
   }, [personalNotes, notesByKey, query]);
 
-  const instantLocalHits = useMemo<NoteSearchHit[]>(() => {
-    const trimmed = query.trim();
-    if (!trimmed) return [];
-    const spruceHits = searchNotesLocally(readyNotes, trimmed, {
-      limit: 30,
-      bookmarksByEpisodeKey: bookmarksMap,
-    });
-    return mergePersonalSearchHits(spruceHits, personalLocalHits, 30);
-  }, [readyNotes, personalLocalHits, query, bookmarksMap]);
+  const { displayHits: spruceLocalHits, totalDirectMatches: directSpruceMatchCount } = useMemo(
+    () =>
+      selectLocalNoteHits(readyNotes, query, {
+        limit: 30,
+        bookmarksByEpisodeKey: bookmarksMap,
+      }),
+    [readyNotes, query, bookmarksMap]
+  );
+
+  const instantLocalHits = useMemo<NoteSearchHit[]>(
+    () => mergePersonalSearchHits(spruceLocalHits, personalLocalHits, 30),
+    [spruceLocalHits, personalLocalHits]
+  );
 
   const superSearchTerms = useSuperSearchTerms(
     query,
-    !(preferences.aiSearchEnabled && hasCredits)
+    !(preferences.aiSearchEnabled && hasCredits) &&
+      canSuperSearchAddMatches(readyNotes.length, directSpruceMatchCount)
   );
   const superSearchHits = useMemo(
     () =>

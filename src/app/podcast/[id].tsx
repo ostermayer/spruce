@@ -68,6 +68,7 @@ import { DetailMiniPlayer } from '../../components/DetailMiniPlayer';
 import { SuperSearchDivider } from '../../components/SuperSearchDivider';
 import { useSuperSearchTerms } from '../../components/useSuperSearch';
 import { createSearcher, splitHits } from '../../engine/search/localSearch';
+import { canSuperSearchAddMatches } from '../../engine/search/superSearch';
 
 // The toolbar's background spans the window; its buttons keep this side padding plus the insets.
 const TOOLBAR_SIDE_PADDING = 20;
@@ -212,7 +213,6 @@ function SubscribedPodcast({ podcastId }: { podcastId: string }) {
   const [zapModalVisible, setZapModalVisible] = useState(false);
   const [pullRefreshing, setPullRefreshing] = useState(false);
   const v4vCheckedPodcastIdRef = useRef<string | null>(null);
-  const superSearchTerms = useSuperSearchTerms(searchQuery);
 
   const podcastEpisodes = useMemo(
     () => episodes.filter((e) => e.podcastId === podcastId && !e.isArchived),
@@ -263,16 +263,33 @@ function SubscribedPodcast({ podcastId }: { podcastId: string }) {
     [sortedPodcastEpisodes, filterTab, backlog]
   );
 
+  const directEpisodeMatches = useMemo(
+    () =>
+      deferredSearchQuery.trim()
+        ? searchShowEpisodes(inTabEpisodes, deferredSearchQuery, { order: 'original' }).map(
+            (h) => h.item
+          )
+        : inTabEpisodes,
+    [inTabEpisodes, deferredSearchQuery]
+  );
+
+  const superSearchTerms = useSuperSearchTerms(
+    searchQuery,
+    canSuperSearchAddMatches(inTabEpisodes.length, directEpisodeMatches.length)
+  );
+
   // Direct matches drive counts and batch actions; Super Search matches are only listed.
   const episodeMatches = useMemo(() => {
-    if (!deferredSearchQuery.trim()) return { direct: inTabEpisodes, related: [] as Episode[] };
+    if (!deferredSearchQuery.trim() || superSearchTerms.length === 0) {
+      return { direct: directEpisodeMatches, related: [] as Episode[] };
+    }
     return splitHits(
       searchShowEpisodes(inTabEpisodes, deferredSearchQuery, {
         extraTerms: superSearchTerms,
         order: 'original',
       })
     );
-  }, [inTabEpisodes, deferredSearchQuery, superSearchTerms]);
+  }, [inTabEpisodes, directEpisodeMatches, deferredSearchQuery, superSearchTerms]);
   const filteredEpisodes: Episode[] = episodeMatches.direct;
   // Bulk actions always scope to the live `searchQuery`, never a lagging `deferredSearchQuery`.
   const getLiveFilteredEpisodes = useCallback((): Episode[] => {

@@ -45,9 +45,12 @@ import { PendingEpisodeState, prunePendingStates } from '../sync/pendingEpisodeS
 import {
   parseStoredShowVideoOffsets,
   parseStoredVideoAlignCache,
+  parseStoredVideoShowMisses,
   pruneVideoAlignCache,
+  pruneVideoShowMisses,
   ShowVideoOffsetsMap,
   VideoAlignCacheMap,
+  VideoShowMissMap,
 } from '../playback/videoAlignClient';
 import { generateUid, normalizeFeedUrl } from '../utils/formatters';
 
@@ -81,6 +84,7 @@ const SHOW_VIDEO_OFFSETS_KEY = 'video_show_offsets_v1';
 // v2: answers stored before the shared notes rule (2026-12-16) may name a show's promo.
 const VIDEO_ALIGN_CACHE_KEY = 'video_align_cache_v2';
 const LEGACY_VIDEO_ALIGN_CACHE_KEY = 'video_align_cache_v1';
+const VIDEO_SHOW_MISSES_KEY = 'video_show_miss_v1';
 /** The version of the YouTube terms the listener agreed to (`YoutubeNoticeCard`). */
 const YOUTUBE_NOTICE_KEY = 'youtube_notice_agreement';
 const LOG_PRUNE_BATCH_SIZE = 25;
@@ -2397,6 +2401,26 @@ export const PineDatabase = {
         JSON.stringify(pruneVideoAlignCache(cache)),
       ]);
       await db.runAsync('DELETE FROM kv_store WHERE key = ?', [LEGACY_VIDEO_ALIGN_CACHE_KEY]);
+    });
+  },
+
+  /** Per-show Watch Video consecutive background miss cooldowns (14-day cap, bounded to 500 shows). */
+  async loadVideoShowMisses(): Promise<VideoShowMissMap> {
+    const db = await getDb();
+    const row = await db.getFirstAsync<{ value: string }>(
+      'SELECT value FROM kv_store WHERE key = ?',
+      [VIDEO_SHOW_MISSES_KEY]
+    );
+    return parseStoredVideoShowMisses(safeJsonParse<unknown>(row?.value, {}));
+  },
+
+  async saveVideoShowMisses(misses: VideoShowMissMap): Promise<void> {
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.runAsync('INSERT OR REPLACE INTO kv_store (key, value) VALUES (?, ?)', [
+        VIDEO_SHOW_MISSES_KEY,
+        JSON.stringify(pruneVideoShowMisses(misses, Date.now())),
+      ]);
     });
   },
 

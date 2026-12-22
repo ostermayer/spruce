@@ -16,6 +16,33 @@ import {
 export const SUPER_SEARCH_NOTE_REASON = 'Super Search';
 const REASON_SEPARATOR = ' • ';
 
+/**
+ * Direct local Notes search returning both the display-capped list (default 30) and the
+ * uncapped direct-match count so Super Search skips fully matched lists larger than 30 (Astra F16).
+ */
+export function selectLocalNoteHits(
+  notes: EpisodeNote[],
+  query: string,
+  options?: {
+    limit?: number;
+    bookmarksByEpisodeKey?: Record<string, BookmarkLike[]>;
+  }
+): { displayHits: NoteSearchHit[]; totalDirectMatches: number } {
+  const trimmed = query.trim();
+  if (!trimmed || notes.length === 0) {
+    return { displayHits: [], totalDirectMatches: 0 };
+  }
+  const displayLimit = options?.limit ?? 30;
+  const allHits = searchNotesLocally(notes, trimmed, {
+    limit: Math.max(displayLimit, notes.length),
+    bookmarksByEpisodeKey: options?.bookmarksByEpisodeKey,
+  });
+  return {
+    displayHits: allHits.slice(0, displayLimit),
+    totalDirectMatches: allHits.length,
+  };
+}
+
 /** Related-only note hits, marked "Super Search • …" so the card and VoiceOver say so. */
 export function superSearchNoteHits(
   notes: EpisodeNote[],

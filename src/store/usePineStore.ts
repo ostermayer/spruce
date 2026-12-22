@@ -1168,6 +1168,7 @@ function nextChapterStart(chapters: Episode['chapters'], positionMs: number) {
 let chapterSleepArmed = false;
 let finishingGuardEpisodeId: string | null = null;
 const notesNotifiedEpisodeIds = new Set<string>();
+const notesRetryAfterMsByEpisodeId = new Map<string, number>();
 let v4vFeedCheckedAt: Record<string, number> = {};
 let v4vDirNegativeAt: Record<string, number> = {};
 let v4vCacheSaveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -3254,15 +3255,33 @@ export const usePineStore = create<PineStoreState>((set, get) => {
   const triggerPineNotesCapture = (episode: Episode, podcast: Podcast | undefined) => {
     // A session-only archived copy streams from a short-lived private link: never send it.
     if (isArchivePlaybackEpisode(episode)) return;
+    // Offline listens store nothing and must not burn the session trigger so reconnecting
+    // while listening or resuming online can still capture Automatic Notes (ADR-056).
+    if (get().networkBlockKind === 'offline') return;
     if (notesNotifiedEpisodeIds.has(episode.id)) return;
+    const retryAfterMs = notesRetryAfterMsByEpisodeId.get(episode.id);
+    if (retryAfterMs !== undefined && Date.now() < retryAfterMs) return;
+    notesRetryAfterMsByEpisodeId.delete(episode.id);
     notesNotifiedEpisodeIds.add(episode.id);
     usePineNotesStore
       .getState()
-      .onEpisodeListened({
-        ...buildCaptureInputFromStoreEpisode(episode, podcast),
-        localFilePath:
-          episode.downloadStatus === 'downloaded' ? episode.localFileUri : undefined,
-      })
+      .onEpisodeListened(
+        {
+          ...buildCaptureInputFromStoreEpisode(episode, podcast),
+          localFilePath:
+            episode.downloadStatus === 'downloaded' ? episode.localFileUri : undefined,
+        },
+        {
+          onTransientDefer: (holdUntilMs) => {
+            notesNotifiedEpisodeIds.delete(episode.id);
+            if (holdUntilMs > Date.now()) {
+              notesRetryAfterMsByEpisodeId.set(episode.id, holdUntilMs);
+            } else {
+              notesRetryAfterMsByEpisodeId.delete(episode.id);
+            }
+          },
+        }
+      )
       .catch(() => {});
   };
 
@@ -4504,6 +4523,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         trigger: 'finished',
       })
       .catch(warnPlaybackFailure('Marking the finished episode played'));
+    notesNotifiedEpisodeIds.delete(episode.id);
+    notesRetryAfterMsByEpisodeId.delete(episode.id);
     triggerPineNotesCapture(episode, podcast);
     await countEpisodeCompleted(episode).catch(warnPlaybackFailure('Counting the episode'));
   };
@@ -4621,6 +4642,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     if (transition !== 'external_resume') return;
     // A play from the lock screen, a headset, CarPlay or Android Auto plays it again (round 17).
     releaseGPodderMark(ep.id);
+    notesNotifiedEpisodeIds.delete(ep.id);
     stickyPlaybackError = false;
     // While YouTube plays inline, the handback seeks the podcast to the video's time: no
     // Resume-Back or switch to a local file races it.
@@ -9158,6 +9180,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       // Every load, also one committed paused: a downloaded file's own chapters may be new.
       loadChapters(episodeId).catch(() => {});
       if (startPaused) return;
+      notesNotifiedEpisodeIds.delete(episodeId);
 
       if (options?.warmVideoLookup === true && !options?.automatic) {
         scheduleVideoLookupWarm(episodeId);
@@ -9471,6 +9494,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         const switchResult = await trySwitchCurrentToLocalFile(targetResumePosMs, true);
         if (switchResult === 'switched') {
           noteListenerAction();
+          notesNotifiedEpisodeIds.delete(epId);
           if (
             options?.warmVideoLookup &&
             get().playback.isPlaying &&
@@ -9499,6 +9523,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         set((s) => ({ playback: { ...s.playback, positionMs: resumeBackMs } }));
       }
       if (resumeReqId !== playRequestCounter || activePlaybackGen !== resumeGen) return;
+      notesNotifiedEpisodeIds.delete(epId);
       pausedAtMs = null;
       // The listener plays it again (round 17): the status rule cannot tell, as this resume
       // marks the player playing before its status arrives.
