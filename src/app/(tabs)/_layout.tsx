@@ -129,11 +129,7 @@ export default function TabsLayout() {
   const showTabMiniPlayer = !rootSeg || rootSeg === '(tabs)';
 
   return (
-    // Expo SDK 58 replaces deprecated `freezeOnBlur` (no-op in expo-router ~58) with React 19
-    // `<Activity>` via `activityEnabled` (default threshold 1 on Tabs), hiding blurred tabs
-    // while keeping `tabBar` (MiniPlayerBar + Downloads badge) live.
     <Tabs
-      activityEnabled
       tabBar={({ state, emitter, navigateToTab, insets: tabInsets }) => (
         <View
           style={{

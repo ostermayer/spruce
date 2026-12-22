@@ -56,7 +56,7 @@ On current iPhones and iPads held upright the side insets are 0 and every iPhone
 | Player speed sheet | Preset cells are a third of the row each, with half a gap of padding and a negative grid margin, so the chips line up with the slider and cards at any width |
 | Podcasts tab welcome (no shows) | `READABLE_COLUMN` on the logo, text and buttons |
 | `SwipeToDeleteRow` | Measures the row with `onLayout` (guarded by `nextMeasuredRowWidth` to eliminate post-mount double renders) and shares one module-level `Dimensions` resize subscription via `useSyncExternalStore` |
-| Off-screen tabs & covered stack screens | Expo Router 58 `activityEnabled` on `<Tabs>` (threshold 1) and root `<Stack>` (threshold 2; `activityEnabled={false}` on `player`), paired with `useFocusGatedStore` / `useFocusGatedNotesStore` (`activeGatedSelector.ts`) on heavy tab and detail screens (ADR-057) |
+| Off-screen tabs & covered stack screens | `useFocusGatedStore` / `useFocusGatedNotesStore` (`activeGatedSelector.ts`) freeze heavy tab and detail screen store subscriptions while unfocused and snap back to live state on focus (ADR-057) |
 | `PodcastArtwork` | Uses epoch-scoped bounded FIFO `ArtworkReloadTracker` (`artwork.ts`, 4,000 URLs) so `artworkCacheEpoch` cache-busting never wipes mid-scroll |
 | CarPlay artwork | Rendered at the car display's scale, capped at 2x; cached per scale and URI |
 
