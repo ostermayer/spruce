@@ -2073,6 +2073,7 @@ export const PineDatabase = {
   /** First Add and promotion publish the same all-or-nothing subscription. */
   async commitSubscription(params: {
     promoting: boolean;
+    previousFeedUrl?: string;
     podcast: Podcast;
     episodes: Episode[];
     delta: PendingSubscriptionDelta | null;
@@ -2085,7 +2086,7 @@ export const PineDatabase = {
       await db.withExclusiveTransactionAsync(async txn => {
         const changed = await txn.runAsync(
           'UPDATE podcasts SET not_subscribed = 0, subscribed_at = ?, peer_subscribed_at = ?, awaiting_first_episodes = 0 WHERE id = ? AND feed_url = ? AND not_subscribed = 1',
-          [Math.round(podcast.subscribedAt), podcast.peerSubscribedAt ?? 0, podcast.id, podcast.feedUrl]
+          [Math.round(podcast.subscribedAt), podcast.peerSubscribedAt ?? 0, podcast.id, params.previousFeedUrl ?? podcast.feedUrl]
         );
         // A failed cleanup may have left a matching hidden row on disk only.
         // A real promotion must still find precisely the row it started with.

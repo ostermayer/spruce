@@ -52,16 +52,47 @@ export function hiddenShowRows(
   };
 }
 
+type RestoredRef = { id: string; episodeIds: string[]; scope: boolean };
+export type DeferredSubscription = Podcast & { restoredPlaylistRefs?: RestoredRef[] };
+
+/** Only the references in the backup may pass through a local preview's privacy filter.
+ * Keep that provenance with the deferred row, including across a cold start. */
+export function deferSubscription(
+  show: Podcast, hiddenId: string, episodes: Episode[], lists: Playlist[]
+): DeferredSubscription {
+  const local = new Set(episodes.filter(ep => ep.podcastId === hiddenId).map(ep => ep.id));
+  const refs: RestoredRef[] = [];
+  for (const pl of lists) {
+    const episodeIds = pl.manualEpisodeIds.filter(id => local.has(id));
+    const scope = !!pl.rules?.podcastIds.includes(hiddenId);
+    if (episodeIds.length || scope) refs.push({ id: pl.id, episodeIds, scope });
+  }
+  return refs.length ? { ...show, restoredPlaylistRefs: refs } : show;
+}
+
+export function backupSubscriptions(podcasts: Podcast[], deferred: DeferredSubscription[]) {
+  const byFeed = new Map<string, Podcast>();
+  for (const { restoredPlaylistRefs, ...pod } of deferred) {
+    if (syncsAsSubscription(pod)) byFeed.set(normalizeFeedUrl(pod.feedUrl), pod);
+  }
+  for (const pod of podcasts) {
+    if (syncsAsSubscription(pod)) byFeed.set(normalizeFeedUrl(pod.feedUrl), pod);
+  }
+  return [...byFeed.values()];
+}
+
 export function shareablePendingStates<T extends { podcastFeedUrl: string }>(
-  pending: T[], podcasts: readonly Podcast[]
+  pending: T[], podcasts: readonly Podcast[], deferred: DeferredSubscription[]
 ): T[] {
   const hidden = new Set(podcasts.filter(p => p.notSubscribed).map(p => normalizeFeedUrl(p.feedUrl)));
+  for (const show of deferred) hidden.delete(normalizeFeedUrl(show.feedUrl));
   return pending.filter(row => !hidden.has(normalizeFeedUrl(row.podcastFeedUrl)));
 }
 
 /** A playlist can travel to another device. Its local preview episodes cannot. */
 export function shareablePlaylists(
-  playlists: Playlist[], podcasts: readonly Podcast[], episodes: readonly Episode[], target: 'backup' | 'pear' = 'backup'
+  playlists: Playlist[], podcasts: readonly Podcast[], episodes: readonly Episode[], target: 'backup' | 'pear' = 'backup',
+  deferred: DeferredSubscription[] = []
 ): Playlist[] {
   const hidden = new Set(podcasts.filter(p => !isSubscribedShow(p)).map(p => p.id));
   if (!hidden.size) return playlists;
@@ -71,11 +102,26 @@ export function shareablePlaylists(
   if (target === 'pear') return playlists.filter(pl =>
     !pl.manualEpisodeIds.some(id => local.has(id)) && !pl.rules?.podcastIds.some(id => hidden.has(id))
   );
-  return playlists.map(pl => ({
-    ...pl,
-    manualEpisodeIds: pl.manualEpisodeIds.filter(id => !local.has(id)),
-    ...(pl.rules && { rules: { ...pl.rules, podcastIds: pl.rules.podcastIds.filter(id => !hidden.has(id)) } }),
-  }));
+  const allowed = new Map<string, Set<string>>();
+  const hiddenByFeed = new Map(podcasts.filter(p => p.notSubscribed).map(p => [normalizeFeedUrl(p.feedUrl), p.id]));
+  for (const show of deferred) {
+    const id = hiddenByFeed.get(normalizeFeedUrl(show.feedUrl));
+    if (!id) continue;
+    for (const ref of show.restoredPlaylistRefs ?? []) {
+      const ids = allowed.get(ref.id) ?? new Set<string>();
+      if (ref.scope) ids.add(id);
+      for (const episodeId of ref.episodeIds) ids.add(episodeId);
+      allowed.set(ref.id, ids);
+    }
+  }
+  return playlists.map(pl => {
+    const keep = allowed.get(pl.id);
+    return {
+      ...pl,
+      manualEpisodeIds: pl.manualEpisodeIds.filter(id => !local.has(id) || keep?.has(id)),
+      ...(pl.rules && { rules: { ...pl.rules, podcastIds: pl.rules.podcastIds.filter(id => !hidden.has(id) || keep?.has(id)) } }),
+    };
+  });
 }
 
 /** Preserve all live state and any saved episodes that have since rolled off the feed. */

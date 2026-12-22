@@ -1618,6 +1618,11 @@ describe('Show preview', () => {
     assert.match(preview, /savedFeedParseOptions\(.*episodes\)/);
   });
 
+  it('final preview – even a directory handoff requires a public host', () => {
+    assert.equal(canLoadPreviewFeed('https://machine.local/rss', true), false);
+    assert.equal(canLoadPreviewFeed('http://127.0.0.1/rss', true), false);
+  });
+
   it('rejects external non-public feed addresses before loading previews', () => {
     for (const feed of ['https://127.0.0.1/rss', 'http://example.org/rss', 'https://host.local/rss', 'bad']) {
       assert.equal(canLoadPreviewFeed(feed, false), false);

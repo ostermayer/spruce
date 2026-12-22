@@ -2047,6 +2047,20 @@ describe('Bounded fetch (E77, E79)', () => {
     }
   }
 
+  it('final preview – validate every redirect before sending, including relative hops', async () => {
+    for (const destination of ['https://machine.local/rss', 'http://other.example/rss', 'https://127.0.0.1/rss']) {
+      const seen: string[] = [];
+      await withFetch(async (url, init) => {
+        seen.push(String(url));
+        assert.equal(init?.redirect, 'manual');
+        assert.equal(init?.credentials, 'omit');
+        return new Response(null, { status: 302, headers: { Location: seen.length === 1 ? '/next' : destination } });
+      }, () => assert.rejects(fetchAndParseFeed('https://public.example/rss',
+        { publicPreview: true }), /public feed/i));
+      assert.deepEqual(seen, ['https://public.example/rss', 'https://public.example/next']);
+    }
+  });
+
   it('E77: a stalled body rejects at the deadline', async () => {
     const stalled = (async () =>
       new Response(
@@ -3997,7 +4011,7 @@ describe('Store wiring: moved shows and saved show identities', () => {
     assert.ok(refuse > before && refuse < fetch);
     const after = work.indexOf('const movedShowFeedUrl = await movedShowHoldingId(podcast.id, podcast.feedUrl);');
     assert.ok(after > fetch, 'checked again: a refresh can move a show while the request runs');
-    assert.ok(work.indexOf('if (movedShowFeedUrl) throw reusedFeedAddressError(movedShowFeedUrl, podcast.id);') > after);
+    assert.ok(work.indexOf('throw reusedFeedAddressError(movedShowFeedUrl, podcast.id);') > after);
     for (const write of ['SecureSecrets.setPodcastPassword(podcast.id', 'PineDatabase.commitSubscription(']) {
       assert.ok(work.indexOf(write) > after, `${write} comes after the check`);
     }
@@ -4066,6 +4080,23 @@ describe('Store wiring: moved shows and saved show identities', () => {
 });
 
 describe('Hidden show storage', () => {
+  it('final preview – SQLite promotion can move the saved feed without changing ids', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    try {
+      const db = openPineDatabase(sqlite);
+      const saved = makePodcast({ notSubscribed: true });
+      const moved = makePodcast({ feedUrl: 'https://moved.example/feed' });
+      await db.upsertPodcast(saved);
+      await db.upsertEpisode(makeEpisode({ positionMs: 123 }));
+      const input = { promoting: true, previousFeedUrl: saved.feedUrl, podcast: moved, episodes: [],
+        delta: null, tombstones: { unsubscribedFeeds: {}, deletedPlaylists: {} }, playlistRevisions: new Map() };
+      await db.commitSubscription(input);
+      const after = await db.loadAll();
+      assert.deepEqual(after.podcasts.map(p => p.feedUrl), [moved.feedUrl]);
+      assert.equal(after.episodes[0].positionMs, 123);
+    } finally { sqlite.close(); }
+  });
+
   it('mapPodcastRow reads not_subscribed', () => {
     const { mapPodcastRow } = loadRuntimeTsModule('src/engine/storage/database.ts', {
       'expo-sqlite': {}, 'suffix:modules/pine-system-volume': {},
@@ -4216,6 +4247,29 @@ describe('Hidden show sync', () => {
       episodes, playlists: [{ ...list, updatedAt: revision }] });
     assert.deepEqual(mergePearSnapshots(local, remote).playlistsToUpsert, []);
     assert.deepEqual(mergePearSnapshots(remote, local).playlistsToUpsert[0].manualEpisodeIds, ['local']);
+  });
+
+  it('final preview – both backups keep deferred restore states and original list references only', () => {
+    const original = makePodcast({ id: hidden.id, feedUrl: hidden.feedUrl });
+    const deferred = [{ ...original, restoredPlaylistRefs: [
+      { id: playlists[0].id, episodeIds: ['local'], scope: false }, { id: 'smart', episodeIds: [], scope: true },
+    ] }];
+    const more = [...episodes, makeEpisode({ id: 'private', podcastId: hidden.id, guid: 'private', isPlayed: true })];
+    const lists = [{ ...playlists[0], manualEpisodeIds: ['local', 'private'] },
+      makePlaylist({ id: 'smart', isSmart: true, rules: { ...DEFAULT_SMART_RULES, podcastIds: [hidden.id] } })];
+    const pending = [{ podcastFeedUrl: hidden.feedUrl, guid: 'waiting', title: 'Original',
+      positionMs: 100, durationMs: 200, isPlayed: false, isStarred: true, bookmarks: [], updatedAt: T0 }];
+    const cloud = buildCloudBackupSnapshot({
+      deviceId: 'd', settings: DEFAULT_GLOBAL_SETTINGS, podcasts, episodes: more, playlists: lists,
+      pendingEpisodeStates: pending, deferredSubscriptions: deferred,
+    });
+    const json = JSON.parse(serializePineBackup(DEFAULT_GLOBAL_SETTINGS, podcasts, more, lists, pending, deferred));
+    for (const out of [cloud, json]) {
+      assert.deepEqual(out.episodeStates.map((s: { guid: string }) => s.guid), ['g1', 'waiting']);
+      assert.deepEqual(out.playlists[0].manualEpisodeIds, ['local']);
+      assert.deepEqual(out.playlists[1].rules.podcastIds, [hidden.id]);
+      assert.ok(!JSON.stringify(out.podcasts).includes('restoredPlaylistRefs'));
+    }
   });
 
   it('carries a pending subscription without copying hidden state into the next backup', () => {

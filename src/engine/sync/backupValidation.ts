@@ -166,7 +166,7 @@ export function normalizeBackupPodcast(raw: unknown, nowMs = Date.now()): Podcas
   const feedUrl = raw.feedUrl;
   if (!normalizeFeedUrl(feedUrl)) return null;
   const subscribedAt = numberOr(raw.subscribedAt, 0);
-  const { notSubscribed, ...shared } = raw;
+  const { notSubscribed, restoredPlaylistRefs, ...shared } = raw;
   return {
     ...(shared as unknown as Podcast),
     id: listedPodcastId(raw) ?? stableId('pod', normalizeFeedUrl(feedUrl)),

@@ -7,7 +7,7 @@
  * Zero native/Expo imports so this module compiles and tests cleanly in Node.
  */
 
-import { shareablePendingStates, shareablePlaylists, syncsAsSubscription } from '../library/hiddenShows';
+import { backupSubscriptions, type DeferredSubscription, shareablePendingStates, shareablePlaylists, syncsAsSubscription } from '../library/hiddenShows';
 import {
   CloudBackupCategory,
   CloudBackupConfig,
@@ -97,7 +97,7 @@ export function buildCloudBackupSnapshot(params: {
   playlists: Playlist[];
   /** Restored states whose episode is not in the library yet; kept so a rewrite never drops them. */
   pendingEpisodeStates?: CloudBackupEpisodeState[];
-  deferredSubscriptions?: Podcast[];
+  deferredSubscriptions?: DeferredSubscription[];
   notesCreditKey?: string | null;
   nowMs?: number;
 }): CloudBackupSnapshot {
@@ -144,11 +144,9 @@ export function buildCloudBackupSnapshot(params: {
       }
     : undefined;
 
-  const sanitizedPodcasts: Podcast[] | undefined = cfg.podcasts.enabled
-    // Only carry the original backup record. It must never make the local episode or
-    // playlist membership shareable, so it stays out of the live feed index above.
-    ? Array.from(new Map([...(params.deferredSubscriptions ?? []), ...params.podcasts]
-        .filter(syncsAsSubscription).map(p => [normalizeFeedUrl(p.feedUrl), p])).values()).map(backupPodcastRecord)
+  const deferred = params.deferredSubscriptions ?? [];
+  const sanitizedPodcasts = cfg.podcasts.enabled
+    ? backupSubscriptions(params.podcasts, deferred).map(backupPodcastRecord)
     : undefined;
 
   const liveEpisodeStates: CloudBackupEpisodeState[] | undefined = cfg.episodes.enabled
@@ -168,11 +166,11 @@ export function buildCloudBackupSnapshot(params: {
         }))
     : undefined;
   const episodeStates = liveEpisodeStates
-    ? withPendingStates(liveEpisodeStates, shareablePendingStates(params.pendingEpisodeStates ?? [], params.podcasts))
+    ? withPendingStates(liveEpisodeStates, shareablePendingStates(params.pendingEpisodeStates ?? [], params.podcasts, deferred))
     : undefined;
 
   const playlists: Playlist[] | undefined = cfg.playlists.enabled
-    ? shareablePlaylists(params.playlists, params.podcasts, params.episodes)
+    ? shareablePlaylists(params.playlists, params.podcasts, params.episodes, 'backup', deferred)
     : undefined;
 
   return {

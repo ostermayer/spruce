@@ -12,7 +12,7 @@
  *  - Strict schema validation on backup restore before any mutation occurs
  */
 
-import { shareablePendingStates, shareablePlaylists, syncsAsSubscription } from '../library/hiddenShows';
+import { backupSubscriptions, type DeferredSubscription, shareablePendingStates, shareablePlaylists, syncsAsSubscription } from '../library/hiddenShows';
 import {
   Episode,
   GlobalSettings,
@@ -718,7 +718,8 @@ export function serializePineBackup(
   podcasts: Podcast[],
   episodes: Episode[],
   playlists: Playlist[],
-  pendingStates: PineBackupEpisodeState[] = []
+  pendingStates: PineBackupEpisodeState[] = [],
+  deferred: DeferredSubscription[] = []
 ): string {
   // As in the cloud backup, imported media stay on this device.
   const feedUrlByPodcastId = new Map<string, string>();
@@ -740,7 +741,7 @@ export function serializePineBackup(
     },
   };
 
-  const sanitizedPodcasts = podcasts.filter(syncsAsSubscription).map(backupPodcastRecord);
+  const sanitizedPodcasts = backupSubscriptions(podcasts, deferred).map(backupPodcastRecord);
 
   // The same filter as the cloud backup, so an explicit Mark Unplayed is kept.
   const episodeStates: PineBackupEpisodeState[] = episodes
@@ -760,7 +761,7 @@ export function serializePineBackup(
     .filter((s) => Boolean(s.podcastFeedUrl));
   const liveKeys = new Set(episodeStates.map((st) => `${st.podcastFeedUrl}::${st.guid}`));
   // States still waiting for their episode (or show) to appear must survive a re-export.
-  for (const pending of shareablePendingStates(pendingStates, podcasts)) {
+  for (const pending of shareablePendingStates(pendingStates, podcasts, deferred)) {
     const feedUrl = normalizeFeedUrl(pending.podcastFeedUrl);
     if (isImportedMediaFeedUrl(feedUrl) || liveKeys.has(`${feedUrl}::${pending.guid}`)) continue;
     episodeStates.push({ ...pending, podcastFeedUrl: feedUrl });
@@ -772,7 +773,7 @@ export function serializePineBackup(
     app: 'Spruce',
     settings: sanitizedSettings,
     podcasts: sanitizedPodcasts,
-    playlists: shareablePlaylists(playlists, podcasts, episodes),
+    playlists: shareablePlaylists(playlists, podcasts, episodes, 'backup', deferred),
     episodeStates,
   };
 

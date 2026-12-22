@@ -1,4 +1,5 @@
-import { isPublicHostname } from '../utils/publicHost';
+import { canLoadPreviewFeed } from '../utils/publicHost';
+import { fetchAndParseFeed, type FetchFeedOptions } from '../parser/feedParser';
 import { normalizeFeedUrl } from '../utils/formatters';
 import type { DirectoryPodcast, Episode, Podcast } from '../../models/types';
 import { episodeListDate } from '../library/backlog';
@@ -7,6 +8,8 @@ import {
   buildSubscribedShowIndex, findSubscribedPodcastId,
   type IdentifiedDirectoryPodcast, type SubscribedShowIndex,
 } from './showIdentity';
+
+export { canLoadPreviewFeed };
 
 // Router decodes query values a second time. Keep percent escapes opaque until then.
 export function previewRoute(feedUrl: string) {
@@ -17,14 +20,19 @@ export function previewFeedUrl(value: unknown) {
   return typeof value === 'string' ? value.replace(/~[p~]/g, part => part === '~p' ? '%' : '~') : '';
 }
 
-export function canLoadPreviewFeed(feedUrl: string, trusted: boolean) {
+// Keep the saved id and GUID mapping when a directory match has moved. The caller
+// decides whether to display this in memory or commit the new address during Add.
+export async function fetchPreviewFeed(
+  feedUrl: string, directoryUrl: string | undefined, options: FetchFeedOptions
+) {
+  const request = { ...options, publicPreview: true };
   try {
-    const url = new URL(feedUrl);
-    if (url.username || url.password) return false;
-    if (trusted) return url.protocol === 'http:' || url.protocol === 'https:';
-    return url.protocol === 'https:' && isPublicHostname(url.hostname);
-  } catch {
-    return false;
+    return await fetchAndParseFeed(feedUrl, request);
+  } catch (error) {
+    if (!options.existingPodcastId || options.signal?.aborted || !directoryUrl ||
+        normalizeFeedUrl(directoryUrl) === normalizeFeedUrl(feedUrl) ||
+        !canLoadPreviewFeed(directoryUrl, true)) throw error;
+    return fetchAndParseFeed(directoryUrl, request);
   }
 }
 

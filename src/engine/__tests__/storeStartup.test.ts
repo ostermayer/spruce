@@ -2136,6 +2136,29 @@ describe('Merge review fixes in the running store (M1 to M6)', () => {
     }
   });
 
+  it('final preview – listening and completion never write hidden stats', async () => {
+    const r = recordingRuntime();
+    const writes: object[] = [];
+    r.database.upsertStat = async (stat: object) => { writes.push(stat); };
+    r.store.setState({ podcasts: [{ ...podcastFixture('show'), notSubscribed: true }],
+      episodes: [episodeFixture('A', { isStarred: true })] });
+    r.player.loadAndPlay = async () => loadedAt(1);
+    await r.playEpisode('A');
+    const clock = Date.now;
+    let now = clock();
+    try {
+      Date.now = () => now;
+      r.player.onStatusCallback?.(statusOf('A', HOUR - 5000));
+      now += 2000;
+      r.player.onStatusCallback?.(statusOf('A', HOUR - 3000));
+      r.player.onStatusCallback?.(statusOf('A', HOUR, { isPlaying: false, didJustFinish: true }));
+      await settle();
+    } finally { Date.now = clock; }
+    assert.equal(r.saved('A')?.isPlayed, true);
+    assert.deepEqual(writes, []);
+    assert.deepEqual(r.state().stats, {});
+  });
+
   it('saves a paused lock-screen seek after an Archive stream completed (M1)', async () => {
     const { store, player, writes, state, playEpisode, saved } = recordingRuntime();
     store.setState({ episodes: [streamFixture()] });
@@ -4087,17 +4110,178 @@ describe('Hidden shows in the store', () => {
     const hidden = { ...podcast, notSubscribed: true };
     const kept = { ...episodes[0], positionMs: 42, isStarred: true, downloadStatus: 'downloaded', localFileUri: 'file:///one' };
     const seed = () => store.setState({ podcasts: [hidden], episodes: [kept] });
-    const applyPeer = (podcasts: Podcast[], playlists: object[]) => new Promise<void>(resolve => {
+    const applyPeer = (podcasts: Podcast[], playlists: object[], deletedPlaylists = {}) => new Promise<void>(resolve => {
       store.setState({ updateGlobalSettings: async () => resolve() });
       db.upsertPlaylist = async () => {};
       db.patchPodcastSettings = async () => {};
       const build = model.buildLocalPearSnapshot as (params: object) => object;
       const snapshot = build({ deviceId: 'remote', podcasts, episodes: [], playlists,
-        tombstones: { unsubscribedFeeds: {}, deletedPlaylists: {}, deletedBookmarks: {} } });
+        tombstones: { unsubscribedFeeds: {}, deletedPlaylists, deletedBookmarks: {} } });
       (pear.pearSyncClient as { events: { onRemoteSnapshot(s: object): void } }).events.onRemoteSnapshot(snapshot);
     });
     return { store, db, parser, parsed, seed, saved, subscribe, state, kept, hidden, cloud, directory, applyPeer };
   }
+
+  it('final preview – Pear removes a withheld playlist only for a newer deletion', async () => {
+    const f = fixture();
+    f.seed();
+    const list = { id: 'manual', name: 'Before', manualEpisodeIds: ['one'], updatedAt: 10, isSmart: false };
+    f.store.setState({ playlists: [list, { ...list, id: 'newer', updatedAt: 30 }] });
+    const deleted: string[] = [];
+    f.db.deletePlaylist = async (id: string) => deleted.push(id);
+    await f.applyPeer([], [], { manual: 20, newer: 20 });
+    assert.deepEqual(deleted, ['manual']);
+    assert.deepEqual((f.store.getState().playlists as { id: string }[]).map(p => p.id), ['newer']);
+  });
+
+  it('final preview – a peer subscribing and removing a member wins both edits', async () => {
+    const f = fixture();
+    f.seed();
+    const list = { id: 'manual', name: 'Before', manualEpisodeIds: ['one', 'visible'], updatedAt: 10, isSmart: false };
+    f.store.setState({ playlists: [list] });
+    await f.applyPeer([f.parsed.podcast], [{ ...list, manualEpisodeIds: ['visible'], updatedAt: 20 }]);
+    assert.ok(!f.state().podcasts[0].notSubscribed);
+    assert.deepEqual((f.store.getState().playlists as (typeof list)[])[0].manualEpisodeIds, ['visible']);
+  });
+
+  it('final preview – the root fallback checks visible library content', () => {
+    assert.match(fs.readFileSync(path.join(SRC, 'app/index.tsx'), 'utf8'),
+      /hasLibraryContent: hasVisibleLibraryContent\(s.podcasts, s.episodes\)/);
+  });
+
+  it('final preview – a forced refresh keeps the local file size, including a concurrent download', async () => {
+    const f = fixture();
+    f.kept.fileSizeBytes = 80;
+    f.seed();
+    f.parsed.episodes[0].fileSizeBytes = 0;
+    let seen = 0;
+    f.db.upsertRefreshedEpisodesBatch = async (eps: Episode[]) => {
+      seen = eps[0].fileSizeBytes;
+      f.store.setState({ episodes: [{ ...f.kept, fileSizeBytes: 90 }] });
+    };
+    await f.state().refreshPodcast('show', true);
+    assert.deepEqual([seen, f.state().episodes[0].fileSizeBytes], [80, 90]);
+  });
+
+  it('final preview – JSON export keeps the deferred subscription and Add takes its anchors but newer live settings', async () => {
+    const f = fixture();
+    f.seed();
+    f.parser.fetchAndParseFeed = async () => { throw new Error('offline'); };
+    const backup = structuredClone(f.parsed.podcast);
+    backup.settings.playbackSpeed = 1.25;
+    backup.updatedAt = 0;
+    backup.peerSubscribedAt = 456;
+    f.db.saveSettings = f.db.saveDeferredSubscriptions = async () => {};
+    f.store.setState({ updateGlobalSettings: async () => {} });
+    const restore = f.store.getState().importFullBackupJson as (json: string) => Promise<{ podcastsDeferred: number }>;
+    const result = await restore(JSON.stringify({
+      schemaVersion: 1, exportedAt: new Date().toISOString(), app: 'Spruce',
+      settings: f.store.getState().settings, podcasts: [backup], playlists: [], episodeStates: [],
+    }));
+    assert.equal(result.podcastsDeferred, 1);
+    const json = JSON.parse((f.store.getState().exportFullBackupJson as () => string)());
+    f.hidden.settings = { ...f.hidden.settings, playbackSpeed: 1.75 };
+    f.hidden.updatedAt = 88;
+    f.parser.fetchAndParseFeed = async () => ({ parsed: structuredClone(f.parsed) });
+    const added = await f.subscribe();
+    assert.deepEqual([json.podcasts[0]?.feedUrl, added.subscribedAt, added.peerSubscribedAt,
+      added.settings.playbackSpeed, added.updatedAt], [backup.feedUrl, 123, 456, 1.75, 88]);
+  });
+
+  for (const [kind, current, queue, playing, played, keep] of [
+    ['finished', 'one', ['one'], false, true, false],
+    ['history', 'other', ['one', 'other'], false, true, false],
+    ['paused at zero', 'one', [], false, false, true],
+    ['replay', 'one', [], true, true, true],
+    ['upcoming', 'other', ['other', 'one'], false, true, true],
+  ] as const) {
+    it('final preview – cleanup respects ' + kind, async () => {
+      const f = fixture();
+      f.store.setState({ podcasts: [f.hidden], episodes: [{ ...f.parsed.episodes[0], isPlayed: played }],
+        playback: { ...(f.store.getState().playback as object), currentEpisodeId: current, isPlaying: playing, queueEpisodeIds: queue } });
+      await f.state().sweepHiddenShows();
+      assert.equal(f.state().podcasts.length, keep ? 1 : 0);
+    });
+  }
+
+  for (const action of ['cancelDownload', 'toggleEpisodeStarred', 'deleteBookmark', 'batchSetEpisodesLocked',
+    'removeFromQueue', 'deletePlaylist', 'removeEpisodeFromManualPlaylist', 'setEpisodePlayed', 'failedAdd']) {
+    it('final preview – releasing the last use via ' + action + ' sweeps', async () => {
+      const f = fixture();
+      const ep = { ...f.parsed.episodes[0], isStarred: action === 'toggleEpisodeStarred' || action === 'batchSetEpisodesLocked',
+        downloadStatus: action === 'cancelDownload' ? 'failed' : 'not_downloaded',
+        bookmarks: action === 'deleteBookmark' ? [{ id: 'b' }] : [],
+        positionMs: action === 'setEpisodePlayed' ? 100 : 0 };
+      const lists = action.includes('Playlist') ? [{ id: 'list', manualEpisodeIds: ['one'], updatedAt: 1 }] : [];
+      f.store.setState({ podcasts: [f.hidden], episodes: [ep], playlists: lists,
+        playback: { ...(f.store.getState().playback as object), queueEpisodeIds: action === 'removeFromQueue' ? ['one'] : [] } });
+      for (const key of ['deletePlaylist', 'upsertPlaylist', 'updateEpisodeBookmarks', 'updateEpisodeStarred',
+        'updateEpisodePlaybackPosition']) f.db[key] = async () => {};
+      const args: Record<string, unknown[]> = { deleteBookmark: ['one', 'b'], batchSetEpisodesLocked: [['one'], false],
+        deletePlaylist: ['list'], removeEpisodeFromManualPlaylist: ['list', 'one'], setEpisodePlayed: ['one', true] };
+      if (action === 'failedAdd') {
+        f.parser.fetchAndParseFeed = async () => { await f.state().sweepHiddenShows(); throw new Error('offline'); };
+        await assert.rejects(f.subscribe(), /offline/);
+      } else {
+        await (f.store.getState()[action] as (...args: unknown[]) => unknown)(...(args[action] ?? ['one']));
+      }
+      assert.equal(f.state().podcasts.length, 0);
+      assert.ok(f.saved.includes('delete'));
+    });
+  }
+
+  it('final preview – declining cellular while the alert is up releases the new row', async () => {
+    let buttons: { onPress?: () => void }[] = [];
+    const [app, actions, storage] = loadInOrder([STORE, 'components/previewEpisodeAction.ts', 'engine/storage/database.ts'],
+      { 'react-native': { Alert: { alert: (_title: string, _message: string, options: typeof buttons) => { buttons = options; } },
+        Platform: { OS: 'ios', select: () => undefined }, AppState: { currentState: 'active' } } });
+    const store = app.usePineStore as StoreLike;
+    const { hidden, parsed } = fixture();
+    const ep = parsed.episodes[0];
+    Object.assign(storage.PineDatabase as object, { deletePodcast: async () => {} });
+    store.setState({ podcasts: [hidden], episodes: [ep], saveHiddenEpisode: async () => ep.id,
+      networkBlockKind: 'wifi_only', downloadEpisode: async () => { throw new Error('cellular'); } });
+    const act = actions.actOnEpisode as (action: string, episode: Episode, content: object) => Promise<void>;
+    const pending = act('download', ep, parsed);
+    await flush();
+    assert.equal(buttons.length, 2);
+    await (store.getState().sweepHiddenShows as () => Promise<void>)();
+    assert.equal((store.getState().podcasts as Podcast[]).length, 1);
+    buttons[0].onPress?.();
+    await pending;
+    assert.deepEqual(store.getState().podcasts, []);
+  });
+
+  it('final preview – Add can promote a matching hidden id at a new directory address after the old one fails', async () => {
+    const f = fixture();
+    f.seed();
+    const moved = 'https://new.example.org/feed';
+    const calls: string[] = [];
+    f.parser.fetchAndParseFeed = async (url: string, options: { existingPodcastId?: string }) => {
+      calls.push(url);
+      if (url === f.hidden.feedUrl) throw new Error('gone');
+      assert.equal(options.existingPodcastId, f.hidden.id);
+      return { parsed: { ...f.parsed, podcast: { ...f.parsed.podcast, feedUrl: url } } };
+    };
+    const identity = { itunesId: '987' };
+    f.store.setState({ directoryIdentities: { show: identity } });
+    const result = await f.state().subscribeToFeed(f.hidden.feedUrl, undefined,
+      { directoryFeedUrl: moved, directoryIdentity: identity, deferListing: true });
+    assert.deepEqual(calls, [f.hidden.feedUrl, moved]);
+    assert.equal(result.id, f.hidden.id);
+    assert.equal(result.feedUrl, moved);
+    assert.equal(f.state().podcasts.length, 1);
+    assert.equal(f.state().episodes.find(ep => ep.id === 'one')?.localFileUri, 'file:///one');
+  });
+
+  it('final preview – external links cannot launch the internal show preview', () => {
+    const [intent] = loadInOrder(['app/+native-intent.tsx']);
+    const redirect = intent.redirectSystemPath as (args: { path: string; initial: boolean }) => string | null;
+    for (const path of ['spruce://show/preview?feedUrl=x', 'pine:///show/preview?feedUrl=x', '/show/preview']) {
+      assert.equal(redirect({ path, initial: true }), '/');
+      assert.equal(redirect({ path, initial: false }), null);
+    }
+  });
 
   it('two preview Download taps never cancel the transfer and an explicit Cancel does', async () => {
     const [app, actions, downloads] = loadInOrder([STORE, 'components/previewEpisodeAction.ts', 'components/downloadNow.ts']);

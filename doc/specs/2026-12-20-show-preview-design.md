@@ -134,8 +134,9 @@ First Add and promotion commit the podcast, episodes, membership, delta, removal
 affected manual and smart playlist revisions together before updating the store. Keep the listener's settings, revision and
 download state. Use payment recipients from a directory result only for its exact feed URL.
 An offline cloud or JSON restore keeps the original subscription and settings pending until another
-Restore or Add succeeds. Count them separately. Carry the original subscription in cloud backups
-once per feed. Pending state for a hidden episode stays on this device.
+Restore or Add succeeds. Count them separately. Carry the original subscription once per feed in cloud and JSON backups, along with
+restored waiting states and playlist references from that backup. Keep local preview activity
+private. Add restores the subscription dates and takes the settings with the newer revision.
 Every Add path goes through `subscribeToFeed`, so all of these promote: Add tab, preview, Pear
 remote subscribe (`applyMergedSubscriptions`), gPodder remote add (`applyGPodderRemoteAdds` must
 not skip a hidden row), OPML import (`existingUrls` must not count hidden rows), cloud and JSON
@@ -148,7 +149,7 @@ The full list of places is in the recon below. In short:
 - **Lists and counts:** Podcasts tab, More tab counts, stats show count, settings pickers
   (global, notes, archive, shortcuts), playlist show picker, Top Shows, Storage by Podcast
   and every CarPlay payload including Now Playing and Up Next. Listening totals follow the
-  visible stats rows, including formerly subscribed shows. Storage still counts files on disk.
+  visible stats rows, including formerly subscribed shows. Preview playback never writes stats. Storage still counts files on disk.
   Hidden content alone leaves the first-launch destination at Podcasts.
 - **Playlists, badge and Unplayed.** Exclude hidden episodes even when downloaded or touched.
   Filter before sorting and limiting playlists. Mark Played still works. Count and move only
@@ -171,8 +172,10 @@ The full list of places is in the recon below. In short:
 
 A hidden show is removed, with no tombstone and no sync delta, when none of its episodes is
 downloaded or downloading, queued for download, waiting for Retry or Undo, in Up Next, playing,
-in progress, starred, bookmarked or in a manual playlist. The sweep runs at launch, after a
-download is deleted, when an episode finishes and when a swipe Undo expires. Removal deletes the row (episodes cascade). Notes and Archive items are keyed
+in progress, starred, bookmarked or in a manual playlist. The sweep runs at launch and when any of those uses ends, including a canceled
+download or declined cellular prompt. Queue history cannot keep a completed stream alive.
+Keep a paused unfinished episode, inline video, explicit placements and taps in progress.
+After removal save the session and publish any playlists that can now travel. Removal deletes the row (episodes cascade). Notes and Archive items are keyed
 by episode and audio fingerprint and do not keep a show.
 
 ### Elsewhere in the app
@@ -202,13 +205,20 @@ by episode and audio fingerprint and do not keep a show.
 - **Same show under another feed URL (my call):** saving a hidden episode also calls
   `rememberDirectoryIdentity` with the row's directory identity. "Added ✓" ignores hidden shows,
   but a row tap or "+ Add" whose identity matches a hidden show uses that hidden row's feed URL,
-  so the preview shows its saved episodes and Add promotes it (no second show).
+  so the preview shows its saved episodes and Add promotes it (no second show). If that
+  address fails, retry the directory address with the saved show id. Only Add commits a move.
+- **Preview network access.** System links cannot open the internal preview. Preview requests
+  and directory Adds require public hostnames and omit cookies. Check every redirect before
+  following it. A public HTTP feed requires a directory handoff or a listener retry of a saved
+  address. Never downgrade HTTPS.
 - **Played state after cleanup (my call):** not kept. Once cleanup removes a hidden show, a later
   Add starts with that episode unplayed. No separate history.
 - **Hidden references in synced playlists (round 3).** Pear replaces entire playlists. Withhold a
   manual list or smart scope containing hidden references until those references become shareable
   or are removed. A filtered replacement could delete a peer’s valid entries. Keep local references
-  when applying a newer peer edit. Add advances the affected revisions. Backups omit hidden ids.
+  when applying a newer peer edit unless the peer also supplies that subscription. Honor newer
+  deletions even for withheld lists. Add advances the affected revisions. Backups omit local
+  preview ids apart from references already present in the restored backup.
 
 - **Offline or failed preview (Claude's call, 2026-12-21).** For a hidden show, use the stored
   Podcast for the header and show its saved episodes below the message and Retry. This also

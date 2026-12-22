@@ -1,5 +1,5 @@
 import { Alert } from 'react-native';
-import { beginListenerTap, isPlayIntentCurrent, usePineStore } from '../store/usePineStore';
+import { beginListenerTap, holdPreviewAction, isPlayIntentCurrent, usePineStore } from '../store/usePineStore';
 import type { Episode } from '../models/types';
 import { savedPreviewEpisode, type PreviewContent } from '../engine/discovery/previewModel';
 import { directoryIdentityOf } from '../engine/discovery/savedShowIdentities';
@@ -15,6 +15,7 @@ export async function actOnEpisode(
   const cancel = !store.silentStreamCacheById[episode.id] &&
     (episode.downloadStatus === 'downloading' || episode.downloadStatus === 'queued');
   const tap = action === 'play' ? beginListenerTap() : null;
+  const release = holdPreviewAction(episode.id);
   let started = false;
   try {
     const id = await store.saveHiddenEpisode(content, episode.id, row && directoryIdentityOf(row));
@@ -33,12 +34,14 @@ export async function actOnEpisode(
         (saved.downloadStatus === 'downloading' || saved.downloadStatus === 'queued')) {
       if (cancel) current.cancelDownload(id);
     } else if (!cancel && saved.downloadStatus !== 'downloaded') {
-      requestDownloadNow(id);
+      await requestDownloadNow(id);
     }
   } catch (err) {
     if (!started && tap && !isPlayIntentCurrent(tap.intent)) return;
     Alert.alert(action === 'play' ? 'Playback Error' : 'Download Error', err instanceof Error ? err.message : String(err));
   } finally {
     tap?.release();
+    release();
+    await store.sweepHiddenShows().catch(() => {});
   }
 }

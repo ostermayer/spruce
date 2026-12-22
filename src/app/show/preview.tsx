@@ -12,18 +12,17 @@ import { AddShowButton, ShowPreviewHeader } from '../../components/ShowPreviewHe
 import { useDeviceOffline } from '../../components/useSuperSearch';
 import { takePreviewHandoff } from '../../engine/discovery/previewHandoff';
 import {
-  canLoadPreviewFeed, previewFeedUrl, previewContent, previewHeader, savedPreviewEpisode, showRoute, type PreviewContent,
+  canLoadPreviewFeed, fetchPreviewFeed, previewFeedUrl, previewContent, previewHeader, savedPreviewEpisode, showRoute, type PreviewContent,
 } from '../../engine/discovery/previewModel';
 import type { IdentifiedDirectoryPodcast } from '../../engine/discovery/showIdentity';
 import { isSubscribedShow, savedFeedParseOptions } from '../../engine/library/hiddenShows';
-import { fetchAndParseFeed } from '../../engine/parser/feedParser';
 import { normalizeFeedUrl } from '../../engine/utils/formatters';
 import { showPreviewDescription } from '../../engine/utils/uiLabels';
 import type { DirectoryPodcast, Episode, Podcast } from '../../models/types';
 import { usePineStore } from '../../store/usePineStore';
 import { usePineTheme } from '../../theme/theme';
 
-function usePreviewFeed(feedUrl: string, fromDirectory: boolean) {
+function usePreviewFeed(feedUrl: string, directoryUrl?: string) {
   const offline = useDeviceOffline();
   const [attempt, setAttempt] = useState(0);
   const [live, setLive] = useState<PreviewContent>();
@@ -33,20 +32,21 @@ function usePreviewFeed(feedUrl: string, fromDirectory: boolean) {
     const { podcasts, episodes } = usePineStore.getState();
     const stored = podcasts.find(p => normalizeFeedUrl(p.feedUrl) === normalizeFeedUrl(feedUrl));
     // A listener can retry a saved HTTP feed explicitly. A link alone cannot start the request.
-    if (!canLoadPreviewFeed(feedUrl, fromDirectory || (!!stored && attempt > 0))) {
+    if (!canLoadPreviewFeed(feedUrl, !!directoryUrl || (!!stored && attempt > 0))) {
       setFailed(true);
       return;
     }
     const controller = new AbortController();
     const { signal } = controller;
     setFailed(false);
-    fetchAndParseFeed(feedUrl, { signal, ...savedFeedParseOptions(stored, episodes) }).then(({ parsed }) => {
+    fetchPreviewFeed(feedUrl, directoryUrl, { signal, ...savedFeedParseOptions(stored, episodes) }).then(({ parsed }) => {
       if (signal.aborted) return;
-      if (parsed) setLive(parsed);
+      // Browsing cannot move a saved show. Until Add commits, saves still use its local address.
+      if (parsed) setLive(stored ? { ...parsed, podcast: { ...parsed.podcast, feedUrl: stored.feedUrl } } : parsed);
       else setFailed(true);
     }).catch(() => { if (!signal.aborted) setFailed(true); });
     return () => controller.abort();
-  }, [attempt, feedUrl, fromDirectory, live, offline]));
+  }, [attempt, feedUrl, directoryUrl, live, offline]));
   const state = live ? 'loaded' : offline ? 'offline' : failed ? 'failed' : 'loading';
   return { live, state, retry: () => setAttempt(n => n + 1) };
 }
@@ -56,10 +56,15 @@ function usePreviewContent(feedUrl: string, live?: PreviewContent, row?: Directo
   const episodes = usePineStore(s => s.episodes);
   const stored = useMemo(() => {
     const url = normalizeFeedUrl(feedUrl);
-    return podcasts.find(p => normalizeFeedUrl(p.feedUrl) === url);
-  }, [feedUrl, podcasts]);
+    return podcasts.find(p => normalizeFeedUrl(p.feedUrl) === url) ??
+      podcasts.find(p => row && normalizeFeedUrl(p.feedUrl) === normalizeFeedUrl(row.feedUrl));
+  }, [feedUrl, podcasts, row]);
   const content = useMemo(
-    () => previewContent(live, stored, episodes, row), [live, stored, episodes, row]
+    () => {
+      const active = live && stored && stored.id === live.podcast.id
+        ? { ...live, podcast: { ...live.podcast, feedUrl: stored.feedUrl } } : live;
+      return previewContent(active, stored, episodes, row);
+    }, [live, stored, episodes, row]
   );
   const subscribed = stored && isSubscribedShow(stored) ? stored : undefined;
   return { content, subscribed };
@@ -157,7 +162,7 @@ function ShowPreview({ feedUrl }: { feedUrl: string }) {
   const column = useReadableContentStyle();
   const [row] = useState(() => takePreviewHandoff(feedUrl));
   const [menu, setMenu] = useState<string | null>(null);
-  const { live, state, retry } = usePreviewFeed(feedUrl, !!row);
+  const { live, state, retry } = usePreviewFeed(feedUrl, row?.feedUrl);
   const { content, subscribed } = usePreviewContent(feedUrl, live, row);
   const button = useAddShow(feedUrl, row, subscribed);
   const show = previewHeader(row, content, !!live);

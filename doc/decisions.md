@@ -965,3 +965,17 @@ Date: 2026-12-21. See the [show preview design](specs/2026-12-20-show-preview-de
 Hidden episodes stay out of all CarPlay payloads, playlist results, Unplayed, the badge and named listening and storage breakdowns, including after a download. Retry and swipe Undo keep the local row alive. Preview actions check feed ownership, keep fresh enclosures and wait for the bounded listing check. Only the selected feed can supply payment recipients. A live preview replaces stale show recipients, including when the publisher removes them.
 
 Pear exchanges complete playlist records. A manual list or smart scope with hidden references waits until those references are removed or released by Add. This delays other local edits to that playlist, preventing a partial replacement from deleting a subscribed peer’s entries. Incoming edits retain local hidden references. Stats totals exclude hidden shows and include listening history for former subscriptions.
+
+**Final check, 2026-12-22.** Cloud and JSON backups keep deferred subscriptions, pending restore
+states and the playlist references that arrived with them. Add restores the subscription dates
+and honors the newer settings revision. A newer Pear deletion also applies to a withheld playlist.
+When the same peer supplies the subscription, its winning playlist edit can remove that member.
+
+The preview is an internal route. Directory requests omit cookies and require public hosts at
+each hop. If a saved address fails, a matching directory result can supply its new address.
+Only a successful Add commits that move, preserving the local show id and file sizes.
+
+Preview playback writes no listening stats. Queue history cannot keep a completed stream alive.
+An unfinished current episode, inline playback, explicit placements, Undo and pending actions
+remain protected. Releasing the last use removes the show, saves the queue and lets Pear
+publish any playlists that were waiting.
