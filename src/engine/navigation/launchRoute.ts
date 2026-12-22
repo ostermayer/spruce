@@ -64,6 +64,37 @@ export function isInitialLaunchRouteCompleted(): boolean {
   return initialLaunchRouteCompleted;
 }
 
+/** Delay after cold-launch routing settles before warming a covered deferred tab screen. */
+export const POST_LAUNCH_WARM_DELAY_MS = 300;
+
+/**
+ * Returns whether a launch-deferred tab screen (such as `PlaylistsTabScreen`) should evaluate
+ * immediately: never while the cold-launch stack push is still pending, and always once focused
+ * or after its one-time post-launch warm has run.
+ */
+export function shouldEvaluateLaunchDeferredScreen(params: {
+  launchPushPending: boolean;
+  isFocused: boolean;
+  hasEvaluated: boolean;
+}): boolean {
+  return !params.launchPushPending && (params.isFocused || params.hasEvaluated);
+}
+
+/**
+ * Schedules a one-time post-launch warm-up once `launchPushPending` clears and the screen has
+ * not yet evaluated, so a covered tab underneath a cold-launched stack route hydrates before an
+ * interactive swipe-back gesture without blocking cold-launch first paint or splash hiding.
+ */
+export function schedulePostLaunchWarm(
+  params: { launchPushPending: boolean; hasEvaluated: boolean },
+  onWarm: () => void,
+  delayMs = POST_LAUNCH_WARM_DELAY_MS
+): (() => void) | undefined {
+  if (params.launchPushPending || params.hasEvaluated) return undefined;
+  const timer = setTimeout(onWarm, delayMs);
+  return () => clearTimeout(timer);
+}
+
 /** Test-only helper to reset the cold-launch completion flag between test cases. */
 export function resetInitialLaunchRouteCompletedForTests(): void {
   initialLaunchRouteCompleted = false;

@@ -506,6 +506,29 @@ describe('transfers: partial files, container moves, payload checks (E29, E33, E
     assert.deepEqual(partialPlan.missingEpisodeIds, ['ep_gone']);
   });
 
+  it('preserves .part and .resume.json for downloads in pre-transfer downloading state (Carbon F1)', () => {
+    const mediaDir = 'file:///var/mobile/Documents/pine_media/';
+    const plan = planStartupMediaReconciliation({
+      mediaDirUri: mediaDir,
+      mediaFileNames: [
+        'ep_starting.part',
+        'ep_starting.resume.json',
+        'ep_abandoned.part',
+        'ep_abandoned.resume.json',
+      ],
+      activeTransferEpisodeIds: [],
+      activeImportPartNames: new Set(),
+      episodes: [
+        // Flipped synchronously to 'downloading' in downloadEpisode() while awaiting DB/keychain/archive link
+        // before downloadEpisodeMedia() registers ep_starting in active transfers.
+        { id: 'ep_starting', downloadStatus: 'downloading', localFileUri: undefined },
+        { id: 'ep_abandoned', downloadStatus: 'not_downloaded', localFileUri: undefined },
+      ],
+      checkFileExists: () => false,
+    });
+    assert.deepEqual(plan.stalePartFileNames, ['ep_abandoned.part', 'ep_abandoned.resume.json']);
+  });
+
   it('rebases a stored media path onto the current app container', () => {
     const oldUri = 'file:///var/mobile/Containers/Data/Application/OLD/Documents/pine_media/ep_1.mp3';
     const mediaDir = 'file:///var/mobile/Containers/Data/Application/NEW/Documents/pine_media';

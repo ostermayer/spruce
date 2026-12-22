@@ -1,4 +1,4 @@
-import React, { useLayoutEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import {
   Alert,
   ScrollView,
@@ -16,6 +16,8 @@ import { Playlist } from '../../models/types';
 import { evaluatePlaylistSummary } from '../../engine/playlists/smartPlaylistEngine';
 import {
   isInitialLaunchPushPending,
+  schedulePostLaunchWarm,
+  shouldEvaluateLaunchDeferredScreen,
   subscribeInitialLaunchPushPending,
 } from '../../engine/navigation/launchRoute';
 import { formatDurationCompact } from '../../engine/utils/formatters';
@@ -51,12 +53,24 @@ export default function PlaylistsTabScreen() {
   const [editMode, setEditMode] = useState(false);
   const [showEmpty, setShowEmpty] = useState(false);
   // Skip the first all-playlists scan while cold-launch routing is about to cover this tab
-  // with the default playlist screen; once focused for real, keep the list populated on blur.
+  // with the default playlist screen; once launch settles, warm once in the background so an
+  // iOS interactive swipe-back never reveals an empty screen.
   const [hasEvaluated, setHasEvaluated] = useState(() => !isInitialLaunchPushPending());
-  const shouldEvaluate = !launchPushPending && (isFocused || hasEvaluated);
+  const shouldEvaluate = shouldEvaluateLaunchDeferredScreen({
+    launchPushPending,
+    isFocused,
+    hasEvaluated,
+  });
   if (!hasEvaluated && shouldEvaluate) {
     setHasEvaluated(true);
   }
+
+  useEffect(() => {
+    return schedulePostLaunchWarm(
+      { launchPushPending, hasEvaluated },
+      () => setHasEvaluated(true)
+    );
+  }, [launchPushPending, hasEvaluated]);
 
   const podcastsById = useMemo(() => selectPodcastsById(podcasts), [podcasts]);
 

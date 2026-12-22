@@ -337,6 +337,58 @@ describe('Cold-launch route resolution: initialLaunchRouteCompleted state', () =
     unsub();
     resetInitialLaunchRouteCompletedForTests();
   });
+
+  it('warms a launch-deferred covered Playlists screen after launchPushPending clears without blocking cold launch (Neon F1 / Carbon F2)', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const playlistsSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../../src/app/(tabs)/playlists.tsx'),
+      'utf8'
+    );
+    assert.ok(
+      playlistsSrc.includes('schedulePostLaunchWarm('),
+      'PlaylistsTabScreen must schedule post-launch idle warm-up once launchPushPending clears'
+    );
+    const { schedulePostLaunchWarm, shouldEvaluateLaunchDeferredScreen } = await import(
+      '../navigation/launchRoute'
+    );
+    assert.equal(
+      shouldEvaluateLaunchDeferredScreen({ launchPushPending: true, isFocused: true, hasEvaluated: false }),
+      false
+    );
+    assert.equal(
+      shouldEvaluateLaunchDeferredScreen({ launchPushPending: false, isFocused: false, hasEvaluated: false }),
+      false
+    );
+    assert.equal(
+      shouldEvaluateLaunchDeferredScreen({ launchPushPending: false, isFocused: false, hasEvaluated: true }),
+      true
+    );
+
+    let warmed = 0;
+    // Never schedules while cold-launch push is still pending or once already evaluated
+    assert.equal(
+      schedulePostLaunchWarm({ launchPushPending: true, hasEvaluated: false }, () => { warmed++; }, 5),
+      undefined
+    );
+    assert.equal(
+      schedulePostLaunchWarm({ launchPushPending: false, hasEvaluated: true }, () => { warmed++; }, 5),
+      undefined
+    );
+
+    // Schedules once launchPushPending clears while covered (hasEvaluated === false) and supports cancel
+    const cancel = schedulePostLaunchWarm({ launchPushPending: false, hasEvaluated: false }, () => { warmed++; }, 10);
+    assert.equal(typeof cancel, 'function');
+    cancel!();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(warmed, 0);
+
+    // Fires cleanly once delay elapses when not cancelled
+    const cancel2 = schedulePostLaunchWarm({ launchPushPending: false, hasEvaluated: false }, () => { warmed++; }, 10);
+    assert.equal(typeof cancel2, 'function');
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(warmed, 1);
+  });
 });
 
 describe('Focus-gated store selector helpers', () => {

@@ -244,8 +244,8 @@ export interface StartupMediaReconciliationPlan {
  *  - Detects downloaded episodes whose local file is missing (O(1) Set fast path for files present
  *    in `pine_media/`, always confirming directory-list misses and checking external or
  *    percent-encoded URIs with `checkFileExists` so empty/partial listings never clear downloads).
- *  - Selects stale `.part`/`.resume.json` files while keeping queued episodes, live transfers,
- *    and active URL imports.
+ *  - Selects stale `.part`/`.resume.json` files while keeping queued/downloading episodes,
+ *    live transfers, and active URL imports.
  *  - Selects orphan Archive restore files while keeping every episode-referenced file and live
  *    transfers.
  */
@@ -269,7 +269,7 @@ export function planStartupMediaReconciliation(params: {
     if (uri) {
       referencedNames.add(uri.slice(uri.lastIndexOf('/') + 1));
     }
-    if (ep.downloadStatus === 'queued') {
+    if (ep.downloadStatus === 'queued' || ep.downloadStatus === 'downloading') {
       resumableEpisodeIds.add(ep.id);
     } else if (ep.downloadStatus === 'downloaded') {
       if (!uri) {
