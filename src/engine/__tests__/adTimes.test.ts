@@ -786,8 +786,9 @@ function serviceHarness(options: {
   answers?: (AdTimesRequestAnswer | Error)[];
   lookups?: (AdTimestampsLookupResult | Error)[];
   holdsFinal?: boolean;
+  startMs?: number;
 } = {}) {
-  const clock = fakeClock();
+  const clock = fakeClock(options.startMs);
   const requests: AdTimesRequestPayload[] = [];
   const lookups: number[] = [];
   const applied: AdTimesUpdate[] = [];
@@ -1297,6 +1298,101 @@ describe('the ad times service', () => {
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(h.lookups.length, 1, 'anchorsFetched prevents a second lookup');
   });
+  it('Round 2 Astra F15 + DeepSeek F3: pending or miss anchor lookup does not block later final anchor retrieval (including overlapping in-flight race)', async () => {
+    const anchors = parseDaiAnchors(wireAnchors({ frames: randomFrames(5000, rng(9)), blocks: [{ startSec: 30, endSec: 300 }] }))!;
+    const pending: AdTimestampsLookupResult = { hit: false, adSegments: [], pending: true };
+    const miss: AdTimestampsLookupResult = { hit: false, adSegments: [] };
+    const finalWithAnchors = {
+      hit: true,
+      matchType: 'episodeKey',
+      adSegments: [ad(0, 30)],
+      possibleAdSegments: [],
+      durationSec: 320,
+      daiAnchors: anchors,
+    } as AdTimestampsLookupResult;
+
+    // 1. Sequential: pending lookup, then miss lookup, then ready answer brings final with anchors; 4th call is skipped.
+    const h = serviceHarness({
+      answers: [{ status: 'ready', adSegments: [ad(0, 30)], possibleAdSegments: [], durationSec: 320 }],
+      lookups: [pending, miss, finalWithAnchors, finalWithAnchors],
+    });
+    h.service.fetchAnchorsOnce(KEY);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(h.lookups.length, 1);
+    assert.equal(h.applied.some((u) => Boolean(u.daiAnchors)), false);
+
+    h.service.fetchAnchorsOnce(KEY);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(h.lookups.length, 2, 'pending lookup must not mark anchorsFetched');
+
+    await h.service.ask(publicEpisode());
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(h.lookups.length, 3, 'ready answer triggers follow-up anchor lookup after earlier pending/miss');
+    assert.equal(h.applied.some((u) => Boolean(u.daiAnchors)), true, 'final anchors applied');
+
+    h.service.fetchAnchorsOnce(KEY);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(h.lookups.length, 3, 'settled final prevents subsequent duplicate lookups');
+
+    // 2. Overlapping in-flight race: call 2 arrives while call 1 is in flight (deduped), call 1 returns pending -> triggers 1 follow-up -> gets final.
+    let releaseFirst: ((res: { result: AdTimestampsLookupResult }) => void) | null = null;
+    let calls = 0;
+    const appliedRace: AdTimesUpdate[] = [];
+    const clock = fakeClock();
+    const svc = createAdTimesService({
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+      request: async () => ({ status: 'ready', adSegments: [ad(0, 30)], possibleAdSegments: [], durationSec: 320 }),
+      lookup: async () => {
+        calls += 1;
+        if (calls === 1) {
+          return await new Promise<{ result: AdTimestampsLookupResult }>((resolve) => {
+            releaseFirst = resolve;
+          });
+        }
+        return { result: finalWithAnchors };
+      },
+      resolve: () => publicEpisode(),
+      holdsFinal: () => false,
+      apply: (u) => {
+        appliedRace.push(u);
+      },
+      isAudience: () => true,
+    });
+    svc.fetchAnchorsOnce(KEY);
+    svc.fetchAnchorsOnce(KEY);
+    assert.equal(calls, 1, 'overlapping calls share one in-flight anchor lookup');
+    releaseFirst!({ result: pending });
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(calls, 2, 'overlapping trigger retries once after in-flight lookup returns pending');
+    assert.equal(appliedRace.some((u) => Boolean(u.daiAnchors)), true);
+  });
+
+  it('Round 2 Astra F14: silent stream cache asks through adTimesService so active holds dedupe while expired midnight capped hold retries', async () => {
+    // Start 20 seconds before UTC midnight (2026-12-21T23:59:40Z).
+    const beforeMidnight = Date.UTC(2026, 11, 21, 23, 59, 40);
+    const h = serviceHarness({
+      startMs: beforeMidnight,
+      answers: [
+        { status: 'unavailable', reason: 'capped' },
+        { status: 'pending', partial: false, adSegments: [], possibleAdSegments: [] },
+      ],
+    });
+    await h.service.ask(publicEpisode());
+    assert.equal(h.requests.length, 1);
+
+    // 10s later (23:59:50Z, hold unexpired): silent cache trigger does NOT duplicate request.
+    h.clock.skip(10_000);
+    await h.service.ask(publicEpisode());
+    assert.equal(h.requests.length, 1, 'unexpired capped hold suppresses duplicate ask');
+
+    // 45s into playback (00:00:25Z, hold expired at UTC midnight): silent cache trigger asks cleanly!
+    h.clock.skip(35_000);
+    await h.service.ask(publicEpisode());
+    assert.equal(h.requests.length, 2, 'expired midnight capped hold allows download-start ask');
+  });
 });
 
 describe('store wiring: ask as the download starts, not when it ends', () => {
@@ -1399,10 +1495,9 @@ describe('store wiring: ask as the download starts, not when it ends', () => {
     assert.ok(foreground.includes('resumeAdTimesPolling()'));
   });
 
-  it('skips duplicate askForEpisodeAdTimes on silentStreamCache when playEpisode already asked (A3)', () => {
+  it('Round 2 Astra F14: routes silentStreamCache download-start directly through askForEpisodeAdTimes without adTimesAskedOnPlayEpisodeId skip', () => {
+    assert.equal(storeSrc.includes('adTimesAskedOnPlayEpisodeId'), false, 'no adTimesAskedOnPlayEpisodeId bypass in usePineStore');
     const download = between(storeSrc, 'downloadEpisode: async (episodeId, options = {}) => {', 'drainQueuedDownloads: async () => {');
-    assert.ok(download.includes('if (!(silentStreamCache && adTimesAskedOnPlayEpisodeId === episodeId))'));
-    const play = between(storeSrc, 'Non-blocking lookup/pre-warm of hashed ad timestamps', 'maybeAutoArchiveEpisode');
-    assert.ok(play.includes('adTimesAskedOnPlayEpisodeId = episodeId;'));
+    assert.ok(download.includes('askForEpisodeAdTimes(episodeId);'));
   });
 });

@@ -23,6 +23,7 @@ import {
 import {
   canRequestVideoAlignment,
   fetchVideoAlignment,
+  DISCOVERED_VIDEO_TTL_MS,
   FOUND_ALIGN_TTL_MS,
   MAX_CACHED_ALIGN_ENTRIES,
   MAX_CACHED_SHOW_MISS_ENTRIES,
@@ -306,7 +307,8 @@ describe('videoAlignClient privacy gate, fetch fallback, and storage sanitizatio
       { p1: -20, p2: 3600 }
     );
     assert.equal(MAX_CACHED_ALIGN_ENTRIES, 1_000);
-    assert.equal(FOUND_ALIGN_TTL_MS, 90 * 24 * 60 * 60 * 1000);
+    assert.equal(FOUND_ALIGN_TTL_MS, 7 * 24 * 60 * 60 * 1000);
+    assert.equal(DISCOVERED_VIDEO_TTL_MS, 90 * 24 * 60 * 60 * 1000);
     const huge: Record<string, { available: boolean; offsets: []; youtubeChapters: []; cachedAt: number }> = {};
     const total = MAX_CACHED_ALIGN_ENTRIES + 50;
     for (let i = 0; i < total; i += 1) {

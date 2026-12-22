@@ -1563,12 +1563,54 @@ describe('Watch Video A7: explicit-tap dedupe, persisted discoverOnly hits, 90d/
     assert.equal(savedCache[`${req.episodeKey}:auto`]?.available, true);
     assert.equal(savedCache[`${req.episodeKey}:auto`]?.discoveredOnly, undefined);
 
-    // 89 days after alignment: still cached (90-day FOUND_ALIGN_TTL_MS).
-    clock += 89 * DAY_MS;
+    // 6 days after alignment: still cached (7-day FOUND_ALIGN_TTL_MS); 8 days after alignment: expired so re-cut episodes re-align (DeepSeek F4).
+    clock += 6 * DAY_MS;
     const thirdSession = makeLookup();
     const stillAligned = await thirdSession.lookup(req);
     assert.equal(stillAligned.offsets.length, 2);
-    assert.equal(fetches, 2, 'found alignment stays cached for 90 days');
+    assert.equal(fetches, 2, 'found alignment stays cached for 7 days');
+
+    clock += 2 * DAY_MS;
+    const fourthSession = makeLookup();
+    await fourthSession.lookup(req);
+    assert.equal(fetches, 3, 'aligned offsets expire after 7 days (DeepSeek F4)');
+  });
+
+  it('DeepSeek F4: discoveredOnly entry stays cached for 90 days across restarts while aligned entries expire after 7 days', async () => {
+    let clock = baseNow;
+    let savedCache: VideoAlignCacheMap = {};
+    let fetches = 0;
+    const makeLookup = () =>
+      createVideoLookup({
+        loadCache: async () => parseStoredVideoAlignCache(JSON.parse(JSON.stringify(savedCache))),
+        saveCache: async (next) => {
+          savedCache = JSON.parse(JSON.stringify(next));
+        },
+        fetchAlignment: async () => {
+          fetches += 1;
+          return { available: false, videoId: YT_ID, offsets: [], youtubeChapters: [] };
+        },
+        now: () => clock,
+      });
+
+    const req = makeRequest('ep-ds-f4-discovered');
+    const s1 = makeLookup();
+    await s1.lookup({ ...req, discoverOnly: true });
+    assert.equal(fetches, 1);
+
+    // 89 days later: discoveredOnly hit is STILL fresh (90-day TTL).
+    clock += 89 * DAY_MS;
+    const s2 = makeLookup();
+    await s2.load();
+    assert.equal(s2.knownVideoId(req.episodeKey), YT_ID);
+    await s2.lookup({ ...req, discoverOnly: true });
+    assert.equal(fetches, 1, 'discoveredOnly hit stays fresh for 90 days');
+
+    // 91 days later: discoveredOnly hit expires.
+    clock += 2 * DAY_MS;
+    const s3 = makeLookup();
+    await s3.load();
+    assert.equal(s3.knownVideoId(req.episodeKey), null);
   });
 
   it('skips a show\'s background checks for 14 days after 3 consecutive discoverOnly misses, while explicit taps and local links always check', async () => {
@@ -1930,5 +1972,58 @@ describe('Watch Video A7: explicit-tap dedupe, persisted discoverOnly hits, 90d/
       true,
       '4th valid episode still runs background discovery'
     );
+  });
+
+  it('Round 2 Astra F13: disk recovery reconciles against named even when in-memory cache was null and persists invalidation', async () => {
+    let clock = baseNow;
+    const req = makeRequest('ep-r2-f13-null-cache');
+    const key = `${req.episodeKey}:auto`;
+    let savedCache: VideoAlignCacheMap = {
+      [key]: {
+        available: false,
+        videoId: YT_ID,
+        discoveredOnly: true,
+        offsets: [],
+        youtubeChapters: [],
+        cachedAt: clock - DAY_MS,
+      },
+    };
+    let diskFailed = true;
+    let saveCalls = 0;
+
+    const lookup = createVideoLookup({
+      loadCache: async () => {
+        if (diskFailed) throw new Error('sqlite busy');
+        return parseStoredVideoAlignCache(JSON.parse(JSON.stringify(savedCache)));
+      },
+      saveCache: async (next) => {
+        saveCalls += 1;
+        savedCache = JSON.parse(JSON.stringify(next));
+      },
+      fetchAlignment: async () => ({
+        available: false,
+        videoId: YT_ID_2,
+        pending: true,
+        offsets: [],
+        youtubeChapters: [],
+      }),
+      now: () => clock,
+    });
+
+    // 1. Initial load fails (`cache` remains null), then explicit auto-discovery returns pending with video B (`named` holds B, `cache` still null).
+    const first = await lookup.lookup(req);
+    assert.equal(first.videoId, YT_ID_2);
+    assert.equal(lookup.knownVideoId(req.episodeKey), YT_ID_2);
+
+    // 2. Disk recovers: stale discoveredOnly video A on disk MUST be invalidated against `named` (video B) and persisted!
+    diskFailed = false;
+    await lookup.load();
+    assert.equal(
+      lookup.knownVideoId(req.episodeKey),
+      YT_ID_2,
+      'disk recovery must not restore superseded discoveredOnly video A over named video B'
+    );
+    assert.equal(saveCalls, 1, 'disk invalidation must be persisted to storage');
+    assert.equal(savedCache[key], undefined, 'superseded discoveredOnly video A removed from persisted cache');
   });
 });

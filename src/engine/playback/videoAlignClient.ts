@@ -38,11 +38,15 @@ export const MAX_CACHED_ALIGN_ENTRIES = 1_000;
  */
 export const NEGATIVE_ALIGN_TTL_MS = 24 * 60 * 60 * 1000;
 /**
- * How long the device keeps an answer that found a video (aligned or background-discovered).
- * A match can be wrong (a feed fixed later, a better match on the server), so after this the
- * next check asks again.
+ * How long the device keeps a found alignment (audio->video offsets, matching the server's
+ * 7-day `FOUND_ANSWER_TTL_MS`): an episode re-cut under the same GUID re-aligns promptly.
  */
-export const FOUND_ALIGN_TTL_MS = 90 * 24 * 60 * 60 * 1000;
+export const FOUND_ALIGN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+/**
+ * How long the device keeps a background `discoverOnly` video-id hit (no offsets stored):
+ * keeps the Video tab available across restarts without re-querying background discovery.
+ */
+export const DISCOVERED_VIDEO_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 /** Consecutive definite background misses for distinct episodes of a show before cooling down. */
 export const VIDEO_SHOW_MISS_THRESHOLD = 3;
 /** How long background checks pause for a show after `VIDEO_SHOW_MISS_THRESHOLD` consecutive misses. */
@@ -294,13 +298,17 @@ export function isCacheableAlignment(result: VideoAlignmentResult): boolean {
 }
 
 /**
- * A found video (aligned or background-discovered) is kept for `FOUND_ALIGN_TTL_MS`, a miss
- * (or an explicit unaligned attempt) for `NEGATIVE_ALIGN_TTL_MS`; never an entry from the
- * future, nor one stored with no time.
+ * A found alignment is kept for `FOUND_ALIGN_TTL_MS` (7 days), a background `discoveredOnly`
+ * video-id hit for `DISCOVERED_VIDEO_TTL_MS` (90 days), and a miss (or explicit unaligned
+ * attempt) for `NEGATIVE_ALIGN_TTL_MS` (1 day); never an entry from the future or with no time.
  */
 export function isFreshAlignEntry(entry: CachedVideoAlignmentEntry, now: number): boolean {
   const age = now - entry.cachedAt;
-  const ttlMs = entry.available || entry.discoveredOnly ? FOUND_ALIGN_TTL_MS : NEGATIVE_ALIGN_TTL_MS;
+  const ttlMs = entry.discoveredOnly
+    ? DISCOVERED_VIDEO_TTL_MS
+    : entry.available
+      ? FOUND_ALIGN_TTL_MS
+      : NEGATIVE_ALIGN_TTL_MS;
   return age >= 0 && age < ttlMs;
 }
 

@@ -9,6 +9,7 @@ import {
   backgroundAlignRequest,
   CachedVideoAlignmentEntry,
   canRequestVideoAlignment,
+  DISCOVERED_VIDEO_TTL_MS,
   FOUND_ALIGN_TTL_MS,
   isCacheableAlignment,
   isFreshAlignEntry,
@@ -407,7 +408,11 @@ export function createVideoLookup(deps: VideoLookupDeps) {
         named.set(episodeKey, {
           videoId: entry.videoId,
           at: entry.cachedAt,
-          ttlMs: entry.available || entry.discoveredOnly ? FOUND_ALIGN_TTL_MS : NEGATIVE_ALIGN_TTL_MS,
+          ttlMs: entry.discoveredOnly
+            ? DISCOVERED_VIDEO_TTL_MS
+            : entry.available
+              ? FOUND_ALIGN_TTL_MS
+              : NEGATIVE_ALIGN_TTL_MS,
         });
       }
     }
@@ -500,13 +505,15 @@ export function createVideoLookup(deps: VideoLookupDeps) {
         let didNotify = false;
         if (cacheRes.ok && !loadedFromDisk) {
           const hadUnsaved = cache !== null;
-          const merged = cache ? mergeRecoveredCache(cacheRes.value, cache, deps.now()) : cacheRes.value;
-          const pruned = cache ? pruneVideoAlignCache(merged) : cacheRes.value;
-          if (cache) retainEvictedVideos(merged, pruned);
+          const merged = mergeRecoveredCache(cacheRes.value, cache ?? {}, deps.now());
+          const pruned = pruneVideoAlignCache(merged);
+          retainEvictedVideos(merged, pruned);
+          const invalidated = Object.keys(cacheRes.value).some((k) => !(k in merged));
           cache = pruned;
           loadedFromDisk = true;
-          // Persist answers learned in memory while disk was unavailable (Carbon F2).
-          if (hadUnsaved) deps.saveCache(pruned).catch(() => {});
+          // Persist answers learned in memory while disk was unavailable (Carbon F2)
+          // and any stale disk entries invalidated by newer in-memory `named` entries (Astra F13).
+          if (hadUnsaved || invalidated) deps.saveCache(pruned).catch(() => {});
           didNotify = true;
         }
         if (missRes.ok && !showMissesLoadedFromDisk) {

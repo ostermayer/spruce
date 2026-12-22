@@ -38,6 +38,8 @@ import {
   ARCHIVED_COPY_CAPTURE_NOTICE,
   getNotesCaptureBlock,
   hasJobInFlight,
+  NotesCaptureBlock,
+  NotesCaptureCandidate,
   opensNoteAsIs,
 } from './noteCapture';
 import { buildArchiveStoreInput, isPrivateEpisodeCapture, queueNoteKeys, withPrivateSource } from './captureKeys';
@@ -1465,6 +1467,101 @@ interface InFlightCapture {
 const captureInFlightByKey = new Map<string, InFlightCapture>();
 const noteDeleteGenByKey = new Map<string, number>();
 
+const DEFAULT_AUTO_CAPTURE_HOLD_MS = 15_000;
+const MIN_AUTO_CAPTURE_HOLD_MS = 1_000;
+const MAX_AUTO_CAPTURE_HOLD_MS = 3_600_000;
+const MAX_AUTO_CAPTURE_EPISODE_HOLDS = 200;
+let autoCaptureHoldUntilMs = 0;
+const autoCaptureEpisodeHoldUntilMs = new Map<string, number>();
+
+function clearAutoCaptureHolds(): void {
+  autoCaptureHoldUntilMs = 0;
+  autoCaptureEpisodeHoldUntilMs.clear();
+}
+
+function isAutoCaptureHeld(episodeKey: string, nowMs = Date.now()): boolean {
+  if (nowMs < autoCaptureHoldUntilMs) return true;
+  const epUntil = autoCaptureEpisodeHoldUntilMs.get(episodeKey);
+  if (epUntil === undefined) return false;
+  if (nowMs < epUntil) return true;
+  autoCaptureEpisodeHoldUntilMs.delete(episodeKey);
+  return false;
+}
+
+function autoCaptureHoldWaitMs(retryAfterSec: number | undefined): number {
+  if (retryAfterSec === undefined || !Number.isFinite(retryAfterSec) || retryAfterSec <= 0) {
+    return DEFAULT_AUTO_CAPTURE_HOLD_MS;
+  }
+  return Math.min(
+    MAX_AUTO_CAPTURE_HOLD_MS,
+    Math.max(MIN_AUTO_CAPTURE_HOLD_MS, Math.ceil(retryAfterSec * 1000))
+  );
+}
+
+function recordAutoCaptureTransientHold(episodeKey: string, err: unknown, nowMs = Date.now()): void {
+  if (!(err instanceof NotesApiError)) return;
+  const isServiceHold =
+    err.code === 'RATE_LIMITED' || err.statusCode === 429 || err.statusCode === 503;
+  if (isServiceHold) {
+    autoCaptureHoldUntilMs = Math.max(
+      autoCaptureHoldUntilMs,
+      nowMs + autoCaptureHoldWaitMs(err.retryAfterSec)
+    );
+    return;
+  }
+  const isEpisodeServerHold =
+    err.retryAfterSec !== undefined ||
+    err.statusCode === 408 ||
+    (err.statusCode !== undefined && err.statusCode >= 500);
+  if (!isEpisodeServerHold) return;
+  const until = Math.max(
+    autoCaptureEpisodeHoldUntilMs.get(episodeKey) ?? 0,
+    nowMs + autoCaptureHoldWaitMs(err.retryAfterSec)
+  );
+  autoCaptureEpisodeHoldUntilMs.delete(episodeKey);
+  autoCaptureEpisodeHoldUntilMs.set(episodeKey, until);
+  while (autoCaptureEpisodeHoldUntilMs.size > MAX_AUTO_CAPTURE_EPISODE_HOLDS) {
+    const oldest = autoCaptureEpisodeHoldUntilMs.keys().next().value;
+    if (oldest === undefined) break;
+    autoCaptureEpisodeHoldUntilMs.delete(oldest);
+  }
+}
+
+function effectiveCaptureCandidate(
+  note: Pick<
+    EpisodeNote,
+    'podcastId' | 'feedUrl' | 'episodeGuid' | 'mediaUrl' | 'isPrivateFeed' | 'privateSourceHash'
+  >,
+  input: EpisodeCaptureInput
+): NotesCaptureCandidate {
+  return {
+    podcastId: note.podcastId ?? input.podcastId,
+    feedUrl: note.feedUrl,
+    episodeGuid: note.episodeGuid,
+    mediaUrl: note.mediaUrl,
+    username: input.username,
+    hasPassword: input.hasPassword,
+    isImportedMedia: input.isImportedMedia,
+    isPrivateFeed: Boolean(note.isPrivateFeed || note.privateSourceHash || input.isPrivateFeed),
+  };
+}
+
+function notesCaptureBlockError(block: NotesCaptureBlock): NotesApiError {
+  if (block === 'archived_copy') {
+    return new NotesApiError('INVALID_INPUT', ARCHIVED_COPY_CAPTURE_NOTICE.message);
+  }
+  if (block === 'local_media') {
+    return new NotesApiError(
+      'INVALID_INPUT',
+      'Local or imported media files cannot be sent to the remote transcription server.'
+    );
+  }
+  return new NotesApiError(
+    'INVALID_INPUT',
+    'Private, password-protected, or local media episodes are skipped by default to protect your feed credentials.'
+  );
+}
+
 function hasFreshAdLookupMiss(key: string): boolean {
   const ts = adLookupMissTimestampByKey.get(key);
   if (ts === undefined) return false;
@@ -2306,6 +2403,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
 
     async disconnectCreditKey() {
       // NEVER deletes or locks any stored notes, transcripts, or `.md` files!
+      clearAutoCaptureHolds();
       await appStoreCredits.afterCredits(async () => {
         walletMutationSeq += 1;
         const nextWallet: NotesWalletState = {
@@ -2873,6 +2971,10 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
         return existing ?? null;
       }
 
+      if (isAutoCaptureHeld(episodeKey)) {
+        return existing ?? null;
+      }
+
       try {
         return await get().captureEpisodeNow(input, { isAutoCapture: true });
       } catch (err) {
@@ -2909,20 +3011,8 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           skipPrivateFeeds: get().preferences.skipPrivateFeeds,
           allowPrivateOverride: options?.allowPrivateOverride,
         });
-        if (captureBlock === 'archived_copy') {
-          throw new NotesApiError('INVALID_INPUT', ARCHIVED_COPY_CAPTURE_NOTICE.message);
-        }
-        if (captureBlock === 'local_media') {
-          throw new NotesApiError(
-            'INVALID_INPUT',
-            'Local or imported media files cannot be sent to the remote transcription server.'
-          );
-        }
-        if (captureBlock === 'private_feed') {
-          throw new NotesApiError(
-            'INVALID_INPUT',
-            'Private, password-protected, or local media episodes are skipped by default to protect your feed credentials.'
-          );
+        if (captureBlock) {
+          throw notesCaptureBlockError(captureBlock);
         }
 
         // Compute the effective server identity, pinned subscription, and wallet generation
@@ -2941,6 +3031,19 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
               },
               input
             );
+        // Validate privacy/block rules against the effective note after `recapturedNote` so a
+        // public caller cannot inherit a failed member note's private media when Skip Private Feeds
+        // is enabled (Round 2 Astra F5).
+        const effectivePreviewBlock = getNotesCaptureBlock(
+          effectiveCaptureCandidate(previewNote, input),
+          {
+            skipPrivateFeeds: get().preferences.skipPrivateFeeds,
+            allowPrivateOverride: options?.allowPrivateOverride,
+          }
+        );
+        if (effectivePreviewBlock) {
+          throw notesCaptureBlockError(effectivePreviewBlock);
+        }
         const previewQueueKeys = queueNoteKeys(previewNote, input);
         const previewFallbackUrl =
           previewKept &&
@@ -2955,6 +3058,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           startWalletEpoch,
           walletMutationSeq,
           startCreditKey ?? '',
+          Boolean(options?.allowPrivateOverride),
           feedSubscriptionIdentity(input.feedUrl ?? ''),
           input.username?.trim().toLowerCase() ?? '',
           Boolean(input.hasPassword),
@@ -2974,7 +3078,6 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
         if (existingInFlight) {
           if (keySaveInFlight === null && existingInFlight.joinKey === joinKey) {
             if (!options?.isAutoCapture) existingInFlight.manualJoined = true;
-            if (options?.allowPrivateOverride) existingInFlight.allowPrivateOverride = true;
             return existingInFlight.promise;
           }
           // Conflicting subscription, privacy/server key, media, or wallet generation on the same
@@ -3039,6 +3142,16 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
               input
             );
 
+        // The note as sent, so a failure after a switch is saved with the new link and every
+        // pre-dispatch privacy/exclusion check inspects the active note (switched or unswitched).
+        let sentNote = baseNote;
+
+        const effectiveBlockFor = (note: EpisodeNote): NotesCaptureBlock | null =>
+          getNotesCaptureBlock(effectiveCaptureCandidate(note, input), {
+            skipPrivateFeeds: get().preferences.skipPrivateFeeds,
+            allowPrivateOverride: entry.allowPrivateOverride,
+          });
+
         const isAutoCaptureAborted = (): boolean => {
           if (!isEffectiveAuto()) return false;
           if (
@@ -3050,14 +3163,19 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           }
           const livePrefs = get().preferences;
           if (!livePrefs.autoCaptureListened) return true;
-          if (isPodcastExcludedFromNotes(baseNote.feedUrl, livePrefs.excludedFeedUrls)) {
+          if (isPodcastExcludedFromNotes(sentNote.feedUrl, livePrefs.excludedFeedUrls)) {
             return true;
           }
+          if (effectiveBlockFor(sentNote) !== null) return true;
           return false;
         };
 
         if (isAutoCaptureAborted()) {
           return existing ?? baseNote;
+        }
+        const initialEffectiveBlock = effectiveBlockFor(baseNote);
+        if (initialEffectiveBlock) {
+          throw notesCaptureBlockError(initialEffectiveBlock);
         }
 
         const wallet = get().wallet;
@@ -3087,17 +3205,32 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
         // and backfill found (`captureInputForStoredNote`), else this capture's own.
         const fallbackMediaUrl =
           kept && fallbackNoteMediaUrl(kept, { ...input, mediaUrl: input.fallbackMediaUrl ?? input.mediaUrl });
-        // The note as sent, so a failure after a switch is saved with the new link.
-        let sentNote = baseNote;
         const sent = walletRequest(requestCreditKey);
+        let queueDispatched = false;
+        let blockedBeforeDispatch: NotesCaptureBlock | null = null;
 
         try {
           // `/lookup` sends only the episode key; `/queue` starts a paid job on a miss.
           const result = await runCaptureServerStep(
             { note: baseNote, fallbackMediaUrl },
             {
-              lookup: (key) => lookupEpisodeNoteApi({ episodeKey: key, creditKey: requestCreditKey }),
-              queue: (payload) => queueEpisodeNoteApi({ creditKey: requestCreditKey, payload }),
+              lookup: (key) => {
+                const block = effectiveBlockFor(sentNote);
+                if (block) {
+                  blockedBeforeDispatch = block;
+                  throw notesCaptureBlockError(block);
+                }
+                return lookupEpisodeNoteApi({ episodeKey: key, creditKey: requestCreditKey });
+              },
+              queue: (payload) => {
+                const block = effectiveBlockFor(sentNote);
+                if (block) {
+                  blockedBeforeDispatch = block;
+                  throw notesCaptureBlockError(block);
+                }
+                queueDispatched = true;
+                return queueEpisodeNoteApi({ creditKey: requestCreditKey, payload });
+              },
               // A show saved with a login is private even when its feed URL looks public.
               keys: (note) => queueNoteKeys(note, input),
               isAborted: isAutoCaptureAborted,
@@ -3111,12 +3244,21 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           if (answer.status === 'ready') {
             await persistBalanceUpdate(sent, answer.balanceMicros, answer.balanceUsd);
           }
-          // Re-check mid-flight exclusion / auto-capture toggle; a `/queue` job is paid, so kept.
-          if (result.via === 'lookup' && isAutoCaptureAborted()) return existing ?? baseNote;
+          // Re-check mid-flight exclusion / auto-capture / wallet / privacy changes for unbilled
+          // in-flight job adoption only: a `/lookup` `ready` hit and any `/queue` response are
+          // already billed, so always persist them (Round 2 Astra F4).
+          if (result.via === 'lookup' && answer.status !== 'ready' && isAutoCaptureAborted()) {
+            return existing ?? baseNote;
+          }
           return answer.status === 'ready'
             ? await saveServerReadyNote(note, answer.note)
             : await saveInFlightNote(note, answer);
         } catch (err) {
+          if (blockedBeforeDispatch !== null) {
+            if (isEffectiveAuto()) return existing ?? baseNote;
+            throw err;
+          }
+
           if (err instanceof NotesApiError && err.code === 'INSUFFICIENT_CREDITS') {
             await persistBalanceUpdate(sent, err.balanceMicros ?? 0, 0);
             if (!isEffectiveAuto()) {
@@ -3130,8 +3272,20 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           }
 
           if (isEffectiveAuto() && isTransientAutoCaptureError(err)) {
-            // Offline / 429 / 5xx / timeout during Automatic Notes: NEVER save a terminal `failed`
-            // note so the next online listen can capture cleanly (ADR-056).
+            // Honor server Retry-After / bounded transient cooldown on Automatic Notes (Round 2 Astra F11).
+            recordAutoCaptureTransientHold(episodeKey, err);
+            const isDefinitePreAdmissionRefusal =
+              err instanceof NotesApiError &&
+              (err.code === 'RATE_LIMITED' || err.statusCode === 429 || err.statusCode === 503);
+            if (queueDispatched && !isDefinitePreAdmissionRefusal) {
+              // `/queue` was dispatched and may have started a paid job under `sentNote`'s pinned
+              // key/source. Persist as `pending_backfill` so ADR-034 probes the original key
+              // first on the next online listen instead of double-charging after a URL rotation (Round 2 Astra F1).
+              await persistNoteUnlessDeleted(
+                { ...sentNote, status: 'pending_backfill', errorMessage: undefined, updatedAt: Date.now() },
+                startDeleteGen
+              );
+            }
             throw err;
           }
 
@@ -3676,6 +3830,7 @@ usePineNotesStore.subscribe((next, prev) => {
   if (next.wallet.creditKey === prev.wallet.creditKey) return;
   // First: every archive answer still on its way belongs to the old key now.
   walletEpoch.advance();
+  clearAutoCaptureHolds();
   appStoreCredits.onKeyChanged();
   // Saved progress knows its wallet: another wallet's goes even when the old key was never read.
   usePineStore.getState().setArchiveProgressWallet(next.wallet.creditKey);

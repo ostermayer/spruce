@@ -3714,6 +3714,32 @@ export function normalizeServerNotePayload(
   };
 }
 
+const MIN_RETRY_AFTER_SEC = 1;
+const MAX_RETRY_AFTER_SEC = 3600;
+
+/**
+ * Parses an HTTP `Retry-After` header (delta-seconds or HTTP-date), clamped to `[1, 3600]` s.
+ * Returns `undefined` when absent, malformed, or already in the past.
+ */
+export function parseRetryAfterSec(
+  header: string | null | undefined,
+  nowMs = Date.now()
+): number | undefined {
+  if (!header) return undefined;
+  const trimmed = header.trim();
+  if (!trimmed) return undefined;
+  const numeric = Number(trimmed);
+  if (Number.isFinite(numeric)) {
+    if (numeric <= 0) return undefined;
+    return Math.min(MAX_RETRY_AFTER_SEC, Math.max(MIN_RETRY_AFTER_SEC, Math.ceil(numeric)));
+  }
+  const parsedMs = Date.parse(trimmed);
+  if (!Number.isFinite(parsedMs)) return undefined;
+  const deltaSec = Math.ceil((parsedMs - nowMs) / 1000);
+  if (deltaSec <= 0) return undefined;
+  return Math.min(MAX_RETRY_AFTER_SEC, Math.max(MIN_RETRY_AFTER_SEC, deltaSec));
+}
+
 async function fetchNotesJson(
   url: string,
   init: {
@@ -3766,15 +3792,13 @@ async function fetchNotesJson(
       }
     }
 
-    const retryHeader = res.headers?.get('retry-after');
-    const retryAfterSec = retryHeader ? Number(retryHeader) : undefined;
+    const retryAfterSec = parseRetryAfterSec(res.headers?.get('retry-after'));
 
     return {
       ok: res.ok,
       status: res.status,
       json,
-      retryAfterSec:
-        retryAfterSec && Number.isFinite(retryAfterSec) ? retryAfterSec : undefined,
+      retryAfterSec,
     };
   } catch (err) {
     if (err instanceof NotesApiError) throw err;

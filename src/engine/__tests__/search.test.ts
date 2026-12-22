@@ -722,6 +722,37 @@ describe('Caching fixes Round 1 — A6: Super Search empty/exhausted gating and 
     ]);
   });
 
+  it('Round 2 DeepSeek F5: load joins an already in-flight request even while pausedUntilMs is active', async () => {
+    let now = 10_000;
+    const started: { query: string; signal: AbortSignal; resolve: (o: SuperSearchOutcome) => void }[] = [];
+    const client = new SuperSearchClient({
+      now: () => now,
+      fetchTerms: (query, signal) =>
+        new Promise<SuperSearchOutcome>((resolve) => started.push({ query, signal, resolve })),
+    });
+
+    const cA = new AbortController();
+    const cB = new AbortController();
+    const pA = client.load('movies', cA.signal);
+    const pB = client.load('cinema', cB.signal);
+    assert.equal(started.length, 2);
+
+    // Query A hits 429 unavailable and sets pausedUntilMs = now + 60_000.
+    started[0].resolve({ kind: 'unavailable', retryAfterMs: 60_000 });
+    assert.equal(await pA, null);
+
+    // While paused, a new query C is blocked, BUT a second caller for in-flight query B joins B!
+    assert.equal(await client.load('podcasts', new AbortController().signal), null);
+    assert.equal(started.length, 2, 'pause blocks new network fetches');
+
+    const pB2 = client.load('CINEMA', new AbortController().signal);
+    assert.equal(started.length, 2, 'joining in-flight query during pause sends no extra fetch');
+
+    started[1].resolve({ kind: 'terms', terms: ['film'] });
+    assert.deepEqual(await Promise.all([pB, pB2]), [['film'], ['film']]);
+    now += 60_000;
+  });
+
   it('Astra F16: useNotesSearch gates Super Search on uncapped direct-match count when >30 notes match while keeping 30-item display cap', () => {
     const src = fs.readFileSync(
       path.resolve(__dirname, '../../../src/components/notes/useNotesSearch.ts'),

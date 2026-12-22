@@ -3146,9 +3146,6 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     activeMeasuredDurationMs = measured && status.durationMs > 0 ? status.durationMs : 0;
   };
 
-  /** Episode id whose current play already triggered an ad-times lookup/ask (avoids silentStreamCache double-ask). */
-  let adTimesAskedOnPlayEpisodeId: string | null = null;
-
   /**
    * Asks the server to find an episode's ads, free, so they are ready when it plays (a download
    * started, a play with none). The notes service reads the episode as it is now and sends
@@ -3708,7 +3705,6 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     if (rules.smartSkipMode !== 'off') {
       const isLocal =
         curEp.downloadStatus === 'downloaded' && localFileExists(curEp.localFileUri);
-      adTimesAskedOnPlayEpisodeId = curEp.id;
       usePineNotesStore
         .getState()
         .ensureAdTimestampsForEpisode({
@@ -7407,10 +7403,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         }));
 
         // At the start, not the end: a listener who plays it as soon as it lands has its ads.
-        // Skip for a silent stream cache when `playEpisode` already asked for this episode.
-        if (!(silentStreamCache && adTimesAskedOnPlayEpisodeId === episodeId)) {
-          askForEpisodeAdTimes(episodeId);
-        }
+        askForEpisodeAdTimes(episodeId);
 
         // Persist 'queued' in SQLite for non-silent downloads so an abrupt OS kill mid-transfer resumes cleanly
         if (!silentStreamCache) {
@@ -8707,7 +8700,6 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       cleanupReplacedEpisode(replacedId, episodeId, options?.automatic === true);
       // Every load, also one committed paused: a downloaded file's own chapters may be new.
       loadChapters(episodeId).catch(() => {});
-      adTimesAskedOnPlayEpisodeId = null;
       if (startPaused) return;
       notesNotifiedEpisodeIds.delete(episodeId);
 
@@ -8720,7 +8712,6 @@ export const usePineStore = create<PineStoreState>((set, get) => {
 
       // Non-blocking lookup/pre-warm of hashed ad timestamps only when Smart Skip is active (Auto or Manual)
       if (rules.smartSkipMode !== 'off') {
-        adTimesAskedOnPlayEpisodeId = episodeId;
         usePineNotesStore
           .getState()
           .ensureAdTimestampsForEpisode({

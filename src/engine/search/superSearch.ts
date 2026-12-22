@@ -188,7 +188,6 @@ export class SuperSearchClient {
     if (signal.aborted) return null;
     const hit = this.cached(query);
     if (hit) return hit;
-    if (this.now() < this.pausedUntilMs) return null;
 
     const key = cacheKey(query);
     let entry = this.inFlight.get(key);
@@ -197,6 +196,7 @@ export class SuperSearchClient {
       entry = undefined;
     }
     if (!entry) {
+      if (this.now() < this.pausedUntilMs) return null;
       const controller = new AbortController();
       const created = {
         controller,
