@@ -32,6 +32,7 @@ export interface CarPlayCommandEvent {
 interface SpruceCarPlayNativeModule {
   isCarPlaySupported(): boolean;
   isCarPlayConnected(): boolean;
+  hasEverConnectedCarPlay?: () => boolean;
   updateLibrarySnapshot(json: string): boolean;
   updateNowPlayingState(json: string): boolean;
   showNowPlaying(): boolean;
@@ -58,6 +59,16 @@ export function isCarPlayConnected(): boolean {
   if (!nativeModule) return false;
   try {
     return nativeModule.isCarPlayConnected();
+  } catch {
+    return false;
+  }
+}
+
+export function hasEverConnectedCarPlay(): boolean {
+  if (!nativeModule) return false;
+  if (typeof nativeModule.hasEverConnectedCarPlay !== 'function') return true;
+  try {
+    return nativeModule.hasEverConnectedCarPlay();
   } catch {
     return false;
   }

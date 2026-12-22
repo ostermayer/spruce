@@ -14,6 +14,7 @@ import {
   SmartPlaylistRules,
 } from '../../models/types';
 import { BacklogIndex, getBacklogIndex, isBacklogEpisode } from '../library/backlog';
+import { getEpisodesByIdMap } from '../library/lookupIndex';
 import { priorityRank } from '../library/podcastPriority';
 
 /** Built-in Unplayed playlist: the default open screen and the show → Unplayed fallback. */
@@ -167,19 +168,47 @@ function matchesDownloadStatus(
   return true;
 }
 
+const AGE_WINDOW_MS: Partial<Record<SmartPlaylistRules['age'], number>> = {
+  '24h': 86_400_000,
+  '7d': 7 * 86_400_000,
+  '30d': 30 * 86_400_000,
+  '90d': 90 * 86_400_000,
+};
+
 function matchesAge(
   episode: Episode,
   filter: SmartPlaylistRules['age'],
   nowMs: number
 ): boolean {
-  if (filter === 'any') return true;
-  const dayMs = 86400000;
-  const ageMs = nowMs - episode.pubDate;
-  if (filter === '24h') return ageMs <= dayMs;
-  if (filter === '7d') return ageMs <= 7 * dayMs;
-  if (filter === '30d') return ageMs <= 30 * dayMs;
-  if (filter === '90d') return ageMs <= 90 * dayMs;
-  return true;
+  const windowMs = AGE_WINDOW_MS[filter];
+  if (!windowMs) return true;
+  return nowMs - episode.pubDate <= windowMs;
+}
+
+/**
+ * Returns the earliest epoch timestamp (`> nowMs`) at which any non-archived episode currently
+ * inside `rules.age` crosses the age boundary and expires, or `null` when `rules.age === 'any'`
+ * or no episode is currently inside the age window.
+ */
+export function nextSmartRulesAgeExpiryMs(
+  episodes: readonly Pick<Episode, 'isArchived' | 'pubDate'>[],
+  rules: Pick<SmartPlaylistRules, 'age'>,
+  nowMs = Date.now()
+): number | null {
+  const windowMs = AGE_WINDOW_MS[rules.age];
+  if (!windowMs) return null;
+  let earliest: number | null = null;
+  for (let i = 0; i < episodes.length; i++) {
+    const ep = episodes[i];
+    if (ep.isArchived) continue;
+    if (nowMs - ep.pubDate <= windowMs) {
+      const expiresAt = ep.pubDate + windowMs + 1;
+      if (expiresAt > nowMs && (earliest === null || expiresAt < earliest)) {
+        earliest = expiresAt;
+      }
+    }
+  }
+  return earliest;
 }
 
 function matchesDuration(
@@ -197,34 +226,98 @@ function matchesDuration(
 }
 
 /** The podcast scope is a hard filter in every match mode (Downcast's Include/Exclude list). */
-function inPodcastScope(episode: Episode, rules: SmartPlaylistRules): boolean {
-  if (rules.podcastScope === 'include') return rules.podcastIds.includes(episode.podcastId);
-  if (rules.podcastScope === 'exclude') return !rules.podcastIds.includes(episode.podcastId);
+function inPodcastScope(
+  episode: Episode,
+  rules: SmartPlaylistRules,
+  scopeSet?: ReadonlySet<string>
+): boolean {
+  if (rules.podcastScope === 'include') {
+    return scopeSet ? scopeSet.has(episode.podcastId) : rules.podcastIds.includes(episode.podcastId);
+  }
+  if (rules.podcastScope === 'exclude') {
+    return scopeSet
+      ? !scopeSet.has(episode.podcastId)
+      : !rules.podcastIds.includes(episode.podcastId);
+  }
   return true;
 }
 
-/** The active checks of every rule but play status. */
-function checksApartFromPlayStatus(
-  episode: Episode,
-  rules: SmartPlaylistRules,
-  nowMs: number
-): boolean[] {
-  const checks: boolean[] = [];
-  if (rules.downloadStatus !== 'any') {
-    checks.push(matchesDownloadStatus(episode, rules.downloadStatus));
-  }
-  if (rules.mediaType !== 'any') checks.push(episode.mediaType === rules.mediaType);
-  if (rules.starred !== 'any') {
-    checks.push(rules.starred === 'starred' ? episode.isStarred : !episode.isStarred);
-  }
-  if (rules.age !== 'any') checks.push(matchesAge(episode, rules.age, nowMs));
-  if (rules.duration !== 'any') checks.push(matchesDuration(episode, rules.duration));
-  return checks;
+function buildScopeSet(rules: SmartPlaylistRules): ReadonlySet<string> | undefined {
+  return rules.podcastScope !== 'all' ? new Set(rules.podcastIds) : undefined;
 }
 
-function combineChecks(checks: boolean[], matchMode: SmartPlaylistRules['matchMode']): boolean {
-  if (checks.length === 0) return true;
-  return matchMode === 'all' ? checks.every(Boolean) : checks.some(Boolean);
+/**
+ * Zero-allocation short-circuit matcher shared by `episodeMatchesSmartRules`,
+ * `evaluatePlaylist`, `countPlaylistMatches`, and `evaluatePlaylistSummary`.
+ * Evaluates cheap scalar rules before `isBacklogEpisode` in both `'all'` and `'any'` modes.
+ */
+function matchesSmartRulesInternal(
+  episode: Episode,
+  rules: SmartPlaylistRules,
+  nowMs: number,
+  backlog?: BacklogIndex,
+  scopeSet?: ReadonlySet<string>
+): boolean {
+  if (!inPodcastScope(episode, rules, scopeSet)) return false;
+
+  if (rules.matchMode === 'all') {
+    if (rules.downloadStatus !== 'any' && !matchesDownloadStatus(episode, rules.downloadStatus)) {
+      return false;
+    }
+    if (rules.mediaType !== 'any' && episode.mediaType !== rules.mediaType) {
+      return false;
+    }
+    if (
+      rules.starred !== 'any' &&
+      (rules.starred === 'starred' ? !episode.isStarred : episode.isStarred)
+    ) {
+      return false;
+    }
+    if (rules.age !== 'any' && !matchesAge(episode, rules.age, nowMs)) {
+      return false;
+    }
+    if (rules.duration !== 'any' && !matchesDuration(episode, rules.duration)) {
+      return false;
+    }
+    if (rules.playStatus !== 'any') {
+      if (!matchesPlayStatus(episode, rules.playStatus)) return false;
+      if (backlog !== undefined && isBacklogEpisode(episode, backlog)) return false;
+    }
+    return true;
+  }
+
+  // `matchMode === 'any'`: at least one active check must pass (or zero active checks -> true).
+  let hasCheck = false;
+  if (rules.downloadStatus !== 'any') {
+    hasCheck = true;
+    if (matchesDownloadStatus(episode, rules.downloadStatus)) return true;
+  }
+  if (rules.mediaType !== 'any') {
+    hasCheck = true;
+    if (episode.mediaType === rules.mediaType) return true;
+  }
+  if (rules.starred !== 'any') {
+    hasCheck = true;
+    if (rules.starred === 'starred' ? episode.isStarred : !episode.isStarred) return true;
+  }
+  if (rules.age !== 'any') {
+    hasCheck = true;
+    if (matchesAge(episode, rules.age, nowMs)) return true;
+  }
+  if (rules.duration !== 'any') {
+    hasCheck = true;
+    if (matchesDuration(episode, rules.duration)) return true;
+  }
+  if (rules.playStatus !== 'any') {
+    hasCheck = true;
+    if (
+      matchesPlayStatus(episode, rules.playStatus) &&
+      !(backlog !== undefined && isBacklogEpisode(episode, backlog))
+    ) {
+      return true;
+    }
+  }
+  return !hasCheck;
 }
 
 /**
@@ -237,13 +330,7 @@ export function episodeMatchesSmartRules(
   nowMs = Date.now(),
   backlog?: BacklogIndex
 ): boolean {
-  if (!inPodcastScope(episode, rules)) return false;
-  const checks = checksApartFromPlayStatus(episode, rules, nowMs);
-  if (rules.playStatus !== 'any') {
-    const isBacklog = backlog !== undefined && isBacklogEpisode(episode, backlog);
-    checks.push(!isBacklog && matchesPlayStatus(episode, rules.playStatus));
-  }
-  return combineChecks(checks, rules.matchMode);
+  return matchesSmartRulesInternal(episode, rules, nowMs, backlog);
 }
 
 /**
@@ -257,9 +344,53 @@ export function matchesSmartRulesApartFromPlayStatus(
   nowMs = Date.now()
 ): boolean {
   if (!inPodcastScope(episode, rules)) return false;
-  const checks = checksApartFromPlayStatus(episode, rules, nowMs);
-  if (rules.playStatus !== 'any') checks.push(true);
-  return combineChecks(checks, rules.matchMode);
+
+  if (rules.matchMode === 'all') {
+    if (rules.downloadStatus !== 'any' && !matchesDownloadStatus(episode, rules.downloadStatus)) {
+      return false;
+    }
+    if (rules.mediaType !== 'any' && episode.mediaType !== rules.mediaType) {
+      return false;
+    }
+    if (
+      rules.starred !== 'any' &&
+      (rules.starred === 'starred' ? !episode.isStarred : episode.isStarred)
+    ) {
+      return false;
+    }
+    if (rules.age !== 'any' && !matchesAge(episode, rules.age, nowMs)) {
+      return false;
+    }
+    if (rules.duration !== 'any' && !matchesDuration(episode, rules.duration)) {
+      return false;
+    }
+    return true;
+  }
+
+  // `matchMode === 'any'`: playStatus counts as a passing check when active.
+  if (rules.playStatus !== 'any') return true;
+  let hasCheck = false;
+  if (rules.downloadStatus !== 'any') {
+    hasCheck = true;
+    if (matchesDownloadStatus(episode, rules.downloadStatus)) return true;
+  }
+  if (rules.mediaType !== 'any') {
+    hasCheck = true;
+    if (episode.mediaType === rules.mediaType) return true;
+  }
+  if (rules.starred !== 'any') {
+    hasCheck = true;
+    if (rules.starred === 'starred' ? episode.isStarred : !episode.isStarred) return true;
+  }
+  if (rules.age !== 'any') {
+    hasCheck = true;
+    if (matchesAge(episode, rules.age, nowMs)) return true;
+  }
+  if (rules.duration !== 'any') {
+    hasCheck = true;
+    if (matchesDuration(episode, rules.duration)) return true;
+  }
+  return !hasCheck;
 }
 
 type EpisodeComparator = (a: Episode, b: Episode) => number;
@@ -281,10 +412,50 @@ const shortestFirst: EpisodeComparator = (a, b) =>
 const longestFirst: EpisodeComparator = (a, b) =>
   b.durationMs - a.durationMs || newestFirst(a, b);
 
-/** Through `priorityRank`, so numbers stored by older versions sort as Normal. */
-function byPriority(podcastsById: Record<string, Podcast>): EpisodeComparator {
+/** Precomputes integer priority ranks once over the show map (<= 300 shows) instead of per comparison. */
+function buildPriorityRankComparator(podcastsById: Record<string, Podcast>): EpisodeComparator {
+  const defaultRank = priorityRank(undefined);
+  const rankByPodcastId = new Map<string, number>();
+  const ids = Object.keys(podcastsById);
+  for (let i = 0; i < ids.length; i++) {
+    const id = ids[i];
+    rankByPodcastId.set(id, priorityRank(podcastsById[id]));
+  }
   return (a, b) =>
-    priorityRank(podcastsById[a.podcastId]) - priorityRank(podcastsById[b.podcastId]);
+    (rankByPodcastId.get(a.podcastId) ?? defaultRank) -
+    (rankByPodcastId.get(b.podcastId) ?? defaultRank);
+}
+
+/**
+ * Pre-ranks unique show titles once via `localeCompare` (assigning equal integer ranks when
+ * `prev.localeCompare(curr) === 0`) so sorting tens of thousands of episodes uses integer
+ * subtraction while staying 100% collation-identical to `title(a).localeCompare(title(b))`.
+ */
+function buildPodcastTitleRankComparator(podcastsById: Record<string, Podcast>): EpisodeComparator {
+  const ids = Object.keys(podcastsById);
+  const uniqueTitles = new Set<string>(['']);
+  for (let i = 0; i < ids.length; i++) {
+    uniqueTitles.add(podcastsById[ids[i]]?.title ?? '');
+  }
+  const sortedTitles = Array.from(uniqueTitles).sort((a, b) => a.localeCompare(b));
+  const rankByTitle = new Map<string, number>();
+  let rank = 0;
+  for (let i = 0; i < sortedTitles.length; i++) {
+    if (i > 0 && sortedTitles[i - 1].localeCompare(sortedTitles[i]) !== 0) {
+      rank++;
+    }
+    rankByTitle.set(sortedTitles[i], rank);
+  }
+  const emptyTitleRank = rankByTitle.get('') ?? 0;
+  const rankByPodcastId = new Map<string, number>();
+  for (let i = 0; i < ids.length; i++) {
+    const id = ids[i];
+    const t = podcastsById[id]?.title ?? '';
+    rankByPodcastId.set(id, rankByTitle.get(t) ?? emptyTitleRank);
+  }
+  return (a, b) =>
+    (rankByPodcastId.get(a.podcastId) ?? emptyTitleRank) -
+      (rankByPodcastId.get(b.podcastId) ?? emptyTitleRank) || newestFirst(a, b);
 }
 
 /** The comparator for a sort order; `null` keeps the list as it is (manual order). */
@@ -292,23 +463,25 @@ function playlistComparator(
   sortOrder: PlaylistSortOrder,
   podcastsById: Record<string, Podcast>
 ): EpisodeComparator | null {
-  const rankDiff = byPriority(podcastsById);
-  const title = (e: Episode) => podcastsById[e.podcastId]?.title ?? '';
   switch (sortOrder) {
     case 'newest_first':
       return newestFirst;
     case 'oldest_first':
       return oldestFirst;
-    case 'priority_then_newest':
+    case 'priority_then_newest': {
+      const rankDiff = buildPriorityRankComparator(podcastsById);
       return (a, b) => rankDiff(a, b) || newestFirst(a, b);
-    case 'priority_then_oldest':
+    }
+    case 'priority_then_oldest': {
+      const rankDiff = buildPriorityRankComparator(podcastsById);
       return (a, b) => rankDiff(a, b) || oldestFirst(a, b);
+    }
     case 'shortest_first':
       return shortestFirst;
     case 'longest_first':
       return longestFirst;
     case 'podcast_title':
-      return (a, b) => title(a).localeCompare(title(b)) || newestFirst(a, b);
+      return buildPodcastTitleRankComparator(podcastsById);
     case 'manual':
     default:
       return null;
@@ -320,6 +493,7 @@ export function sortEpisodesForPlaylist(
   sortOrder: PlaylistSortOrder,
   podcastsById: Record<string, Podcast>
 ): Episode[] {
+  if (episodes.length <= 1) return [...episodes];
   const comparator = playlistComparator(sortOrder, podcastsById);
   return comparator ? [...episodes].sort(comparator) : [...episodes];
 }
@@ -352,6 +526,131 @@ export function sortByPriorityKeepingOrder(
 }
 
 /**
+ * Counts how many episodes match a playlist's criteria without sorting the matched list.
+ * Respects `rules.maxEpisodes` so live preview counts stay identical to `evaluatePlaylist(...).length`.
+ */
+export function countPlaylistMatches(params: {
+  isSmart: boolean;
+  rules?: SmartPlaylistRules;
+  manualEpisodeIds?: readonly string[];
+  episodes: readonly Episode[];
+  podcastsById: Record<string, Podcast>;
+  nowMs?: number;
+}): number {
+  const { isSmart, episodes, podcastsById } = params;
+  if (!isSmart) {
+    const manualIds = params.manualEpisodeIds;
+    if (!manualIds || manualIds.length === 0) return 0;
+    const byId = getEpisodesByIdMap(episodes);
+    let count = 0;
+    for (let i = 0; i < manualIds.length; i++) {
+      const ep = byId.get(manualIds[i]);
+      if (ep && !podcastsById[ep.podcastId]?.notSubscribed) count++;
+    }
+    return count;
+  }
+
+  const rules = params.rules ?? DEFAULT_SMART_RULES;
+  const nowMs = params.nowMs ?? Date.now();
+  let maxEpisodes = 0;
+  if (rules.maxEpisodes && rules.maxEpisodes > 0) {
+    // Match `Array.prototype.slice(0, rules.maxEpisodes)` numeric coercion and integer truncation
+    // (e.g. "1" -> 1, "1.5" -> 1, 0.5 -> 0).
+    const numericLimit = Number(rules.maxEpisodes);
+    const truncated = Number.isFinite(numericLimit)
+      ? Math.trunc(numericLimit)
+      : Number.POSITIVE_INFINITY;
+    if (truncated <= 0) return 0;
+    maxEpisodes = truncated;
+  }
+  const backlog =
+    rules.playStatus === 'any' ? undefined : getBacklogIndex(podcastsById, episodes);
+  const scopeSet = buildScopeSet(rules);
+
+  let count = 0;
+  for (let i = 0; i < episodes.length; i++) {
+    const ep = episodes[i];
+    if (
+      !podcastsById[ep.podcastId]?.notSubscribed &&
+      !ep.isArchived &&
+      matchesSmartRulesInternal(ep, rules, nowMs, backlog, scopeSet)
+    ) {
+      count++;
+      if (maxEpisodes > 0 && count >= maxEpisodes) {
+        return maxEpisodes;
+      }
+    }
+  }
+  return count;
+}
+
+export interface PlaylistSummary {
+  count: number;
+  totalRemainingMs: number;
+}
+
+function episodeRemainingMs(ep: Episode): number {
+  if (ep.durationMs <= 0) return 0;
+  return Math.max(0, ep.durationMs - (ep.isPlayed ? 0 : ep.positionMs));
+}
+
+/**
+ * Computes `{ count, totalRemainingMs }` for a playlist row, skipping the sort pass whenever
+ * ordering cannot change the included episodes (manual playlists or smart playlists without
+ * `maxEpisodes`). When `maxEpisodes` is active, evaluates and slices identically to `evaluatePlaylist`.
+ */
+export function evaluatePlaylistSummary(
+  playlist: Playlist,
+  allEpisodes: Episode[],
+  podcastsById: Record<string, Podcast>,
+  nowMs = Date.now()
+): PlaylistSummary {
+  if (!playlist.isSmart) {
+    const manualIds = playlist.manualEpisodeIds;
+    if (manualIds.length === 0) return { count: 0, totalRemainingMs: 0 };
+    const byId = getEpisodesByIdMap(allEpisodes);
+    let count = 0;
+    let totalRemainingMs = 0;
+    for (let i = 0; i < manualIds.length; i++) {
+      const ep = byId.get(manualIds[i]);
+      if (ep && !podcastsById[ep.podcastId]?.notSubscribed) {
+        count++;
+        totalRemainingMs += episodeRemainingMs(ep);
+      }
+    }
+    return { count, totalRemainingMs };
+  }
+
+  const rules = playlist.rules ?? DEFAULT_SMART_RULES;
+  if (rules.maxEpisodes && rules.maxEpisodes > 0) {
+    const matched = evaluatePlaylist(playlist, allEpisodes, podcastsById, nowMs);
+    let totalRemainingMs = 0;
+    for (let i = 0; i < matched.length; i++) {
+      totalRemainingMs += episodeRemainingMs(matched[i]);
+    }
+    return { count: matched.length, totalRemainingMs };
+  }
+
+  const backlog =
+    rules.playStatus === 'any' ? undefined : getBacklogIndex(podcastsById, allEpisodes);
+  const scopeSet = buildScopeSet(rules);
+  let count = 0;
+  let totalRemainingMs = 0;
+  for (let i = 0; i < allEpisodes.length; i++) {
+    const ep = allEpisodes[i];
+    if (
+      !podcastsById[ep.podcastId]?.notSubscribed &&
+      !ep.isArchived &&
+      matchesSmartRulesInternal(ep, rules, nowMs, backlog, scopeSet)
+    ) {
+      count++;
+      totalRemainingMs += episodeRemainingMs(ep);
+    }
+  }
+  return { count, totalRemainingMs };
+}
+
+/**
  * Evaluates either a Smart Playlist or a Manual Playlist against the library.
  */
 export function evaluatePlaylist(
@@ -361,11 +660,11 @@ export function evaluatePlaylist(
   nowMs = Date.now()
 ): Episode[] {
   if (!playlist.isSmart) {
-    const byId = new Map<string, Episode>();
-    for (const ep of allEpisodes) byId.set(ep.id, ep);
+    if (playlist.manualEpisodeIds.length === 0) return [];
+    const byId = getEpisodesByIdMap(allEpisodes);
     const manualList: Episode[] = [];
-    for (const id of playlist.manualEpisodeIds) {
-      const ep = byId.get(id);
+    for (let i = 0; i < playlist.manualEpisodeIds.length; i++) {
+      const ep = byId.get(playlist.manualEpisodeIds[i]);
       if (ep && !podcastsById[ep.podcastId]?.notSubscribed) manualList.push(ep);
     }
     if (playlist.sortOrder === 'manual') return manualList;
@@ -375,9 +674,18 @@ export function evaluatePlaylist(
   const rules = playlist.rules ?? DEFAULT_SMART_RULES;
   const backlog =
     rules.playStatus === 'any' ? undefined : getBacklogIndex(podcastsById, allEpisodes);
-  const matched = allEpisodes.filter(
-    (ep) => !podcastsById[ep.podcastId]?.notSubscribed && !ep.isArchived && episodeMatchesSmartRules(ep, rules, nowMs, backlog)
-  );
+  const scopeSet = buildScopeSet(rules);
+  const matched: Episode[] = [];
+  for (let i = 0; i < allEpisodes.length; i++) {
+    const ep = allEpisodes[i];
+    if (
+      !podcastsById[ep.podcastId]?.notSubscribed &&
+      !ep.isArchived &&
+      matchesSmartRulesInternal(ep, rules, nowMs, backlog, scopeSet)
+    ) {
+      matched.push(ep);
+    }
+  }
   const sorted = sortEpisodesForPlaylist(matched, playlist.sortOrder, podcastsById);
 
   if (rules.maxEpisodes && rules.maxEpisodes > 0) {

@@ -1,5 +1,6 @@
 import { useMemo } from 'react';
-import { selectPodcastsById, usePineStore } from '../../store/usePineStore';
+import { selectPodcastsById } from '../../store/usePineStore';
+import { useFocusGatedNotesStore, useFocusGatedStore } from '../focusGatedStore';
 import { usePineNotesStore } from '../../engine/notes/notesService';
 import { buildNotesLibrary, LibraryShow } from '../../engine/notes/notesLibrary';
 import { countNotesByStatus, NotesStatusCounts } from '../../engine/notes/notesListModel';
@@ -50,11 +51,11 @@ function deriveSharedLibrary(
 }
 
 /** Shared hook feeding Folders, Tree, Show detail, and Processing screens from one model. */
-export function useNotesLibrary(): NotesLibrarySnapshot {
-  const podcasts = usePineStore((s) => s.podcasts);
+export function useNotesLibrary(isFocused = true): NotesLibrarySnapshot {
+  const podcasts = useFocusGatedStore(isFocused, (s) => s.podcasts);
   const initialized = usePineNotesStore((s) => s.initialized);
-  const notes = usePineNotesStore((s) => s.notes);
-  const personalNotes = usePineNotesStore((s) => s.personalNotes);
+  const notes = useFocusGatedNotesStore(isFocused, (s) => s.notes);
+  const personalNotes = useFocusGatedNotesStore(isFocused, (s) => s.personalNotes);
 
   const derived = useMemo(
     () => deriveSharedLibrary(notes, personalNotes, podcasts),

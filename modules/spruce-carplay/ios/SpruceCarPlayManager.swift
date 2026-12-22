@@ -6,6 +6,9 @@ public let spruceCarPlayEnsureRuntimeNotification = Notification.Name(
   "SpruceCarPlayEnsureRuntimeNotification"
 )
 
+/// Persisted flag recording whether this device has ever connected to a CarPlay head unit.
+private let carPlayEverConnectedDefaultsKey = "spruce_carplay_ever_connected_v1"
+
 /// Highest row count Spruce asks for in one CarPlay list.
 private let maxListItemsCeiling = 120
 /// Commands queued during a cold launch while JS is not listening yet.
@@ -35,6 +38,7 @@ public final class SpruceCarPlayManager: NSObject, CPNowPlayingTemplateObserver 
 
   private let connectionLock = NSLock()
   private var connected = false
+  private var everConnected = false
 
   private var interfaceController: CPInterfaceController?
   private var tabBarTemplate: CPTabBarTemplate?
@@ -59,10 +63,25 @@ public final class SpruceCarPlayManager: NSObject, CPNowPlayingTemplateObserver 
     return connected
   }
 
+  /// Safe from any thread; true once CarPlay has connected at least once on this device.
+  public var hasEverConnected: Bool {
+    connectionLock.lock()
+    defer { connectionLock.unlock() }
+    return everConnected
+  }
+
   private override init() {
     super.init()
     CarPlaySnapshotCache.shared.removeLegacyDefaultsCache()
-    self.snapshot = CarPlaySnapshotCache.shared.load()
+    let seenBefore = UserDefaults.standard.bool(forKey: carPlayEverConnectedDefaultsKey)
+    self.everConnected = seenBefore
+    if seenBefore {
+      self.snapshot = CarPlaySnapshotCache.shared.load()
+    } else {
+      // Drop any pre-flag disk cache written by older versions while disconnected so removed
+      // subscriptions can never appear on the first CarPlay connection after upgrading.
+      CarPlaySnapshotCache.shared.clear()
+    }
   }
 
   private func setConnected(_ value: Bool) {
@@ -71,12 +90,30 @@ public final class SpruceCarPlayManager: NSObject, CPNowPlayingTemplateObserver 
     connectionLock.unlock()
   }
 
+  private func markEverConnected() {
+    var needsPersist = false
+    connectionLock.lock()
+    if !everConnected {
+      everConnected = true
+      needsPersist = true
+    }
+    connectionLock.unlock()
+    if needsPersist {
+      UserDefaults.standard.set(true, forKey: carPlayEverConnectedDefaultsKey)
+    }
+  }
+
   // MARK: - Scene Connection Lifecycle
 
   public func connect(interfaceController: CPInterfaceController) {
     DispatchQueue.main.async {
       self.interfaceController = interfaceController
+      let hadConnectedBefore = self.hasEverConnected
+      self.markEverConnected()
       self.setConnected(true)
+      if hadConnectedBefore && self.snapshot == nil {
+        self.snapshot = CarPlaySnapshotCache.shared.load()
+      }
       CarPlayArtworkCache.shared.updateDisplayScale(
         interfaceController.carTraitCollection.displayScale
       )

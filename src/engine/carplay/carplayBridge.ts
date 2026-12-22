@@ -12,6 +12,7 @@
 import { AppState, Platform } from 'react-native';
 import {
   type CarPlayCommandEvent,
+  hasEverConnectedCarPlay,
   hasNativeCarPlayModule,
   isCarPlayConnected,
   showCarPlayNowPlaying,
@@ -21,6 +22,7 @@ import {
   updateCarPlayNowPlayingState,
 } from '../../../modules/spruce-carplay';
 import { selectPodcastsById, usePineStore } from '../../store/usePineStore';
+import { findEpisodeById, findPodcastById } from '../library/lookupIndex';
 import {
   buildCarPlayLibrarySnapshot,
   buildCarPlayNowPlayingPayload,
@@ -37,7 +39,12 @@ let librarySyncTimer: ReturnType<typeof setTimeout> | null = null;
 let lastLibraryJson = '';
 let lastNowPlayingJson = '';
 let libraryDirty = false;
+let everConnectedInSession = false;
 let lastAppState: string | null | undefined = AppState.currentState;
+
+function shouldPersistDisconnectedSnapshot(): boolean {
+  return everConnectedInSession || hasEverConnectedCarPlay();
+}
 
 function clearLibrarySyncTimer(): void {
   if (librarySyncTimer) {
@@ -190,11 +197,9 @@ async function handleCarPlayCommand(cmd: CarPlayCommandEvent): Promise<void> {
         live.flushLivePlaybackState?.();
         const latest = usePineStore.getState();
         const nextSpeed = getNextCarPlaySpeed(latest.playback.playbackSpeed);
-        const currentEp = latest.playback.currentEpisodeId
-          ? latest.episodes.find((e) => e.id === latest.playback.currentEpisodeId)
-          : undefined;
+        const currentEp = findEpisodeById(latest.episodes, latest.playback.currentEpisodeId);
         const currentPod = currentEp
-          ? latest.podcasts.find((p) => p.id === currentEp.podcastId)
+          ? findPodcastById(latest.podcasts, currentEp.podcastId)
           : undefined;
         const preservePerShow = Boolean(
           currentPod &&
@@ -243,6 +248,7 @@ function attachBridge(): void {
 
   const connSub = subscribeCarPlayConnection((evt) => {
     if (evt.connected) {
+      everConnectedInSession = true;
       clearLibrarySyncTimer();
       pushFullLibrarySnapshot(true);
     } else if (librarySyncTimer !== null) {
@@ -261,13 +267,14 @@ function attachBridge(): void {
     const prev = lastAppState;
     lastAppState = next;
     // Flush the cold-launch disk cache snapshot at most once when leaving to background
-    // while disconnected, only if library state actually changed.
+    // while disconnected, only if this device has ever connected to CarPlay and library state changed.
     if (
       next === 'background' &&
       prev !== 'background' &&
       libraryDirty &&
       !isCarPlayConnected() &&
-      hasNativeCarPlayModule()
+      hasNativeCarPlayModule() &&
+      shouldPersistDisconnectedSnapshot()
     ) {
       pushFullLibrarySnapshot(false);
     }
@@ -304,6 +311,7 @@ function attachBridge(): void {
 
   if (usePineStore.getState().initialized) {
     if (isCarPlayConnected()) {
+      everConnectedInSession = true;
       pushFullLibrarySnapshot(true);
     } else {
       libraryDirty = true;

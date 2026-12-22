@@ -31,6 +31,7 @@ import {
   usePineStore,
 } from '../../store/usePineStore';
 import { isPrivateFeedUrl } from '../discovery/directoryService';
+import { findEpisodeById, findPodcastById } from '../library/lookupIndex';
 import { currentEpisodeTap } from '../playback/pendingPlays';
 import { keptQueueFor } from '../playback/queueSelection';
 import { resolveEpisodeArtwork } from '../utils/artwork';
@@ -224,9 +225,9 @@ export function buildCaptureInputFromStoreEpisode(
  */
 export function adTimesEpisodeFor(episodeId: string): (EpisodeCaptureInput & AdTimesEpisode) | null {
   const st = usePineStore.getState();
-  const episode = st.episodes.find((e) => e.id === episodeId);
+  const episode = findEpisodeById(st.episodes, episodeId);
   if (!episode || isArchivePlaybackEpisode(episode)) return null;
-  const podcast = st.podcasts.find((p) => p.id === episode.podcastId);
+  const podcast = findPodcastById(st.podcasts, episode.podcastId);
   const { smartSkipMode } = resolveEffectivePlaybackRules(podcast, st.settings, episode.mediaType);
   return {
     ...buildCaptureInputFromStoreEpisode(episode, podcast),
@@ -3617,17 +3618,8 @@ let adTimesAudienceWatched = false;
 function watchAdTimesAudience(): void {
   if (adTimesAudienceWatched) return;
   adTimesAudienceWatched = true;
-  const snapshot = (st: ReturnType<typeof usePineStore.getState>) => ({
-    currentEpisodeId: st.playback.currentEpisodeId,
-    isPlaying: st.playback.isPlaying,
-    queueEpisodeIds: st.playback.queueEpisodeIds,
-    episodes: st.episodes,
-    podcasts: st.podcasts,
-    settings: st.settings,
-    playlists: st.playlists,
-  });
   usePineStore.subscribe((next, prev) => {
-    if (adAudienceChanged(snapshot(prev), snapshot(next))) usePineNotesStore.getState().refreshAdTimesAudience();
+    if (adAudienceChanged(prev, next)) usePineNotesStore.getState().refreshAdTimesAudience();
   });
 }
 

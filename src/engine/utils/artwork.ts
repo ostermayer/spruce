@@ -40,3 +40,45 @@ export function resolvePodcastArtwork(
   const podArt = podcast?.artworkUrl?.trim();
   return podArt ? secureImageUrl(podArt) : undefined;
 }
+
+export const MAX_RELOADED_ARTWORK_URLS = 4_000;
+
+/**
+ * Epoch-scoped bounded FIFO tracker for artwork URLs that have already completed a
+ * `cache: 'reload'` pass for the current `artworkCacheEpoch`.
+ * Avoids wiping the entire map on overflow (which caused cache-busting refetch loops past 500 URLs).
+ */
+export class ArtworkReloadTracker {
+  private epoch = 0;
+  private reloadedUrls = new Set<string>();
+  private readonly maxEntries: number;
+
+  constructor(maxEntries = MAX_RELOADED_ARTWORK_URLS) {
+    this.maxEntries = Math.max(1, maxEntries);
+  }
+
+  hasReloaded(url: string, epoch: number): boolean {
+    if (epoch <= 0) return true;
+    if (this.epoch !== epoch) return false;
+    return this.reloadedUrls.has(url);
+  }
+
+  markReloaded(url: string, epoch: number): void {
+    if (epoch <= 0 || epoch < this.epoch) return;
+    if (epoch > this.epoch) {
+      this.epoch = epoch;
+      this.reloadedUrls.clear();
+    }
+    if (this.reloadedUrls.has(url)) {
+      this.reloadedUrls.delete(url);
+    } else if (this.reloadedUrls.size >= this.maxEntries) {
+      const oldest = this.reloadedUrls.values().next().value;
+      if (oldest !== undefined) this.reloadedUrls.delete(oldest);
+    }
+    this.reloadedUrls.add(url);
+  }
+
+  get size(): number {
+    return this.reloadedUrls.size;
+  }
+}

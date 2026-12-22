@@ -7,6 +7,7 @@
 
 import { AppState } from 'react-native';
 import { nextEpisodeIdToPlay, usePineStore } from '../../store/usePineStore';
+import { findEpisodeById } from '../library/lookupIndex';
 import { AdTimesMaps, AdTimesUpdate, holdsEpisodeAdTimes, holdsFinalAdTimes, planAdTimesUpdate, withAdTimes } from './adTimesMaps';
 import { planAdTimesAsk } from './adTimesAsk';
 import { anyAdPollAudience } from './adTimesPolling';
@@ -45,12 +46,12 @@ function isAudienceNow(episodeIds: ReadonlySet<string>, resolve: ResolveAdTimesE
   return anyAdPollAudience(episodeIds, {
     currentEpisodeId: st.playback.currentEpisodeId,
     isPlaying: st.playback.isPlaying,
-    nextEpisodeId: nextEpisodeIdToPlay(),
+    nextEpisodeId: () => nextEpisodeIdToPlay(),
     appInBackground: AppState.currentState === 'background',
     episode: (episodeId) => {
       const episode = resolve(episodeId);
       if (!episode) return null;
-      const downloading = st.episodes.find((e) => e.id === episodeId)?.downloadStatus === 'downloading';
+      const downloading = findEpisodeById(st.episodes, episodeId)?.downloadStatus === 'downloading';
       return { eligible: planAdTimesAsk(episode).ask, downloading };
     },
   });

@@ -18,6 +18,7 @@ import {
   Podcast,
 } from '../../models/types';
 import { backupPodcastRecord, listedPodcastId, normalizeBackupPodcast } from '../sync/backupValidation';
+import { TEXT_SIZE_KEYS } from '../../theme/textScale';
 import { hasUserEpisodeState } from '../sync/pearSyncModel';
 import { isImportedMediaFeedUrl, normalizeFeedUrl } from '../utils/formatters';
 
@@ -340,4 +341,81 @@ export function shouldAutoRestoreCloudBackup(params: {
   const hasNotesCreditKey = Boolean(sanitizeNotesCreditKey(snapshot.notesCreditKey));
 
   return hasPodcasts || hasCustomPlaylists || hasSettings || hasEpisodes || hasNotesCreditKey;
+}
+
+/**
+ * Determines whether a `GlobalSettings` patch actually changes user settings that belong in
+ * Cloud Backup, skipping pure sync timestamps/cursors (gPodder/Pear `lastSyncedAt` & cursors,
+ * secret flags stripped by `buildCloudBackupSnapshot`, and no-op writes).
+ */
+export function shouldScheduleCloudBackupForSettingsChange(
+  prev: GlobalSettings,
+  next: GlobalSettings,
+  patch: Partial<GlobalSettings>
+): boolean {
+  if (patch.cloudBackup !== undefined) return false;
+
+  const keys = Object.keys(patch) as (keyof GlobalSettings)[];
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    if (patch[key] === undefined || key === 'cloudBackup') continue;
+
+    if (key === 'pearSync') {
+      if (
+        prev.pearSync.deviceId !== next.pearSync.deviceId ||
+        prev.pearSync.deviceName !== next.pearSync.deviceName
+      ) {
+        return true;
+      }
+      continue;
+    }
+
+    if (key === 'gpodder') {
+      if (
+        prev.gpodder.enabled !== next.gpodder.enabled ||
+        prev.gpodder.serverType !== next.gpodder.serverType ||
+        prev.gpodder.serverUrl !== next.gpodder.serverUrl ||
+        prev.gpodder.username !== next.gpodder.username ||
+        prev.gpodder.deviceId !== next.gpodder.deviceId
+      ) {
+        return true;
+      }
+      continue;
+    }
+
+    if (key === 'textSizes') {
+      if (TEXT_SIZE_KEYS.some((sizeKey) => prev.textSizes[sizeKey] !== next.textSizes[sizeKey])) {
+        return true;
+      }
+      continue;
+    }
+
+    if (key === 'defaultOpenScreen') {
+      const a = prev.defaultOpenScreen;
+      const b = next.defaultOpenScreen;
+      if (
+        a.type !== b.type ||
+        (a.type === 'playlist' && b.type === 'playlist' && a.playlistId !== b.playlistId)
+      ) {
+        return true;
+      }
+      continue;
+    }
+
+    if (key === 'speedCyclePresets') {
+      if (
+        prev.speedCyclePresets.length !== next.speedCyclePresets.length ||
+        prev.speedCyclePresets.some((v, idx) => v !== next.speedCyclePresets[idx])
+      ) {
+        return true;
+      }
+      continue;
+    }
+
+    if (!Object.is(prev[key], next[key])) {
+      return true;
+    }
+  }
+
+  return false;
 }

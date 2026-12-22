@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { StyleSheet, TouchableOpacity, View } from 'react-native';
 import { Text } from '../../../components/ScaledText';
-import { router, useNavigation } from 'expo-router';
+import { router, useIsFocused, useNavigation } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { usePineTheme } from '../../../theme/theme';
@@ -31,10 +31,12 @@ import { useNotesSearch } from '../../../components/notes/useNotesSearch';
  */
 export default function NotesLibraryScreen() {
   const navigation = useNavigation();
+  const isFocused = useIsFocused();
   const insets = useSafeAreaInsets();
   const theme = usePineTheme();
 
-  const { initialized, notes, personalNotes, shows, counts, podcastsById } = useNotesLibrary();
+  const { initialized, notes, personalNotes, shows, counts, podcastsById } =
+    useNotesLibrary(isFocused);
   const wallet = usePineNotesStore((s) => s.wallet);
   const preferences = usePineNotesStore((s) => s.preferences);
   const isPollingJobs = usePineNotesStore((s) => s.isPollingJobs);
@@ -93,7 +95,7 @@ export default function NotesLibraryScreen() {
   }, []);
 
   const actions = useNoteActions(openCredits);
-  const search = useNotesSearch(notes);
+  const search = useNotesSearch(notes, isFocused);
   const libraryView: NotesLibraryView = preferences.libraryView ?? 'folders';
   const exportableCount = useMemo(() => {
     const readyKeys = new Set(

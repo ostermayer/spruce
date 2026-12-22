@@ -1,7 +1,7 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { FlatList, StyleSheet, View } from 'react-native';
 import { Text } from '../../../../components/ScaledText';
-import { router, useLocalSearchParams, useNavigation } from 'expo-router';
+import { router, useIsFocused, useLocalSearchParams, useNavigation } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { usePineStore } from '../../../../store/usePineStore';
 import { PINE_TYPOGRAPHY, usePineTheme } from '../../../../theme/theme';
@@ -19,11 +19,12 @@ export default function NotesShowFolderScreen() {
   const { show: rawShow } = useLocalSearchParams<{ show: string }>();
   const showKey = decodeShowRouteParam(Array.isArray(rawShow) ? rawShow[0] : rawShow);
   const navigation = useNavigation();
+  const isFocused = useIsFocused();
   const insets = useSafeAreaInsets();
   const settings = usePineStore((s) => s.settings);
   const theme = usePineTheme(settings.theme);
 
-  const { initialized, shows } = useNotesLibrary();
+  const { initialized, shows } = useNotesLibrary(isFocused);
   const show = useMemo(() => shows.find((s) => s.key === showKey), [shows, showKey]);
 
   const [creditsVisible, setCreditsVisible] = useState(false);

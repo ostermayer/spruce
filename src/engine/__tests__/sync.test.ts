@@ -2830,7 +2830,14 @@ describe('Android notification-only cold check', () => {
       assert.equal(f.requests.length, 0);
       assert.equal(f.writes.length, 0);
       await openPineDatabase(f.sqlite).loadAll();
+      assert.equal(userVersion(f.sqlite), 12);
+      // A v11 (pre-index-migration) DB is also deferred until UI migrates it to v12.
+      f.sqlite.exec('PRAGMA user_version = 11');
+      await f.run();
       assert.equal(userVersion(f.sqlite), 11);
+      assert.equal(f.requests.length, 0);
+      await openPineDatabase(f.sqlite).loadAll();
+      assert.equal(userVersion(f.sqlite), 12);
       f.sqlite.exec('DROP TABLE cold_refresh');
       await f.run();
       assert.equal(f.sent.length, 1);
@@ -3215,7 +3222,7 @@ describe('Android notification-only cold check', () => {
   });
 });
 
-/** The v5 layout: rows are written, then the additions from v6 through v11 are taken away again. */
+/** The v5 layout: rows are written, then the additions from v6 through v12 are taken away again. */
 async function createV5Database(
   sqlite: DatabaseSync,
   seed: (db: PineDatabaseUnderTest) => Promise<void>
@@ -3238,8 +3245,35 @@ async function createV5Database(
 const userVersion = (sqlite: DatabaseSync) =>
   Number((sqlite.prepare('PRAGMA user_version').get() as { user_version: number }).user_version);
 
-describe('Schema v6–v11: queue touch, peer subscribe time, content links, cold alerts and chapter sources', () => {
-  it('a v5 database upgrades in place, keeping every row', async () => {
+describe('Schema v6–v12: queue touch, peer subscribe time, content links, cold alerts, chapter sources, hidden shows, and indexes', () => {
+  it('a fresh database starts at v12 with not_subscribed and all perf indexes', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    try {
+      await openPineDatabase(sqlite).loadAll();
+      assert.equal(userVersion(sqlite), 12);
+      const podCols = (
+        sqlite.prepare('PRAGMA table_info(podcasts)').all() as { name: string }[]
+      ).map((c) => c.name);
+      assert.ok(podCols.includes('not_subscribed'));
+      const podPubCols = (
+        sqlite.prepare('PRAGMA index_info(idx_episodes_podcast_pub)').all() as { name: string }[]
+      ).map((c) => c.name);
+      assert.deepEqual(podPubCols, ['podcast_id', 'pub_date', 'added_at']);
+      const indexNames = (
+        sqlite
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+          .all() as { name: string }[]
+      ).map((r) => r.name);
+      assert.ok(indexNames.includes('idx_episodes_pub_added'));
+      assert.ok(indexNames.includes('idx_pending_episode_states_feed_url'));
+      assert.ok(indexNames.includes('idx_sync_actions_synced_ts'));
+      assert.ok(indexNames.includes('idx_diagnostic_logs_ts'));
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('a v5 database upgrades in place to v12, keeping every row', async () => {
     const sqlite = new DatabaseSync(':memory:');
     try {
       await createV5Database(sqlite, async (v5) => {
@@ -3247,9 +3281,10 @@ describe('Schema v6–v11: queue touch, peer subscribe time, content links, cold
         await v5.upsertEpisodesBatch([makeEpisode({ isStarred: true, updatedAt: T0 + 5 })]);
       });
       const loaded = await openPineDatabase(sqlite).loadAll();
-      assert.equal(userVersion(sqlite), 11);
+      assert.equal(userVersion(sqlite), 12);
       assert.equal(loaded.podcasts[0].subscribedAt, T0);
       assert.equal(loaded.podcasts[0].peerSubscribedAt, undefined);
+      assert.equal(loaded.podcasts[0].notSubscribed, undefined);
       // A row from an older build is not marked, so it refreshes normally.
       assert.equal(loaded.podcasts[0].awaitingFirstEpisodes, undefined);
       assert.equal(loaded.episodes[0].isStarred, true);
@@ -3268,7 +3303,141 @@ describe('Schema v6–v11: queue touch, peer subscribe time, content links, cold
       await openPineDatabase(sqlite).loadAll();
       sqlite.exec('PRAGMA user_version = 5;');
       await openPineDatabase(sqlite).loadAll();
-      assert.equal(userVersion(sqlite), 11);
+      assert.equal(userVersion(sqlite), 12);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('v10 -> v12 migration adds not_subscribed, adds missing indexes, widens idx_episodes_podcast_pub, and mapEpisodeRow fast-paths empty JSON arrays', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    try {
+      const db = openPineDatabase(sqlite);
+      await db.loadAll();
+      await db.upsertPodcast(makePodcast());
+      await db.upsertEpisodesBatch([
+        makeEpisode({ id: 'ep_empty', chapters: [], bookmarks: [] }),
+        makeEpisode({
+          id: 'ep_rich',
+          chapters: [{ id: 'ch_1', startMs: 0, title: 'Intro' }],
+          bookmarks: [{ id: 'bm_1', episodeId: 'ep_rich', positionMs: 5000, note: 'Note', createdAt: T0 }],
+        }),
+      ]);
+
+      // Simulate an existing v10 database (no not_subscribed, old 2-column idx_episodes_podcast_pub, no v12 indexes)
+      sqlite.exec(`
+        ALTER TABLE podcasts DROP COLUMN not_subscribed;
+        DROP INDEX IF EXISTS idx_episodes_podcast_pub;
+        DROP INDEX IF EXISTS idx_episodes_pub_added;
+        DROP INDEX IF EXISTS idx_pending_episode_states_feed_url;
+        DROP INDEX IF EXISTS idx_sync_actions_synced_ts;
+        DROP INDEX IF EXISTS idx_diagnostic_logs_ts;
+        CREATE INDEX idx_episodes_podcast_pub ON episodes(podcast_id, pub_date DESC);
+        PRAGMA user_version = 10;
+      `);
+
+      // Re-open to trigger v10 -> v11 -> v12 migration
+      const upgraded = await openPineDatabase(sqlite).loadAll();
+      assert.equal(userVersion(sqlite), 12);
+      const podCols = (
+        sqlite.prepare('PRAGMA table_info(podcasts)').all() as { name: string }[]
+      ).map((c) => c.name);
+      assert.ok(podCols.includes('not_subscribed'));
+      assert.equal(upgraded.podcasts[0].notSubscribed, undefined);
+
+      const indexNames = (
+        sqlite
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+          .all() as { name: string }[]
+      ).map((r) => r.name);
+      assert.ok(indexNames.includes('idx_episodes_podcast_pub'));
+      assert.ok(indexNames.includes('idx_episodes_pub_added'));
+      assert.ok(indexNames.includes('idx_pending_episode_states_feed_url'));
+      assert.ok(indexNames.includes('idx_sync_actions_synced_ts'));
+      assert.ok(indexNames.includes('idx_diagnostic_logs_ts'));
+
+      const podPubCols = (
+        sqlite.prepare('PRAGMA index_info(idx_episodes_podcast_pub)').all() as { name: string }[]
+      ).map((c) => c.name);
+      assert.deepEqual(podPubCols, ['podcast_id', 'pub_date', 'added_at']);
+
+      const plan = (sql: string) =>
+        (sqlite.prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as { detail: string }[])
+          .map((r) => r.detail)
+          .join(' | ');
+      assert.match(
+        plan('SELECT * FROM episodes ORDER BY pub_date DESC, added_at DESC'),
+        /idx_episodes_pub_added/
+      );
+      assert.match(
+        plan('SELECT id, guid, media_url FROM episodes WHERE podcast_id = ? ORDER BY pub_date DESC, added_at DESC'),
+        /idx_episodes_podcast_pub/
+      );
+      assert.match(
+        plan('SELECT 1 FROM pending_episode_states WHERE feed_url = ? LIMIT 1'),
+        /idx_pending_episode_states_feed_url/
+      );
+      assert.match(
+        plan('SELECT * FROM sync_actions WHERE synced = 0 ORDER BY timestamp ASC, rowid ASC'),
+        /idx_sync_actions_synced_ts/
+      );
+      assert.match(
+        plan('SELECT * FROM diagnostic_logs ORDER BY timestamp DESC LIMIT 200'),
+        /idx_diagnostic_logs_ts/
+      );
+
+      // Verify empty vs non-empty chapters/bookmarks load identically
+      const emptyEp = upgraded.episodes.find((e) => e.id === 'ep_empty')!;
+      const richEp = upgraded.episodes.find((e) => e.id === 'ep_rich')!;
+      assert.deepEqual(emptyEp.chapters, []);
+      assert.deepEqual(emptyEp.bookmarks, []);
+      assert.equal(richEp.chapters.length, 1);
+      assert.equal(richEp.chapters[0].title, 'Intro');
+      assert.equal(richEp.bookmarks.length, 1);
+      assert.equal(richEp.bookmarks[0].note, 'Note');
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('v11 -> v12 migration preserves not_subscribed rows and builds widened + new indexes', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    try {
+      const db = openPineDatabase(sqlite);
+      await db.loadAll();
+      await db.upsertPodcast(makePodcast({ id: 'pod_hidden', feedUrl: 'https://hidden.example/rss', notSubscribed: true }));
+      await db.upsertPodcast(makePodcast({ id: 'pod_sub', feedUrl: 'https://sub.example/rss' }));
+
+      // Simulate a main v11 install that already has podcasts.not_subscribed but old 2-col index and no v12 indexes
+      sqlite.exec(`
+        DROP INDEX IF EXISTS idx_episodes_podcast_pub;
+        DROP INDEX IF EXISTS idx_episodes_pub_added;
+        DROP INDEX IF EXISTS idx_pending_episode_states_feed_url;
+        DROP INDEX IF EXISTS idx_sync_actions_synced_ts;
+        DROP INDEX IF EXISTS idx_diagnostic_logs_ts;
+        CREATE INDEX idx_episodes_podcast_pub ON episodes(podcast_id, pub_date DESC);
+        PRAGMA user_version = 11;
+      `);
+
+      const upgraded = await openPineDatabase(sqlite).loadAll();
+      assert.equal(userVersion(sqlite), 12);
+      assert.equal(upgraded.podcasts.find((p) => p.id === 'pod_hidden')?.notSubscribed, true);
+      assert.equal(upgraded.podcasts.find((p) => p.id === 'pod_sub')?.notSubscribed, undefined);
+
+      const podPubCols = (
+        sqlite.prepare('PRAGMA index_info(idx_episodes_podcast_pub)').all() as { name: string }[]
+      ).map((c) => c.name);
+      assert.deepEqual(podPubCols, ['podcast_id', 'pub_date', 'added_at']);
+
+      const indexNames = (
+        sqlite
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+          .all() as { name: string }[]
+      ).map((r) => r.name);
+      assert.ok(indexNames.includes('idx_episodes_pub_added'));
+      assert.ok(indexNames.includes('idx_pending_episode_states_feed_url'));
+      assert.ok(indexNames.includes('idx_sync_actions_synced_ts'));
+      assert.ok(indexNames.includes('idx_diagnostic_logs_ts'));
     } finally {
       sqlite.close();
     }

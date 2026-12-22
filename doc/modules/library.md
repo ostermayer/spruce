@@ -1,6 +1,6 @@
 # Module: library
 
-Files: `src/engine/library/backlog.ts`, `src/engine/library/libraryEdits.ts`, `src/engine/library/podcastPriority.ts`. All are pure (no Expo or React Native imports) and compiled by `tsconfig.test.json`.
+Files: `src/engine/library/backlog.ts`, `src/engine/library/libraryEdits.ts`, `src/engine/library/lookupIndex.ts`, `src/engine/library/podcastPriority.ts`. All are pure (no Expo or React Native imports) and compiled by `tsconfig.test.json`.
 Callers: `src/store/usePineStore.ts`, `smartPlaylistEngine.ts`, `retentionRules.ts`, `carplayModel.ts`, `confirmationCopy.ts`, and the screens that count or label unplayed episodes (`_layout.tsx`, `(tabs)/podcasts.tsx`, `podcast/[id].tsx`, `episode/[id].tsx`, `playlist/[id].tsx`, `EpisodeRow.tsx`, `EpisodeActionSheet.tsx`).
 
 ## Purpose
@@ -74,6 +74,17 @@ Accepted play-touch trade-offs: a native scrub while paused (feed video sends no
 | `isReusedFeedAddressError(error)`, `skippedRestoreShowsNote(skipped)` | Restores match the refusal, skip the show without its offline fallback, count it in `podcastsSkipped`, and give its episode states to the moved show only when the backup record is that same show from before its move; otherwise they are dropped (`statesOfSkippedShows`, `skippedShowStatesTarget`; see [sync.md](sync.md)); the note adds that count to the restore alert. A gPodder remote add refused this way is dropped from the pending adds (not retried) and logged once without its URL. |
 | `removeEpisodeFromPlaylists(playlists, episodeId, nowMs)` | Removes a deleted episode from manual playlists. |
 | `appendPodcastOnce(podcasts, podcast)` | Adds the Imported Media container only once when two imports overlap. |
+
+## `lookupIndex.ts`: shared `WeakMap` indexes
+
+Pure `WeakMap`-keyed lookup helpers shared across `usePineStore.ts`, `smartPlaylistEngine.ts`, `carplayModel.ts`, `notesService.ts`, `daiAlignStore.ts`, `player.tsx`, and `podcast/[id]/settings.tsx` so hot paths never allocate fresh maps or run O(N) `.find()` scans per tick:
+
+| Export | Behavior |
+|---|---|
+| `buildPodcastsMap(podcasts)` | Returns one cached `Record<string, Podcast>` per `podcasts` array identity, so `getBacklogIndex(podcastsById, episodes)` hits its inner `WeakMap` across every caller. |
+| `getEpisodesByIdMap(episodes)`, `findEpisodeById(episodes, id)` | Cached `ReadonlyMap<string, Episode>` per `episodes` array for O(1) lookup by episode id. |
+| `getPodcastsByIdMap(podcasts)`, `findPodcastById(podcasts, id)` | Cached `ReadonlyMap<string, Podcast>` per `podcasts` array for O(1) lookup by podcast id. |
+| `getVideoPodcastIds(episodes)`, `podcastHasVideoEpisodes(episodes, podcastId)` | Cached `ReadonlySet<string>` of podcast ids containing at least one video episode, per `episodes` array. |
 
 ## `podcastPriority.ts`: show priority levels
 

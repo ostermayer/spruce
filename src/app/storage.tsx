@@ -8,9 +8,10 @@ import {
   View,
 } from 'react-native';
 import { Text } from '../components/ScaledText';
-import { router } from 'expo-router';
+import { router, useIsFocused } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { selectPodcastsById, usePineStore } from '../store/usePineStore';
+import { useFocusGatedStore } from '../components/focusGatedStore';
 import { PINE_TYPOGRAPHY, usePineTheme } from '../theme/theme';
 import { Episode } from '../models/types';
 import { resolveEffectivePlaybackRules } from '../engine/downloads/retentionRules';
@@ -39,8 +40,9 @@ const CLEANUP_FAILED_TITLE = 'Cleanup Failed';
 const CLEANUP_FAILED_MESSAGE = 'Some downloads may not have been deleted. Try again.';
 
 export default function OfflineStorageScreen() {
-  const episodes = usePineStore((s) => s.episodes);
-  const podcasts = usePineStore((s) => s.podcasts);
+  const isFocused = useIsFocused();
+  const episodes = useFocusGatedStore(isFocused, (s) => s.episodes);
+  const podcasts = useFocusGatedStore(isFocused, (s) => s.podcasts);
   const settings = usePineStore((s) => s.settings);
   // Only what this screen needs: the status tick replaces the playback slice 4x per second.
   const currentEpisodeId = usePineStore((s) => s.playback.currentEpisodeId);
@@ -49,7 +51,7 @@ export default function OfflineStorageScreen() {
     () => ({ currentEpisodeId, isPlaying }),
     [currentEpisodeId, isPlaying]
   );
-  const downloadProgressById = usePineStore((s) => s.downloadProgressById);
+  const downloadProgressById = useFocusGatedStore(isFocused, (s) => s.downloadProgressById);
   const networkBlockKind = usePineStore((s) => s.networkBlockKind);
 
   const playEpisode = usePineStore((s) => s.playEpisode);

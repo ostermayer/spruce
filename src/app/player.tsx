@@ -49,9 +49,14 @@ import { getNativeAirPlayRoutePickerView } from '../../modules/pine-system-volum
 import {
   getPlayIntentMark,
   isPlayIntentCurrent,
-  selectPodcastsById,
   usePineStore,
 } from '../store/usePineStore';
+import {
+  buildPodcastsMap,
+  findEpisodeById,
+  findPodcastById,
+  getEpisodesByIdMap,
+} from '../engine/library/lookupIndex';
 import { usePineTheme } from '../theme/theme';
 import { PlayerPalette, resolvePlayerPalette } from '../theme/playerPalette';
 import { switchColors } from '../theme/switchColors';
@@ -65,6 +70,7 @@ import {
 import { hapticImpact } from '../engine/utils/haptics';
 import {
   Chapter,
+  Episode,
   EpisodeBookmark,
   GlobalSettings,
   Podcast,
@@ -168,11 +174,13 @@ import { clampSpeed, formatSpeedLabel } from '../engine/playback/speedSteps';
 import { wantsPlayback } from '../engine/playback/playbackGuards';
 import { hasNativeAlternateMedia } from '../engine/playback/videoSources';
 import {
+  buildStableQueueEntries,
   defaultPlayerTab,
   keepPlayerTab,
   PlayerTabFacts,
   PlayerViewTab,
   playerTabsFor,
+  StableQueueEntry,
   videoSourceLabel,
   videoTabStage,
   hudPlacement,
@@ -1090,7 +1098,7 @@ interface PlayerSpeedSheetProps {
   podcast: Podcast | undefined;
   isVideo: boolean;
   playbackSpeed: number;
-  settings: GlobalSettings;
+  settings: Pick<GlobalSettings, 'smartSpeedLevel'>;
   effectiveVoiceBoost: boolean;
   effectiveSmartSkipMode: SmartSkipMode;
   saveSpeedPerPodcast: boolean;
@@ -1603,6 +1611,217 @@ const PlayerSpeedSheet = React.memo(function PlayerSpeedSheet(
   return <PlayerSpeedSheetBody {...props} />;
 });
 
+interface QueueEpisodeRowProps {
+  qEp: Episode;
+  qPod: Podcast | undefined;
+  isCur: boolean;
+  palette: PlayerPalette;
+  theme: ReturnType<typeof usePineTheme>;
+  themeStyles: ReturnType<typeof createPlayerThemeStyles>;
+  onPlayId: (episodeId: string) => void;
+  onRemoveId: (episodeId: string) => void;
+}
+
+const QueueEpisodeRow = React.memo(function QueueEpisodeRow({
+  qEp,
+  qPod,
+  isCur,
+  palette,
+  theme,
+  themeStyles,
+  onPlayId,
+  onRemoveId,
+}: QueueEpisodeRowProps) {
+  const episodeId = qEp.id;
+  const handlePress = useCallback(() => {
+    if (!isCur) onPlayId(episodeId);
+  }, [isCur, onPlayId, episodeId]);
+  const handleRemove = useCallback(() => {
+    onRemoveId(episodeId);
+  }, [onRemoveId, episodeId]);
+  const handleA11yAction = useCallback(
+    (event: AccessibilityActionEvent) => {
+      if (isA11yAction(event, 'remove')) onRemoveId(episodeId);
+    },
+    [onRemoveId, episodeId]
+  );
+
+  return (
+    <TouchableOpacity
+      onPress={handlePress}
+      style={[
+        styles.listItemRow,
+        themeStyles.dividerBottom,
+        isCur && themeStyles.bannerSurface,
+        {
+          borderLeftWidth: 3,
+          borderLeftColor: isCur ? palette.accentOnBanner : 'transparent',
+          paddingLeft: 13,
+        },
+      ]}
+      accessibilityRole="button"
+      // iOS reads the row as one element, so its nested remove button needs an action.
+      accessibilityActions={isCur ? undefined : QUEUE_ROW_A11Y_ACTIONS}
+      onAccessibilityAction={handleA11yAction}
+    >
+      <PodcastArtwork
+        uri={resolveEpisodeArtwork(qEp, qPod)}
+        fallbackUri={resolvePodcastArtwork(qPod)}
+        title={qPod?.title ?? qEp.title}
+        size={40}
+        radius={6}
+        theme={theme}
+        isImportedMedia={qPod?.isImportedMedia}
+        isVideo={qEp.mediaType === 'video'}
+      />
+      <View style={{ flex: 1, marginHorizontal: 10 }}>
+        <Text
+          numberOfLines={1}
+          style={{
+            fontSize: 14,
+            fontWeight: isCur ? '700' : '500',
+            color: palette.text,
+          }}
+        >
+          {qEp.title}
+        </Text>
+        <Text
+          numberOfLines={1}
+          style={{ fontSize: 12, color: palette.textMuted, marginTop: 1 }}
+        >
+          {qPod?.title}
+          {qEp.durationMs > 0
+            ? ` • ${formatDurationCompact(qEp.durationMs)}`
+            : ''}
+        </Text>
+      </View>
+      {!isCur ? (
+        <TouchableOpacity
+          onPress={handleRemove}
+          hitSlop={8}
+          accessibilityRole="button"
+          accessibilityLabel={`Remove ${qEp.title} from queue`}
+        >
+          <Ionicons
+            name="close-circle-outline"
+            size={20}
+            color={palette.textSubtle}
+          />
+        </TouchableOpacity>
+      ) : (
+        <Ionicons name="volume-high" size={18} color={palette.accentOnBanner} />
+      )}
+    </TouchableOpacity>
+  );
+});
+
+const keyForQueueEntry = (entry: StableQueueEntry) => entry.key;
+
+interface PlayerQueueListProps {
+  queueEpisodeIds: string[];
+  currentEpisodeId: string;
+  activePlaylistId: string | null;
+  palette: PlayerPalette;
+  theme: ReturnType<typeof usePineTheme>;
+  themeStyles: ReturnType<typeof createPlayerThemeStyles>;
+  playEpisode: ReturnType<typeof usePineStore.getState>['playEpisode'];
+  removeFromQueue: ReturnType<typeof usePineStore.getState>['removeFromQueue'];
+}
+
+/** Mounted only when the Queue tab is active, sharing the WeakMap lookup indexes without 40k Map builds. */
+const PlayerQueueList = React.memo(function PlayerQueueList({
+  queueEpisodeIds,
+  currentEpisodeId,
+  activePlaylistId,
+  palette,
+  theme,
+  themeStyles,
+  playEpisode,
+  removeFromQueue,
+}: PlayerQueueListProps) {
+  const episodes = usePineStore((s) => s.episodes);
+  const podcasts = usePineStore((s) => s.podcasts);
+  const episodesById = getEpisodesByIdMap(episodes);
+  const podcastsById = buildPodcastsMap(podcasts);
+  const queueEntries = useMemo(
+    () => buildStableQueueEntries(queueEpisodeIds),
+    [queueEpisodeIds]
+  );
+
+  const handlePlayId = useCallback(
+    (qId: string) => {
+      // Same queue, so the user's Play Next pins and removals still hold.
+      playEpisode(qId, {
+        playlistId: activePlaylistId,
+        queueIds: queueEpisodeIds,
+        keepQueueEdits: true,
+      }).catch((err) =>
+        alertOverPlayer(
+          'Playback Error',
+          err instanceof Error ? err.message : String(err)
+        )
+      );
+    },
+    [playEpisode, activePlaylistId, queueEpisodeIds]
+  );
+
+  const handleRemoveId = useCallback(
+    (qId: string) => {
+      removeFromQueue(qId);
+    },
+    [removeFromQueue]
+  );
+
+  const renderQueueItem = useCallback(
+    ({ item }: { item: StableQueueEntry }) => {
+      const qEp = episodesById.get(item.episodeId);
+      if (!qEp) return null;
+      const qPod = podcastsById[qEp.podcastId];
+      return (
+        <QueueEpisodeRow
+          qEp={qEp}
+          qPod={qPod}
+          isCur={item.episodeId === currentEpisodeId}
+          palette={palette}
+          theme={theme}
+          themeStyles={themeStyles}
+          onPlayId={handlePlayId}
+          onRemoveId={handleRemoveId}
+        />
+      );
+    },
+    [
+      episodesById,
+      podcastsById,
+      currentEpisodeId,
+      palette,
+      theme,
+      themeStyles,
+      handlePlayId,
+      handleRemoveId,
+    ]
+  );
+
+  return (
+    <FlatList
+      style={styles.stageScroll}
+      data={queueEntries}
+      extraData={currentEpisodeId}
+      keyExtractor={keyForQueueEntry}
+      windowSize={7}
+      maxToRenderPerBatch={8}
+      initialNumToRender={12}
+      removeClippedSubviews={Platform.OS === 'android'}
+      ListEmptyComponent={
+        <View style={styles.emptyCenter}>
+          <Text style={themeStyles.textMuted}>Queue is empty.</Text>
+        </View>
+      }
+      renderItem={renderQueueItem}
+    />
+  );
+});
+
 /**
  * Full-Screen Now Playing Screen + Overcast Smart Speed:
  *  - Clean top bar: Close button on the left + optional Episode Actions menu on the right
@@ -1618,7 +1837,6 @@ export default function PlayerScreen() {
   // Subscribe ONLY to non-tick playback primitives so 2-7 Hz positionMs/smartSpeedTrimming
   // updates never re-render PlayerScreen, ShowNotesView, VideoPodcastStage, or modals.
   const {
-    currentEpisodeId,
     queueEpisodeIds,
     activePlaylistId,
     activeMediaType,
@@ -1632,7 +1850,6 @@ export default function PlayerScreen() {
     playbackError,
   } = usePineStore(
     useShallow((s) => ({
-      currentEpisodeId: s.playback.currentEpisodeId,
       queueEpisodeIds: s.playback.queueEpisodeIds,
       activePlaylistId: s.playback.activePlaylistId,
       activeMediaType: s.playback.activeMediaType,
@@ -1646,10 +1863,37 @@ export default function PlayerScreen() {
       playbackError: s.playback.playbackError,
     }))
   );
-  const episodes = usePineStore((s) => s.episodes);
-  const podcasts = usePineStore((s) => s.podcasts);
-  const playlists = usePineStore((s) => s.playlists);
-  const settings = usePineStore((s) => s.settings);
+  const episode = usePineStore((s) =>
+    findEpisodeById(s.episodes, s.playback.currentEpisodeId)
+  );
+  const podcast = usePineStore((s) => {
+    const ep = findEpisodeById(s.episodes, s.playback.currentEpisodeId);
+    return ep ? findPodcastById(s.podcasts, ep.podcastId) : undefined;
+  });
+  const activePlaylist = usePineStore((s) => {
+    const plId = s.playback.activePlaylistId;
+    return plId ? s.playlists.find((p) => p.id === plId) : undefined;
+  });
+  const settings = usePineStore(
+    useShallow((s) => ({
+      theme: s.settings.theme,
+      defaultPlaybackSpeed: s.settings.defaultPlaybackSpeed,
+      voiceBoost: s.settings.voiceBoost,
+      smartSkipMode: s.settings.smartSkipMode,
+      smartSkip: s.settings.smartSkip,
+      defaultSkipIntroSeconds: s.settings.defaultSkipIntroSeconds,
+      defaultSkipOutroSeconds: s.settings.defaultSkipOutroSeconds,
+      skipBackwardSeconds: s.settings.skipBackwardSeconds,
+      skipForwardSeconds: s.settings.skipForwardSeconds,
+      smartSpeedLevel: s.settings.smartSpeedLevel,
+      gesturesEnabled: s.settings.gesturesEnabled,
+      singleFingerSwipeSkip: s.settings.singleFingerSwipeSkip,
+      continuousPlayback: s.settings.continuousPlayback,
+      showActionsButton: s.settings.showActionsButton,
+      showRemainingTime: s.settings.showRemainingTime,
+      showSkipButtonsOnPlayer: s.settings.showSkipButtonsOnPlayer,
+    }))
+  );
 
   const togglePlayPause = usePineStore((s) => s.togglePlayPause);
   const seekToMs = usePineStore((s) => s.seekToMs);
@@ -1685,7 +1929,6 @@ export default function PlayerScreen() {
     (s) => s.switchCurrentEpisodeMediaVariant
   );
   const updateGlobalSettings = usePineStore((s) => s.updateGlobalSettings);
-  const notesList = usePineNotesStore((s) => s.notes);
   const captureEpisodeNow = usePineNotesStore((s) => s.captureEpisodeNow);
 
   const insets = useSafeAreaInsets();
@@ -1715,23 +1958,22 @@ export default function PlayerScreen() {
     [palette.accent, palette.sheetScrubberTrack, theme]
   );
 
-  const podcastsById = useMemo(() => selectPodcastsById(podcasts), [podcasts]);
-  const episodesById = useMemo(
-    () => new Map(episodes.map((e) => [e.id, e])),
-    [episodes]
-  );
-
-  const episode = currentEpisodeId ? episodesById.get(currentEpisodeId) : undefined;
-  const podcast = episode ? podcastsById[episode.podcastId] : undefined;
   const archiveShowTitle = useArchivePlaybackShowTitle(episode);
   const showTitle = podcast?.title ?? archiveShowTitle ?? 'Spruce';
-  const activePlaylist = activePlaylistId
-    ? playlists.find((p) => p.id === activePlaylistId)
-    : undefined;
 
-  const activePersonalNoteKey = episode ? noteKeyForEpisode(episode, podcast) : '';
+  // The key Notes use; an Archive copy keeps its original note's key.
+  const episodeNoteKey = useMemo(
+    () => (episode ? noteKeyForEpisode(episode, podcast) : null),
+    [episode, podcast]
+  );
+  const activePersonalNoteKey = episodeNoteKey ?? '';
   const hasCurrentPersonalNote = usePineNotesStore((s) =>
     Boolean(activePersonalNoteKey && s.personalNotes[activePersonalNoteKey]?.markdown.trim())
+  );
+  const existingEpisodeNote = usePineNotesStore((s) =>
+    episodeNoteKey
+      ? (s.notesByKey[episodeNoteKey] ?? s.notes.find((n) => n.episodeKey === episodeNoteKey))
+      : undefined
   );
 
   const isVideo = activeMediaType === 'video';
@@ -1884,10 +2126,28 @@ export default function PlayerScreen() {
   // While Text Size raises the bars, the stage keeps a minimum; it is fitted to the measured
   // player (`playerStageLayout`), so the header goes compact first and no control ever leaves
   // the screen. At 100% there is no minimum and the player is laid out as before Text Size.
+  const needsStageMeasure = menusChromePart > 1;
+  const latestLayoutRef = useRef({ available: 0, header: 0, fullHeader: 0, bottom: 0 });
   const [availableHeight, setAvailableHeight] = useState(0);
   const [headerHeight, setHeaderHeight] = useState(0);
   const [fullHeaderHeight, setFullHeaderHeight] = useState(0);
   const [bottomBarsHeight, setBottomBarsHeight] = useState(0);
+  useEffect(() => {
+    if (!needsStageMeasure) return;
+    const latest = latestLayoutRef.current;
+    if (latest.available > 0) {
+      setAvailableHeight((prev) => (prev === latest.available ? prev : latest.available));
+    }
+    if (latest.header > 0) {
+      setHeaderHeight((prev) => (prev === latest.header ? prev : latest.header));
+    }
+    if (latest.fullHeader > 0) {
+      setFullHeaderHeight((prev) => (prev === latest.fullHeader ? prev : latest.fullHeader));
+    }
+    if (latest.bottom > 0) {
+      setBottomBarsHeight((prev) => (prev === latest.bottom ? prev : latest.bottom));
+    }
+  }, [needsStageMeasure]);
   const stageLayout = playerStageLayout({
     wantedMinHeight: playerStageMinHeight(windowHeight, menusChromePart),
     availableHeight,
@@ -1897,16 +2157,43 @@ export default function PlayerScreen() {
   });
   const stageMinHeight = stageLayout.stageMinHeight;
   const compactHeader = stageLayout.compact;
+  const handleAvailableLayout = useCallback(
+    (e: LayoutChangeEvent) => {
+      const next = e.nativeEvent.layout.height - insets.bottom;
+      const prev = latestLayoutRef.current.available;
+      latestLayoutRef.current.available = next;
+      if (!needsStageMeasure || next === prev) return;
+      setAvailableHeight(next);
+    },
+    [insets.bottom, needsStageMeasure]
+  );
   // The full header's last measurement is kept across episodes: clearing it would draw the full
   // header for a frame on every track change, and an unchanged frame sends no new layout event,
   // so it could stay unmeasured. A full header whose frame changes measures itself again.
   const handleHeaderLayout = useCallback(
     (e: LayoutChangeEvent) => {
       const h = e.nativeEvent.layout.height;
-      setHeaderHeight(h);
-      if (!compactHeader) setFullHeaderHeight(h);
+      const prevHeader = latestLayoutRef.current.header;
+      const prevFullHeader = latestLayoutRef.current.fullHeader;
+      latestLayoutRef.current.header = h;
+      if (!compactHeader) latestLayoutRef.current.fullHeader = h;
+      if (!needsStageMeasure) return;
+      if (h !== prevHeader) setHeaderHeight(h);
+      if (h !== prevFullHeader) {
+        if (!compactHeader) setFullHeaderHeight(h);
+      }
     },
-    [compactHeader]
+    [compactHeader, needsStageMeasure]
+  );
+  const handleBottomBarsLayout = useCallback(
+    (e: LayoutChangeEvent) => {
+      const h = e.nativeEvent.layout.height;
+      const prev = latestLayoutRef.current.bottom;
+      latestLayoutRef.current.bottom = h;
+      if (!needsStageMeasure || h === prev) return;
+      setBottomBarsHeight(h);
+    },
+    [needsStageMeasure]
   );
   const posterFrame = useMemo(() => posterFrameSize(videoFrame), [videoFrame]);
   const isScreenFocusedRef = useRef(false);
@@ -1941,20 +2228,6 @@ export default function PlayerScreen() {
   // An episode without recipients unmounts the sheet; it must not reopen on a later one.
   // Adjusted while rendering (React's pattern for state that follows props), not in an effect.
   if (!effectiveValueBlock && zapModalVisible) setZapModalVisible(false);
-
-  // The key Notes use; an Archive copy keeps its original note's key.
-  const episodeNoteKey = useMemo(
-    () => (episode ? noteKeyForEpisode(episode, podcast) : null),
-    [episode, podcast]
-  );
-
-  const existingEpisodeNote = useMemo(
-    () =>
-      episodeNoteKey
-        ? notesList.find((n) => n.episodeKey === episodeNoteKey)
-        : undefined,
-    [episodeNoteKey, notesList]
-  );
 
   const dismissPlayer = useCallback(() => {
     if (router.canGoBack()) {
@@ -2147,9 +2420,7 @@ export default function PlayerScreen() {
       clearTapSeekCombo();
       hapticImpact();
       const cur = usePineStore.getState().playback;
-      const curEp = cur.currentEpisodeId
-        ? usePineStore.getState().episodes.find((e) => e.id === cur.currentEpisodeId)
-        : undefined;
+      const curEp = findEpisodeById(usePineStore.getState().episodes, cur.currentEpisodeId);
       const maxMs =
         cur.durationMs > 0
           ? cur.durationMs
@@ -2496,7 +2767,7 @@ export default function PlayerScreen() {
           const curPlayback = storeState.playback;
           const liveEpId = curPlayback.currentEpisodeId;
           if (!liveEpId) return;
-          const curEp = storeState.episodes.find((e) => e.id === liveEpId);
+          const curEp = findEpisodeById(storeState.episodes, liveEpId);
           const knownDur = resolveScrubberDurationMs(
             curPlayback.durationMs,
             curEp?.durationMs ?? 0
@@ -2663,7 +2934,7 @@ export default function PlayerScreen() {
     <SafeAreaView
       style={[styles.safe, themeStyles.chromeBg]}
       edges={PLAYER_SAFE_AREA_EDGES}
-      onLayout={(e) => setAvailableHeight(e.nativeEvent.layout.height - insets.bottom)}
+      onLayout={handleAvailableLayout}
     >
       <StatusBar style={palette.statusBarStyle} />
 
@@ -3102,109 +3373,15 @@ export default function PlayerScreen() {
         ) : null}
 
         {viewTab === 'queue' ? (
-          <FlatList
-            style={styles.stageScroll}
-            data={queueEpisodeIds}
-            extraData={episode.id}
-            keyExtractor={(qId, idx) => `${qId}_${idx}`}
-            windowSize={7}
-            maxToRenderPerBatch={8}
-            initialNumToRender={12}
-            removeClippedSubviews={Platform.OS === 'android'}
-            ListEmptyComponent={
-              <View style={styles.emptyCenter}>
-                <Text style={themeStyles.textMuted}>Queue is empty.</Text>
-              </View>
-            }
-            renderItem={({ item: qId }) => {
-              const qEp = episodesById.get(qId);
-              if (!qEp) return null;
-              const qPod = podcastsById[qEp.podcastId];
-              const isCur = qId === episode.id;
-              return (
-                <TouchableOpacity
-                  onPress={() => {
-                    if (!isCur) {
-                      // Same queue, so the user's Play Next pins and removals still hold.
-                      playEpisode(qId, {
-                        playlistId: activePlaylistId,
-                        queueIds: queueEpisodeIds,
-                        keepQueueEdits: true,
-                      }).catch((err) =>
-                        alertOverPlayer(
-                          'Playback Error',
-                          err instanceof Error ? err.message : String(err)
-                        )
-                      );
-                    }
-                  }}
-                  style={[
-                    styles.listItemRow,
-                    themeStyles.dividerBottom,
-                    isCur && themeStyles.bannerSurface,
-                    {
-                      borderLeftWidth: 3,
-                      borderLeftColor: isCur ? palette.accentOnBanner : 'transparent',
-                      paddingLeft: 13,
-                    },
-                  ]}
-                  accessibilityRole="button"
-                  // iOS reads the row as one element, so its nested remove button needs an action.
-                  accessibilityActions={isCur ? undefined : QUEUE_ROW_A11Y_ACTIONS}
-                  onAccessibilityAction={(event) => {
-                    if (isA11yAction(event, 'remove')) removeFromQueue(qId);
-                  }}
-                >
-                  <PodcastArtwork
-                    uri={resolveEpisodeArtwork(qEp, qPod)}
-                    fallbackUri={resolvePodcastArtwork(qPod)}
-                    title={qPod?.title ?? qEp.title}
-                    size={40}
-                    radius={6}
-                    theme={theme}
-                    isImportedMedia={qPod?.isImportedMedia}
-                    isVideo={qEp.mediaType === 'video'}
-                  />
-                  <View style={{ flex: 1, marginHorizontal: 10 }}>
-                    <Text
-                      numberOfLines={1}
-                      style={{
-                        fontSize: 14,
-                        fontWeight: isCur ? '700' : '500',
-                        color: palette.text,
-                      }}
-                    >
-                      {qEp.title}
-                    </Text>
-                    <Text
-                      numberOfLines={1}
-                      style={{ fontSize: 12, color: palette.textMuted, marginTop: 1 }}
-                    >
-                      {qPod?.title}
-                      {qEp.durationMs > 0
-                        ? ` • ${formatDurationCompact(qEp.durationMs)}`
-                        : ''}
-                    </Text>
-                  </View>
-                  {!isCur ? (
-                    <TouchableOpacity
-                      onPress={() => removeFromQueue(qId)}
-                      hitSlop={8}
-                      accessibilityRole="button"
-                      accessibilityLabel={`Remove ${qEp.title} from queue`}
-                    >
-                      <Ionicons
-                        name="close-circle-outline"
-                        size={20}
-                        color={palette.textSubtle}
-                      />
-                    </TouchableOpacity>
-                  ) : (
-                    <Ionicons name="volume-high" size={18} color={palette.accentOnBanner} />
-                  )}
-                </TouchableOpacity>
-              );
-            }}
+          <PlayerQueueList
+            queueEpisodeIds={queueEpisodeIds}
+            currentEpisodeId={episode.id}
+            activePlaylistId={activePlaylistId}
+            palette={palette}
+            theme={theme}
+            themeStyles={themeStyles}
+            playEpisode={playEpisode}
+            removeFromQueue={removeFromQueue}
           />
         ) : null}
 
@@ -3399,7 +3576,7 @@ export default function PlayerScreen() {
 
       {/* Chrome: one capped text scale, so the bars keep their shape and the stage its room. */}
       <TextChrome>
-        <View onLayout={(e) => setBottomBarsHeight(e.nativeEvent.layout.height)}>
+        <View onLayout={handleBottomBarsLayout}>
           {playbackError ? (
             <View style={[styles.errorBar, { backgroundColor: theme.colors.destructive }]}>
               <Text

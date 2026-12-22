@@ -25,14 +25,25 @@ final class CarPlaySnapshotCache {
     UserDefaults.standard.removeObject(forKey: legacyDefaultsKey)
   }
 
+  /// Removes any cached snapshot file from disk (e.g. a pre-flag cache left by an older build).
+  func clear() {
+    ioQueue.async {
+      if let url = Self.fileURL() {
+        try? FileManager.default.removeItem(at: url)
+      }
+    }
+  }
+
   func load() -> CarPlayLibrarySnapshot? {
-    guard let url = Self.fileURL(), let data = try? Data(contentsOf: url) else { return nil }
-    do {
-      return try JSONDecoder().decode(CarPlayLibrarySnapshot.self, from: data)
-    } catch {
-      carPlayLogger.error("Dropped unreadable CarPlay cache: \(error.localizedDescription, privacy: .public)")
-      try? FileManager.default.removeItem(at: url)
-      return nil
+    return ioQueue.sync {
+      guard let url = Self.fileURL(), let data = try? Data(contentsOf: url) else { return nil }
+      do {
+        return try JSONDecoder().decode(CarPlayLibrarySnapshot.self, from: data)
+      } catch {
+        carPlayLogger.error("Dropped unreadable CarPlay cache: \(error.localizedDescription, privacy: .public)")
+        try? FileManager.default.removeItem(at: url)
+        return nil
+      }
     }
   }
 
