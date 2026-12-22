@@ -1267,7 +1267,10 @@ export interface PineNotesStoreState {
    * - Automatic notes off, or zero credits: nothing is queued (ZERO server traffic).
    * - Private feeds & excluded shows: skipped automatically.
    */
-  onEpisodeListened: (input: EpisodeCaptureInput) => Promise<EpisodeNote | null>;
+  onEpisodeListened: (
+    input: EpisodeCaptureInput,
+    options?: { onTransientDefer?: (retryAfterMs: number) => void }
+  ) => Promise<EpisodeNote | null>;
 
   /**
    * Called non-blockingly when a podcast download completes:
@@ -1465,6 +1468,7 @@ interface InFlightCapture {
   promise: Promise<EpisodeNote>;
   manualJoined: boolean;
   allowPrivateOverride: boolean;
+  joinable: boolean;
 }
 const captureInFlightByKey = new Map<string, InFlightCapture>();
 const noteDeleteGenByKey = new Map<string, number>();
@@ -1481,13 +1485,17 @@ function clearAutoCaptureHolds(): void {
   autoCaptureEpisodeHoldUntilMs.clear();
 }
 
-function isAutoCaptureHeld(episodeKey: string, nowMs = Date.now()): boolean {
-  if (nowMs < autoCaptureHoldUntilMs) return true;
+function getAutoCaptureHoldUntilMs(episodeKey: string, nowMs = Date.now()): number {
+  let until = nowMs < autoCaptureHoldUntilMs ? autoCaptureHoldUntilMs : 0;
   const epUntil = autoCaptureEpisodeHoldUntilMs.get(episodeKey);
-  if (epUntil === undefined) return false;
-  if (nowMs < epUntil) return true;
-  autoCaptureEpisodeHoldUntilMs.delete(episodeKey);
-  return false;
+  if (epUntil !== undefined) {
+    if (nowMs < epUntil) {
+      until = Math.max(until, epUntil);
+    } else {
+      autoCaptureEpisodeHoldUntilMs.delete(episodeKey);
+    }
+  }
+  return until;
 }
 
 function autoCaptureHoldWaitMs(retryAfterSec: number | undefined): number {
@@ -1511,11 +1519,13 @@ function recordAutoCaptureTransientHold(episodeKey: string, err: unknown, nowMs 
     );
     return;
   }
-  const isEpisodeServerHold =
+  const isEpisodeHold =
+    err.code === 'NETWORK' ||
     err.retryAfterSec !== undefined ||
     err.statusCode === 408 ||
+    (err.code === 'SERVER_ERROR' && (err.statusCode === undefined || err.statusCode >= 500)) ||
     (err.statusCode !== undefined && err.statusCode >= 500);
-  if (!isEpisodeServerHold) return;
+  if (!isEpisodeHold) return;
   const until = Math.max(
     autoCaptureEpisodeHoldUntilMs.get(episodeKey) ?? 0,
     nowMs + autoCaptureHoldWaitMs(err.retryAfterSec)
@@ -2930,7 +2940,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       return { audioHash: resolvedAudioHash, adSegments, queued: false };
     },
 
-    async onEpisodeListened(input) {
+    async onEpisodeListened(input, options) {
       if (!get().initialized) {
         await get().initializeNotes();
       }
@@ -2970,10 +2980,13 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       // Automatic Notes runs only while listening online: when offline, store nothing and send
       // nothing; the next time the listener plays this episode online, `onEpisodeListened` tries again (ADR-056).
       if (usePineStore.getState().networkBlockKind === 'offline') {
+        options?.onTransientDefer?.(0);
         return existing ?? null;
       }
 
-      if (isAutoCaptureHeld(episodeKey)) {
+      const holdUntilMs = getAutoCaptureHoldUntilMs(episodeKey);
+      if (holdUntilMs > 0) {
+        options?.onTransientDefer?.(holdUntilMs);
         return existing ?? null;
       }
 
@@ -2981,10 +2994,14 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
         const captured = await get().captureEpisodeNow(input, { isAutoCapture: true });
         return get().notes.some((n) => n.episodeKey === captured.episodeKey) ? captured : null;
       } catch (err) {
+        const latest = get().notes.find((n) => n.episodeKey === episodeKey) ?? null;
         if (err instanceof NotesApiError && err.code === 'INSUFFICIENT_CREDITS') {
-          return get().notes.find((n) => n.episodeKey === episodeKey) ?? null;
+          return latest;
         }
-        return get().notes.find((n) => n.episodeKey === episodeKey) ?? null;
+        if (isTransientAutoCaptureError(err) && (!latest || latest.status === 'pending_backfill')) {
+          options?.onTransientDefer?.(getAutoCaptureHoldUntilMs(episodeKey));
+        }
+        return latest;
       }
     },
 
@@ -3079,13 +3096,13 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
 
         const existingInFlight = captureInFlightByKey.get(episodeKey);
         if (existingInFlight) {
-          if (keySaveInFlight === null && existingInFlight.joinKey === joinKey) {
+          if (existingInFlight.joinable && keySaveInFlight === null && existingInFlight.joinKey === joinKey) {
             if (!options?.isAutoCapture) existingInFlight.manualJoined = true;
             return existingInFlight.promise;
           }
           // Conflicting subscription, privacy/server key, media, or wallet generation on the same
-          // local episodeKey: never join or upgrade the active capture — serialize behind it and
-          // re-evaluate live notes, wallet, and preferences once it settles (Astra F1).
+          // local episodeKey (or an entry already settling/failing): never join or upgrade —
+          // serialize behind it and re-evaluate live notes, wallet, and preferences once it settles.
           await existingInFlight.promise.catch(() => {});
           continue;
         }
@@ -3095,6 +3112,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           promise: null as unknown as Promise<EpisodeNote>,
           manualJoined: !options?.isAutoCapture,
           allowPrivateOverride: Boolean(options?.allowPrivateOverride),
+          joinable: true,
         };
         break;
       }
@@ -3155,10 +3173,27 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
             allowPrivateOverride: entry.allowPrivateOverride,
           });
 
+        // Wait for any in-flight wallet save that began during local audio hashing, then bind
+        // `requestWalletEpoch` and `requestCreditKey` atomically (Final-check Neon F2).
+        const pendingKeySave = (): Promise<void> | null => keySaveInFlight;
+        for (let save = pendingKeySave(); save; save = pendingKeySave()) {
+          await save.catch(() => {});
+        }
+        const startWalletChanged =
+          !walletEpoch.isCurrent(startWalletEpoch) || get().wallet.creditKey !== startCreditKey;
+        if (isEffectiveAuto() && startWalletChanged) {
+          entry.joinable = false;
+          return existing ?? baseNote;
+        }
+
+        const requestWalletEpoch = walletEpoch.current();
+        const wallet = get().wallet;
+        const requestCreditKey = wallet.creditKey;
+
         const hasWalletChanged = (): boolean =>
-          keySaveInFlight !== null ||
-          !walletEpoch.isCurrent(startWalletEpoch) ||
-          get().wallet.creditKey !== startCreditKey;
+          pendingKeySave() !== null ||
+          !walletEpoch.isCurrent(requestWalletEpoch) ||
+          get().wallet.creditKey !== requestCreditKey;
 
         const isAutoCaptureAborted = (): boolean => {
           if (!isEffectiveAuto()) return false;
@@ -3172,17 +3207,22 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           return false;
         };
 
-        if (isAutoCaptureAborted()) {
+        // Wallet switches/disconnects abort any unbilled `/lookup` (initial or fallback) or `/queue`
+        // regardless of whether the capture is automatic, manual, or manual-joined (Final-check Neon F1).
+        const isCaptureAborted = (): boolean => hasWalletChanged() || isAutoCaptureAborted();
+
+        if (isCaptureAborted()) {
+          entry.joinable = false;
           return existing ?? baseNote;
         }
         const initialEffectiveBlock = effectiveBlockFor(baseNote);
         if (initialEffectiveBlock) {
+          entry.joinable = false;
           throw notesCaptureBlockError(initialEffectiveBlock);
         }
 
-        const wallet = get().wallet;
-        const requestCreditKey = wallet.creditKey;
         if (!hasUsableCredits(wallet) || !requestCreditKey) {
+          entry.joinable = false;
           // Automatic Notes never leave a silent "waiting" item at $0; a manual tap does.
           if (isEffectiveAuto()) {
             set({ lastDepletedAt: Date.now() });
@@ -3235,13 +3275,16 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
               },
               // A show saved with a login is private even when its feed URL looks public.
               keys: (note) => queueNoteKeys(note, input),
-              isAborted: isAutoCaptureAborted,
+              isAborted: isCaptureAborted,
               onSwitch: (note) => {
                 sentNote = note;
               },
             }
           );
-          if (result.via === 'aborted') return existing ?? baseNote;
+          if (result.via === 'aborted') {
+            entry.joinable = false;
+            return existing ?? baseNote;
+          }
           const { answer, note } = result;
           if (answer.status === 'ready') {
             await persistBalanceUpdate(sent, answer.balanceMicros, answer.balanceUsd);
@@ -3252,6 +3295,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           // half-price on completion. Preserve the pinned key/source as `pending_backfill`
           // for `/queue` (or manual `/lookup`) without polling (Round 2 Carbon Phase 2).
           if (hasWalletChanged()) {
+            entry.joinable = false;
             if (result.via === 'queue' || !isEffectiveAuto()) {
               const saved = await persistNoteUnlessDeleted(
                 {
@@ -3272,10 +3316,13 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           // Re-check mid-flight exclusion / auto-capture / privacy changes for unbilled
           // in-flight job adoption only.
           if (result.via === 'lookup' && isAutoCaptureAborted()) {
+            entry.joinable = false;
             return existing ?? baseNote;
           }
           return await saveInFlightNote(note, answer);
         } catch (err) {
+          // Stop admitting concurrent joiners before any await in error persistence (Carbon F2).
+          entry.joinable = false;
           if (blockedBeforeDispatch !== null) {
             if (isEffectiveAuto()) return existing ?? baseNote;
             throw err;

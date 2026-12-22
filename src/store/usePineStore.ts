@@ -1155,6 +1155,7 @@ let lastChapterIdxForSleep = -1;
 let chapterSleepArmed = false;
 let finishingGuardEpisodeId: string | null = null;
 const notesNotifiedEpisodeIds = new Set<string>();
+const notesRetryAfterMsByEpisodeId = new Map<string, number>();
 let v4vFeedCheckedAt: Record<string, number> = {};
 let v4vDirNegativeAt: Record<string, number> = {};
 let v4vCacheSaveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -3157,14 +3158,29 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     // while listening or resuming online can still capture Automatic Notes (ADR-056).
     if (get().networkBlockKind === 'offline') return;
     if (notesNotifiedEpisodeIds.has(episode.id)) return;
+    const retryAfterMs = notesRetryAfterMsByEpisodeId.get(episode.id);
+    if (retryAfterMs !== undefined && Date.now() < retryAfterMs) return;
+    notesRetryAfterMsByEpisodeId.delete(episode.id);
     notesNotifiedEpisodeIds.add(episode.id);
     usePineNotesStore
       .getState()
-      .onEpisodeListened({
-        ...buildCaptureInputFromStoreEpisode(episode, podcast),
-        localFilePath:
-          episode.downloadStatus === 'downloaded' ? episode.localFileUri : undefined,
-      })
+      .onEpisodeListened(
+        {
+          ...buildCaptureInputFromStoreEpisode(episode, podcast),
+          localFilePath:
+            episode.downloadStatus === 'downloaded' ? episode.localFileUri : undefined,
+        },
+        {
+          onTransientDefer: (holdUntilMs) => {
+            notesNotifiedEpisodeIds.delete(episode.id);
+            if (holdUntilMs > Date.now()) {
+              notesRetryAfterMsByEpisodeId.set(episode.id, holdUntilMs);
+            } else {
+              notesRetryAfterMsByEpisodeId.delete(episode.id);
+            }
+          },
+        }
+      )
       .catch(() => {});
   };
 
@@ -4400,6 +4416,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         trigger: 'finished',
       })
       .catch(warnPlaybackFailure('Marking the finished episode played'));
+    notesNotifiedEpisodeIds.delete(episode.id);
+    notesRetryAfterMsByEpisodeId.delete(episode.id);
     triggerPineNotesCapture(episode, podcast);
     await countEpisodeCompleted(episode).catch(warnPlaybackFailure('Counting the episode'));
   };
