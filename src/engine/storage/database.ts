@@ -60,7 +60,7 @@ const DB_NAME = 'pine_podcasts.db';
  */
 const KEEP_CHAPTERS = `chapters_json = CASE WHEN excluded.chapters_json != '[]' THEN excluded.chapters_json ELSE episodes.chapters_json END,
           chapters_source_json = CASE WHEN excluded.chapters_json IN ('[]', episodes.chapters_json) THEN episodes.chapters_source_json END,`;
-const SCHEMA_VERSION = 10;
+const SCHEMA_VERSION = 11;
 /** Ends a show's wait for its first episodes; runs in the write that stores them. */
 const CLEAR_AWAITING_FIRST_EPISODES =
   'UPDATE podcasts SET awaiting_first_episodes = 0 WHERE id = ?';
@@ -144,6 +144,7 @@ async function runMigrations(db: SQLite.SQLiteDatabase): Promise<void> {
         categories_json TEXT NOT NULL,
         explicit INTEGER NOT NULL DEFAULT 0,
         is_imported_media INTEGER NOT NULL DEFAULT 0,
+        not_subscribed INTEGER NOT NULL DEFAULT 0,
         last_refreshed_at INTEGER NOT NULL,
         artwork_updated_at INTEGER,
         next_refresh_at INTEGER,
@@ -361,6 +362,12 @@ async function runMigrations(db: SQLite.SQLiteDatabase): Promise<void> {
     version = 10;
   }
 
+  if (version < 11) {
+    await tryAlter('ALTER TABLE podcasts ADD COLUMN not_subscribed INTEGER NOT NULL DEFAULT 0');
+    await db.execAsync('PRAGMA user_version = 11;');
+    version = 11;
+  }
+
   // Recreate the optional cache even when the library is already current.
   if (version <= SCHEMA_VERSION) await db.execAsync(CREATE_COLD_REFRESH);
   if (version < SCHEMA_VERSION) {
@@ -436,6 +443,7 @@ interface PodcastRow {
   categories_json: string;
   explicit: number;
   is_imported_media: number;
+  not_subscribed?: number;
   last_refreshed_at: number;
   artwork_updated_at: number | null;
   next_refresh_at: number | null;
@@ -630,7 +638,7 @@ interface PlaylistRow {
   updated_at: number;
 }
 
-function mapPodcastRow(row: PodcastRow): Podcast {
+export function mapPodcastRow(row: PodcastRow): Podcast {
   const parsedSettings = safeJsonParse<Record<string, unknown>>(row.settings_json, {});
   // Strip any legacy plaintext password field if migrating from v1
   delete parsedSettings.password;
@@ -646,6 +654,7 @@ function mapPodcastRow(row: PodcastRow): Podcast {
     categories: safeJsonParse(row.categories_json, []),
     explicit: Boolean(row.explicit),
     isImportedMedia: Boolean(row.is_imported_media),
+    notSubscribed: row.not_subscribed === 1 || undefined,
     lastRefreshedAt: row.last_refreshed_at,
     artworkUpdatedAt: row.artwork_updated_at ?? undefined,
     nextRefreshAt: row.next_refresh_at ?? undefined,
@@ -860,6 +869,251 @@ export const ColdRefreshDatabase = {
   },
 };
 
+type SubscriptionTombstones = {
+  unsubscribedFeeds: Record<string, number>;
+  deletedPlaylists: Record<string, number>;
+  deletedBookmarks?: Record<string, number>;
+};
+
+async function upsertPodcastIn(db: SQLite.SQLiteDatabase, podcast: Podcast) {
+  await db.runAsync(
+    `INSERT INTO podcasts (
+      id, feed_url, title, author, description, artwork_url, link, language,
+      categories_json, explicit, is_imported_media, not_subscribed, last_refreshed_at, artwork_updated_at,
+      next_refresh_at, consecutive_errors, estimated_cadence_ms,
+      subscribed_at, peer_subscribed_at, awaiting_first_episodes, updated_at, etag,
+      last_modified, funding_url, funding_label, value_json, settings_json
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      feed_url = excluded.feed_url,
+      title = excluded.title,
+      author = excluded.author,
+      description = excluded.description,
+      artwork_url = excluded.artwork_url,
+      link = excluded.link,
+      language = excluded.language,
+      categories_json = excluded.categories_json,
+      explicit = excluded.explicit,
+      is_imported_media = excluded.is_imported_media,
+      last_refreshed_at = excluded.last_refreshed_at,
+      artwork_updated_at = excluded.artwork_updated_at,
+      next_refresh_at = excluded.next_refresh_at,
+      consecutive_errors = excluded.consecutive_errors,
+      estimated_cadence_ms = excluded.estimated_cadence_ms,
+      updated_at = excluded.updated_at,
+      etag = excluded.etag,
+      last_modified = excluded.last_modified,
+      funding_url = excluded.funding_url,
+      funding_label = excluded.funding_label,
+      value_json = excluded.value_json,
+      settings_json = excluded.settings_json`,
+    [
+      podcast.id,
+      podcast.feedUrl,
+      podcast.title,
+      podcast.author,
+      podcast.description,
+      podcast.artworkUrl,
+      podcast.link ?? null,
+      podcast.language ?? null,
+      JSON.stringify(podcast.categories),
+      podcast.explicit ? 1 : 0,
+      podcast.isImportedMedia ? 1 : 0,
+      podcast.notSubscribed ? 1 : 0,
+      podcast.lastRefreshedAt,
+      podcast.artworkUpdatedAt ?? null,
+      podcast.nextRefreshAt ?? null,
+      podcast.consecutiveErrors ?? 0,
+      podcast.estimatedCadenceMs ?? null,
+      podcast.subscribedAt,
+      podcast.peerSubscribedAt ?? 0,
+      podcast.awaitingFirstEpisodes ? 1 : 0,
+      podcast.updatedAt ?? 0,
+      podcast.etag ?? null,
+      podcast.lastModified ?? null,
+      podcast.fundingUrl ?? null,
+      podcast.fundingLabel ?? null,
+      podcast.valueBlock ? JSON.stringify(podcast.valueBlock) : null,
+      JSON.stringify(podcast.settings),
+    ]
+  );
+}
+
+async function saveSyncTombstonesIn(db: SQLite.SQLiteDatabase, tombstones: SubscriptionTombstones) {
+  await db.runAsync(
+    'INSERT OR REPLACE INTO kv_store (key, value) VALUES (?, ?)',
+    ['sync_tombstones', JSON.stringify(tombstones)]
+  );
+}
+
+async function recordSubscriptionDeltaIn(db: SQLite.SQLiteDatabase, delta: PendingSubscriptionDelta) {
+  await db.runAsync(
+    `INSERT OR REPLACE INTO subscription_deltas (feed_url, op, timestamp) VALUES (?, ?, ?)`,
+    [delta.feedUrl, delta.op, delta.timestamp]
+  );
+}
+
+// A normal refresh compares before opening a transaction. Promotion already owns one.
+async function writeRefreshedEpisodes(
+  db: SQLite.SQLiteDatabase, episodes: Episode[], keepIds: ReadonlySet<string> | undefined,
+  firstStoreOf?: string, inTransaction = false
+) {
+  // Load existing feed-owned columns in one query per podcast so unchanged rows
+  // skip SQLite writes (and WAL page dirties) completely.
+  const existingById = new Map<string, RefreshedEpisodeSnapshotRow>();
+  const podcastIds = Array.from(new Set(episodes.map((e) => e.podcastId)));
+  for (const podId of podcastIds) {
+    const rows = await db.getAllAsync<RefreshedEpisodeSnapshotRow>(
+      `SELECT ${REFRESHED_EPISODE_COMPARE_COLUMNS} FROM episodes WHERE podcast_id = ?`,
+      [podId]
+    );
+    for (const row of rows) existingById.set(row.id, row);
+  }
+
+  const toWrite: {
+    ep: Episode;
+    chaptersJson: string;
+    valueJson: string | null;
+    keptDownload: DownloadStateRow | null;
+  }[] = [];
+  for (const ep of episodes) {
+    const chaptersJson = JSON.stringify(ep.chapters);
+    const valueJson = ep.valueBlock ? JSON.stringify(ep.valueBlock) : null;
+    const existing = existingById.get(ep.id);
+    if (existing && !hasRefreshedEpisodeMetadataChanged(existing, ep, chaptersJson, valueJson)) {
+      continue;
+    }
+    toWrite.push({
+      ep: keepIds?.has(ep.id) && existing?.download_status === 'downloaded'
+        ? { ...ep, fileSizeBytes: existing.file_size_bytes } : ep,
+      chaptersJson,
+      valueJson,
+      keptDownload: keepIds?.has(ep.id) ? (existing ?? null) : null,
+    });
+  }
+
+  if (toWrite.length === 0) {
+    if (firstStoreOf) await db.runAsync(CLEAR_AWAITING_FIRST_EPISODES, [firstStoreOf]);
+    return;
+  }
+
+  const write = async (txn: SQLite.SQLiteDatabase) => {
+    if (firstStoreOf) await txn.runAsync(CLEAR_AWAITING_FIRST_EPISODES, [firstStoreOf]);
+    for (const { ep, chaptersJson, valueJson, keptDownload } of toWrite) {
+      await txn.runAsync(
+        `INSERT INTO episodes (
+          id, podcast_id, guid, title, description, description_html, pub_date,
+          duration_ms, position_ms, media_url, media_type, mime_type, file_size_bytes,
+          alternate_media_url, alternate_media_type, alternate_mime_type, content_links_json,
+          artwork_url, link, season, episode_number, episode_type, explicit,
+          is_played, played_at, is_starred, download_status, download_progress,
+          downloaded_automatically, local_file_uri, downloaded_at, download_error,
+          chapters_url, chapters_json, transcript_url, transcript_type, value_json,
+          bookmarks_json, is_archived, updated_at, added_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          title = excluded.title,
+          description = excluded.description,
+          description_html = excluded.description_html,
+          pub_date = CASE WHEN excluded.pub_date > 0 THEN excluded.pub_date ELSE episodes.pub_date END,
+          duration_ms = CASE
+            WHEN episodes.duration_ms > 0 AND episodes.media_url = excluded.media_url AND episodes.media_type = excluded.media_type
+              THEN episodes.duration_ms
+            ELSE excluded.duration_ms
+          END,
+          media_url = excluded.media_url,
+          media_type = excluded.media_type,
+          mime_type = excluded.mime_type,
+          file_size_bytes = excluded.file_size_bytes,
+          alternate_media_url = excluded.alternate_media_url,
+          alternate_media_type = excluded.alternate_media_type,
+          alternate_mime_type = excluded.alternate_mime_type,
+          content_links_json = excluded.content_links_json,
+          artwork_url = COALESCE(NULLIF(excluded.artwork_url, ''), episodes.artwork_url),
+          link = excluded.link,
+          season = excluded.season,
+          episode_number = excluded.episode_number,
+          episode_type = excluded.episode_type,
+          explicit = excluded.explicit,
+          download_status = CASE WHEN episodes.media_url = excluded.media_url AND episodes.media_type = excluded.media_type THEN episodes.download_status ELSE 'not_downloaded' END,
+          download_progress = CASE WHEN episodes.media_url = excluded.media_url AND episodes.media_type = excluded.media_type THEN episodes.download_progress ELSE 0 END,
+          downloaded_automatically = CASE WHEN episodes.media_url = excluded.media_url AND episodes.media_type = excluded.media_type THEN episodes.downloaded_automatically ELSE 0 END,
+          local_file_uri = CASE WHEN episodes.media_url = excluded.media_url AND episodes.media_type = excluded.media_type THEN episodes.local_file_uri ELSE NULL END,
+          downloaded_at = CASE WHEN episodes.media_url = excluded.media_url AND episodes.media_type = excluded.media_type THEN episodes.downloaded_at ELSE NULL END,
+          download_error = CASE WHEN episodes.media_url = excluded.media_url AND episodes.media_type = excluded.media_type THEN episodes.download_error ELSE NULL END,
+          chapters_url = excluded.chapters_url,
+          ${KEEP_CHAPTERS}
+          transcript_url = excluded.transcript_url,
+          transcript_type = excluded.transcript_type,
+          value_json = excluded.value_json`,
+        [
+          ep.id,
+          ep.podcastId,
+          ep.guid,
+          ep.title,
+          ep.description,
+          ep.descriptionHtml ?? null,
+          ep.pubDate,
+          ep.durationMs,
+          ep.positionMs,
+          ep.mediaUrl,
+          ep.mediaType,
+          ep.mimeType,
+          ep.fileSizeBytes,
+          ep.alternateMediaUrl ?? null,
+          ep.alternateMediaType ?? null,
+          ep.alternateMimeType ?? null,
+          ep.contentLinks && ep.contentLinks.length > 0
+            ? JSON.stringify(ep.contentLinks)
+            : null,
+          ep.artworkUrl ?? null,
+          ep.link ?? null,
+          ep.season ?? null,
+          ep.episodeNumber ?? null,
+          ep.episodeType ?? null,
+          ep.explicit ? 1 : 0,
+          ep.isPlayed ? 1 : 0,
+          ep.playedAt ?? null,
+          ep.isStarred ? 1 : 0,
+          ep.downloadStatus,
+          ep.downloadProgress,
+          ep.downloadedAutomatically ? 1 : 0,
+          ep.localFileUri ?? null,
+          ep.downloadedAt ?? null,
+          ep.downloadError ?? null,
+          ep.chaptersUrl ?? null,
+          chaptersJson,
+          ep.transcriptUrl ?? null,
+          ep.transcriptType ?? null,
+          valueJson,
+          JSON.stringify(ep.bookmarks),
+          ep.isArchived ? 1 : 0,
+          ep.updatedAt ?? 0,
+          ep.addedAt,
+        ]
+      );
+      if (keptDownload) {
+        await txn.runAsync(
+          `UPDATE episodes SET download_status = ?, download_progress = ?,
+            downloaded_automatically = ?, local_file_uri = ?, downloaded_at = ?,
+            download_error = ? WHERE id = ?`,
+          [
+            keptDownload.download_status,
+            keptDownload.download_progress,
+            keptDownload.downloaded_automatically,
+            keptDownload.local_file_uri,
+            keptDownload.downloaded_at,
+            keptDownload.download_error,
+            ep.id,
+          ]
+        );
+      }
+    }
+  };
+  if (inTransaction) await write(db);
+  else await db.withExclusiveTransactionAsync(write);
+}
+
 export const PineDatabase = {
   async loadAll(): Promise<{
     podcasts: Podcast[];
@@ -868,6 +1122,7 @@ export const PineDatabase = {
     settings: GlobalSettings;
     smartSpeedSavedSeconds: number;
     v4vCheckCache: V4vCheckCache;
+    deferredSubscriptions: unknown;
     stats: Record<string, ListeningStatEntry>;
     syncActions: SyncEpisodeAction[];
     subscriptionDeltas: PendingSubscriptionDelta[];
@@ -924,7 +1179,7 @@ export const PineDatabase = {
     }
 
     const kvRows = await db.getAllAsync<{ key: string; value: string }>(
-      `SELECT key, value FROM kv_store WHERE key IN (?, ?, ?, ?, ?, ?)`,
+      `SELECT key, value FROM kv_store WHERE key IN (?, ?, ?, ?, ?, ?, ?)`,
       [
         'global_settings',
         'playback_session',
@@ -932,6 +1187,7 @@ export const PineDatabase = {
         SMART_SPEED_SAVED_KEY,
         CLOUD_BACKUP_META_KEY,
         V4V_CHECK_CACHE_KEY,
+        'deferred_subscriptions',
       ]
     );
     const kvByKey = new Map<string, string>();
@@ -1133,6 +1389,7 @@ export const PineDatabase = {
       settings,
       smartSpeedSavedSeconds,
       v4vCheckCache,
+      deferredSubscriptions: safeJsonParse(kvByKey.get('deferred_subscriptions'), []),
       stats,
       syncActions,
       subscriptionDeltas,
@@ -1152,73 +1409,14 @@ export const PineDatabase = {
    * CRITICAL FIX: Uses `ON CONFLICT(id) DO UPDATE SET ...` instead of `INSERT OR REPLACE`
    * so updating podcast settings, priorities, or refresh timestamps NEVER triggers
    * `ON DELETE CASCADE` on child `episodes`!
-   * `subscribed_at`, `peer_subscribed_at` and `awaiting_first_episodes` are written only with
+   * `not_subscribed`, `subscribed_at`, `peer_subscribed_at` and `awaiting_first_episodes` are written only with
    * a new row: a stale record can never move them. A peer raise goes through
    * `patchPodcastPeerSubscribedAt`; the episode write that first stores episodes clears the mark.
    */
   async upsertPodcast(podcast: Podcast): Promise<void> {
     await runSerialized(async () => {
       const db = await getDb();
-      await db.runAsync(
-        `INSERT INTO podcasts (
-          id, feed_url, title, author, description, artwork_url, link, language,
-          categories_json, explicit, is_imported_media, last_refreshed_at, artwork_updated_at,
-          next_refresh_at, consecutive_errors, estimated_cadence_ms,
-          subscribed_at, peer_subscribed_at, awaiting_first_episodes, updated_at, etag,
-          last_modified, funding_url, funding_label, value_json, settings_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET
-          feed_url = excluded.feed_url,
-          title = excluded.title,
-          author = excluded.author,
-          description = excluded.description,
-          artwork_url = excluded.artwork_url,
-          link = excluded.link,
-          language = excluded.language,
-          categories_json = excluded.categories_json,
-          explicit = excluded.explicit,
-          is_imported_media = excluded.is_imported_media,
-          last_refreshed_at = excluded.last_refreshed_at,
-          artwork_updated_at = excluded.artwork_updated_at,
-          next_refresh_at = excluded.next_refresh_at,
-          consecutive_errors = excluded.consecutive_errors,
-          estimated_cadence_ms = excluded.estimated_cadence_ms,
-          updated_at = excluded.updated_at,
-          etag = excluded.etag,
-          last_modified = excluded.last_modified,
-          funding_url = excluded.funding_url,
-          funding_label = excluded.funding_label,
-          value_json = excluded.value_json,
-          settings_json = excluded.settings_json`,
-        [
-          podcast.id,
-          podcast.feedUrl,
-          podcast.title,
-          podcast.author,
-          podcast.description,
-          podcast.artworkUrl,
-          podcast.link ?? null,
-          podcast.language ?? null,
-          JSON.stringify(podcast.categories),
-          podcast.explicit ? 1 : 0,
-          podcast.isImportedMedia ? 1 : 0,
-          podcast.lastRefreshedAt,
-          podcast.artworkUpdatedAt ?? null,
-          podcast.nextRefreshAt ?? null,
-          podcast.consecutiveErrors ?? 0,
-          podcast.estimatedCadenceMs ?? null,
-          podcast.subscribedAt,
-          podcast.peerSubscribedAt ?? 0,
-          podcast.awaitingFirstEpisodes ? 1 : 0,
-          podcast.updatedAt ?? 0,
-          podcast.etag ?? null,
-          podcast.lastModified ?? null,
-          podcast.fundingUrl ?? null,
-          podcast.fundingLabel ?? null,
-          podcast.valueBlock ? JSON.stringify(podcast.valueBlock) : null,
-          JSON.stringify(podcast.settings),
-        ]
-      );
+      await upsertPodcastIn(db, podcast);
     });
   },
 
@@ -1355,157 +1553,7 @@ export const PineDatabase = {
     await runSerialized(async () => {
       const db = await getDb();
 
-      // Load existing feed-owned columns in one query per podcast so unchanged rows
-      // skip SQLite writes (and WAL page dirties) completely.
-      const existingById = new Map<string, RefreshedEpisodeSnapshotRow>();
-      const podcastIds = Array.from(new Set(episodes.map((e) => e.podcastId)));
-      for (const podId of podcastIds) {
-        const rows = await db.getAllAsync<RefreshedEpisodeSnapshotRow>(
-          `SELECT ${REFRESHED_EPISODE_COMPARE_COLUMNS} FROM episodes WHERE podcast_id = ?`,
-          [podId]
-        );
-        for (const row of rows) existingById.set(row.id, row);
-      }
-
-      const toWrite: {
-        ep: Episode;
-        chaptersJson: string;
-        valueJson: string | null;
-        keptDownload: DownloadStateRow | null;
-      }[] = [];
-      for (const ep of episodes) {
-        const chaptersJson = JSON.stringify(ep.chapters);
-        const valueJson = ep.valueBlock ? JSON.stringify(ep.valueBlock) : null;
-        const existing = existingById.get(ep.id);
-        if (existing && !hasRefreshedEpisodeMetadataChanged(existing, ep, chaptersJson, valueJson)) {
-          continue;
-        }
-        toWrite.push({
-          ep,
-          chaptersJson,
-          valueJson,
-          keptDownload: keepIds?.has(ep.id) ? (existing ?? null) : null,
-        });
-      }
-
-      if (toWrite.length === 0) {
-        if (firstStoreOf) await db.runAsync(CLEAR_AWAITING_FIRST_EPISODES, [firstStoreOf]);
-        return;
-      }
-
-      await db.withExclusiveTransactionAsync(async (txn) => {
-        if (firstStoreOf) await txn.runAsync(CLEAR_AWAITING_FIRST_EPISODES, [firstStoreOf]);
-        for (const { ep, chaptersJson, valueJson, keptDownload } of toWrite) {
-          await txn.runAsync(
-            `INSERT INTO episodes (
-              id, podcast_id, guid, title, description, description_html, pub_date,
-              duration_ms, position_ms, media_url, media_type, mime_type, file_size_bytes,
-              alternate_media_url, alternate_media_type, alternate_mime_type, content_links_json,
-              artwork_url, link, season, episode_number, episode_type, explicit,
-              is_played, played_at, is_starred, download_status, download_progress,
-              downloaded_automatically, local_file_uri, downloaded_at, download_error,
-              chapters_url, chapters_json, transcript_url, transcript_type, value_json,
-              bookmarks_json, is_archived, updated_at, added_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
-              title = excluded.title,
-              description = excluded.description,
-              description_html = excluded.description_html,
-              pub_date = CASE WHEN excluded.pub_date > 0 THEN excluded.pub_date ELSE episodes.pub_date END,
-              duration_ms = CASE
-                WHEN episodes.duration_ms > 0 AND episodes.media_url = excluded.media_url AND episodes.media_type = excluded.media_type
-                  THEN episodes.duration_ms
-                ELSE excluded.duration_ms
-              END,
-              media_url = excluded.media_url,
-              media_type = excluded.media_type,
-              mime_type = excluded.mime_type,
-              file_size_bytes = excluded.file_size_bytes,
-              alternate_media_url = excluded.alternate_media_url,
-              alternate_media_type = excluded.alternate_media_type,
-              alternate_mime_type = excluded.alternate_mime_type,
-              content_links_json = excluded.content_links_json,
-              artwork_url = COALESCE(NULLIF(excluded.artwork_url, ''), episodes.artwork_url),
-              link = excluded.link,
-              season = excluded.season,
-              episode_number = excluded.episode_number,
-              episode_type = excluded.episode_type,
-              explicit = excluded.explicit,
-              download_status = CASE WHEN episodes.media_url = excluded.media_url AND episodes.media_type = excluded.media_type THEN episodes.download_status ELSE 'not_downloaded' END,
-              download_progress = CASE WHEN episodes.media_url = excluded.media_url AND episodes.media_type = excluded.media_type THEN episodes.download_progress ELSE 0 END,
-              downloaded_automatically = CASE WHEN episodes.media_url = excluded.media_url AND episodes.media_type = excluded.media_type THEN episodes.downloaded_automatically ELSE 0 END,
-              local_file_uri = CASE WHEN episodes.media_url = excluded.media_url AND episodes.media_type = excluded.media_type THEN episodes.local_file_uri ELSE NULL END,
-              downloaded_at = CASE WHEN episodes.media_url = excluded.media_url AND episodes.media_type = excluded.media_type THEN episodes.downloaded_at ELSE NULL END,
-              download_error = CASE WHEN episodes.media_url = excluded.media_url AND episodes.media_type = excluded.media_type THEN episodes.download_error ELSE NULL END,
-              chapters_url = excluded.chapters_url,
-              ${KEEP_CHAPTERS}
-              transcript_url = excluded.transcript_url,
-              transcript_type = excluded.transcript_type,
-              value_json = excluded.value_json`,
-            [
-              ep.id,
-              ep.podcastId,
-              ep.guid,
-              ep.title,
-              ep.description,
-              ep.descriptionHtml ?? null,
-              ep.pubDate,
-              ep.durationMs,
-              ep.positionMs,
-              ep.mediaUrl,
-              ep.mediaType,
-              ep.mimeType,
-              ep.fileSizeBytes,
-              ep.alternateMediaUrl ?? null,
-              ep.alternateMediaType ?? null,
-              ep.alternateMimeType ?? null,
-              ep.contentLinks && ep.contentLinks.length > 0
-                ? JSON.stringify(ep.contentLinks)
-                : null,
-              ep.artworkUrl ?? null,
-              ep.link ?? null,
-              ep.season ?? null,
-              ep.episodeNumber ?? null,
-              ep.episodeType ?? null,
-              ep.explicit ? 1 : 0,
-              ep.isPlayed ? 1 : 0,
-              ep.playedAt ?? null,
-              ep.isStarred ? 1 : 0,
-              ep.downloadStatus,
-              ep.downloadProgress,
-              ep.downloadedAutomatically ? 1 : 0,
-              ep.localFileUri ?? null,
-              ep.downloadedAt ?? null,
-              ep.downloadError ?? null,
-              ep.chaptersUrl ?? null,
-              chaptersJson,
-              ep.transcriptUrl ?? null,
-              ep.transcriptType ?? null,
-              valueJson,
-              JSON.stringify(ep.bookmarks),
-              ep.isArchived ? 1 : 0,
-              ep.updatedAt ?? 0,
-              ep.addedAt,
-            ]
-          );
-          if (keptDownload) {
-            await txn.runAsync(
-              `UPDATE episodes SET download_status = ?, download_progress = ?,
-                downloaded_automatically = ?, local_file_uri = ?, downloaded_at = ?,
-                download_error = ? WHERE id = ?`,
-              [
-                keptDownload.download_status,
-                keptDownload.download_progress,
-                keptDownload.downloaded_automatically,
-                keptDownload.local_file_uri,
-                keptDownload.downloaded_at,
-                keptDownload.download_error,
-                ep.id,
-              ]
-            );
-          }
-        }
-      });
+      await writeRefreshedEpisodes(db, episodes, keepIds, firstStoreOf);
     });
   },
 
@@ -1863,17 +1911,18 @@ export const PineDatabase = {
     });
   },
 
-  async saveSyncTombstones(tombstones: {
-    unsubscribedFeeds: Record<string, number>;
-    deletedPlaylists: Record<string, number>;
-    deletedBookmarks?: Record<string, number>;
-  }): Promise<void> {
+  async saveDeferredSubscriptions(shows: Podcast[]): Promise<void> {
     await runSerialized(async () => {
       const db = await getDb();
-      await db.runAsync(
-        'INSERT OR REPLACE INTO kv_store (key, value) VALUES (?, ?)',
-        ['sync_tombstones', JSON.stringify(tombstones)]
-      );
+      await db.runAsync('INSERT OR REPLACE INTO kv_store (key, value) VALUES (?, ?)',
+        ['deferred_subscriptions', JSON.stringify(shows)]);
+    });
+  },
+
+  async saveSyncTombstones(tombstones: SubscriptionTombstones): Promise<void> {
+    await runSerialized(async () => {
+      const db = await getDb();
+      await saveSyncTombstonesIn(db, tombstones);
     });
   },
 
@@ -1901,10 +1950,7 @@ export const PineDatabase = {
   async recordSubscriptionDelta(delta: PendingSubscriptionDelta): Promise<void> {
     await runSerialized(async () => {
       const db = await getDb();
-      await db.runAsync(
-        `INSERT OR REPLACE INTO subscription_deltas (feed_url, op, timestamp) VALUES (?, ?, ?)`,
-        [delta.feedUrl, delta.op, delta.timestamp]
-      );
+      await recordSubscriptionDeltaIn(db, delta);
     });
   },
 
@@ -2010,6 +2056,56 @@ export const PineDatabase = {
         'UPDATE podcasts SET feed_url = ?, etag = NULL, last_modified = NULL WHERE id = ?',
         [feedUrl, podcastId]
       );
+    });
+  },
+
+  /** A settings edit can land just after Add. Read the login and other settings
+   * from the serialized row, and never write the old feed metadata back. */
+  async patchPodcastSettings(id: string, patch: Partial<Podcast['settings']>, revision: number) {
+    await runSerialized(async () => {
+      const db = await getDb();
+      const row = await db.getFirstAsync<{ settings_json: string }>(
+        'SELECT settings_json FROM podcasts WHERE id = ?', [id]
+      );
+      if (!row) return;
+      const settings = { ...JSON.parse(row.settings_json), ...patch };
+      await db.runAsync('UPDATE podcasts SET settings_json = ?, updated_at = ? WHERE id = ?',
+        [JSON.stringify(settings), revision, id]);
+    });
+  },
+
+  /** First Add and promotion publish the same all-or-nothing subscription. */
+  async commitSubscription(params: {
+    promoting: boolean;
+    previousFeedUrl?: string;
+    podcast: Podcast;
+    episodes: Episode[];
+    delta: PendingSubscriptionDelta | null;
+    tombstones: SubscriptionTombstones;
+    playlistRevisions: ReadonlyMap<string, number>;
+  }): Promise<void> {
+    const { podcast, episodes, delta, tombstones, playlistRevisions } = params;
+    await runSerialized(async () => {
+      const db = await getDb();
+      await db.withExclusiveTransactionAsync(async txn => {
+        const changed = await txn.runAsync(
+          'UPDATE podcasts SET not_subscribed = 0, subscribed_at = ?, peer_subscribed_at = ?, awaiting_first_episodes = 0 WHERE id = ? AND feed_url = ? AND not_subscribed = 1',
+          [Math.round(podcast.subscribedAt), podcast.peerSubscribedAt ?? 0, podcast.id, params.previousFeedUrl ?? podcast.feedUrl]
+        );
+        // A failed cleanup may have left a matching hidden row on disk only.
+        // A real promotion must still find precisely the row it started with.
+        if (!changed.changes && (params.promoting ||
+            await txn.getFirstAsync('SELECT id FROM podcasts WHERE id = ?', [podcast.id]))) {
+          throw new Error('The saved show changed. Please try again.');
+        }
+        await upsertPodcastIn(txn, podcast);
+        await writeRefreshedEpisodes(txn, episodes, new Set(episodes.map(e => e.id)), undefined, true);
+        if (delta) await recordSubscriptionDeltaIn(txn, delta);
+        await saveSyncTombstonesIn(txn, tombstones);
+        for (const [id, revision] of playlistRevisions) {
+          await txn.runAsync('UPDATE playlists SET updated_at = MAX(updated_at, ?) WHERE id = ?', [revision, id]);
+        }
+      });
     });
   },
 

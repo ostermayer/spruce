@@ -475,6 +475,7 @@ describe('Add tab search helpers', () => {
   it('offline: shows already in the library first, then remembered rows', () => {
     const library = [
       libraryShow('lib', 'Space Talk'),
+      libraryShow('hidden', 'Space Preview', { notSubscribed: true }),
       libraryShow('media', 'Space Files', { isImportedMedia: true }),
     ];
     const remembered = [

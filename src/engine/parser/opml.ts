@@ -4,6 +4,7 @@
  * case-sensitive feed path/query tokens, and strips embedded credentials on export.
  */
 
+import { syncsAsSubscription } from '../library/hiddenShows';
 import { XMLParser } from 'fast-xml-parser';
 import { Podcast } from '../../models/types';
 import { escapeXml, normalizeFeedUrl } from '../utils/formatters';
@@ -104,7 +105,7 @@ export function exportOpml(
   title = 'Spruce Podcast Subscriptions'
 ): string {
   const realPodcasts = podcasts.filter(
-    (p) => !p.isImportedMedia && /^https?:\/\//i.test(p.feedUrl)
+    (p) => syncsAsSubscription(p) && /^https?:\/\//i.test(p.feedUrl)
   );
   const nowRfc822 = new Date().toUTCString();
 

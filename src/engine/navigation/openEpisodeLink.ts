@@ -5,6 +5,7 @@
  * Zero React Native / Expo imports so every edge case stays unit-testable in Node.
  */
 
+import { isSubscribedShow } from '../library/hiddenShows';
 import { Episode, Podcast } from '../../models/types';
 import { normalizeFeedUrl } from '../utils/formatters';
 import { isPublicHostname } from '../utils/publicHost';
@@ -75,12 +76,12 @@ export function parseOpenEpisodeUrl(rawUrl: string): OpenEpisodeLinkParams | nul
  * port or a saved login may differ. Another scheme or path, even a trailing slash, can be
  * another show with the same GUIDs, so the link then asks to subscribe instead.
  */
-export function findPodcastByFeedUrl<T extends Pick<Podcast, 'feedUrl'>>(
+export function findPodcastByFeedUrl<T extends Pick<Podcast, 'feedUrl' | 'notSubscribed'>>(
   podcasts: readonly T[],
   feedUrl: string
 ): T | undefined {
   const wanted = normalizeFeedUrl(feedUrl);
-  return podcasts.find((p) => normalizeFeedUrl(p.feedUrl) === wanted);
+  return podcasts.find((p) => isSubscribedShow(p) && normalizeFeedUrl(p.feedUrl) === wanted);
 }
 
 /**

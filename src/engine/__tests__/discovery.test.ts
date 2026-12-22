@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { DirectoryPodcast } from '../../models/types';
+import { DirectoryPodcast, Episode, Podcast } from '../../models/types';
+import { setPreviewHandoff, takePreviewHandoff } from '../discovery/previewHandoff';
+import { canLoadPreviewFeed, previewFeedUrl, resolvePreviewTarget, previewEpisodes, previewTarget, previewContent, hiddenFeedLookup, showRoute, previewHeader } from '../discovery/previewModel';
 import { mapITunesSearchItem } from '../discovery/appleDirectory';
 import {
   APPLE_CHART_PATIENCE_MS,
@@ -856,6 +858,8 @@ describe('X12 follow-up: "Added" matches a subscription by show, not only feed U
       pod_new: { itunesId: '22' },
     });
     assert.deepEqual(mergeDirectoryIdentities(undefined, session, { podcastIds: ids }), session);
+    assert.deepEqual(mergeDirectoryIdentities(saved, { pod_new: { alternateFeedUrls: ['https://example.org/rss'] } },
+      { podcastIds: ids }).pod_new, { itunesId: '2', alternateFeedUrls: ['https://example.org/rss'] });
   });
 });
 
@@ -1519,15 +1523,16 @@ describe('Battery audit: V4V directory lookup 30-day negative caching', () => {
 
 it('search results handle the first tap with the keyboard up and dismiss it on drag, preview or navigation', () => {
   const add = fs.readFileSync(path.resolve(__dirname, '../../../src/app/(tabs)/add.tsx'), 'utf8');
-  const preview = fs.readFileSync(path.resolve(__dirname, '../../../src/components/ShowPreviewSheet.tsx'), 'utf8');
   const lists = add.match(/<FlatList\b[^>]*?data=\{results\}[^>]*?>/g) ?? [];
   assert.equal(lists.length, 1, 'search and charts share the results list');
   assert.match(lists[0], /keyboardShouldPersistTaps="handled"/);
   assert.match(lists[0], /keyboardDismissMode="on-drag"/);
-  assert.match(add, /onPreview=\{\(\) => \{\s*Keyboard\.dismiss\(\);\s*setPreviewShow\(item\);\s*\}\}/);
-  assert.match(add, /if \(existingId\) \{\s*\/\/[^\n]*\n\s*Keyboard\.dismiss\(\);\s*setPreviewShow\(null\);\s*router\.push\(/);
+  assert.match(add, /onPreview=\{openPreview\}/);
+  assert.match(add, /onPress=\{\(\) => onPreview\(item\)\}/);
+  assert.match(add, /const openPreview = [^{]*\{\s*Keyboard\.dismiss\(\);/);
+  assert.match(add, /if \(target.kind === 'podcast'\) \{\s*Keyboard\.dismiss\(\);\s*router\.push\(/);
+  assert.match(add, /setPreviewHandoff\(item, target.feedUrl\);\s*router\.push\(previewRoute\(target.feedUrl\)\)/);
   assert.doesNotMatch(add, /navigatingShowIdRef/, 'GLM F2: lock only in-flight subscribe, never throttle re-opening an added show');
-  assert.match(preview, /if \(show !== null\) Keyboard\.dismiss\(\);/);
 });
 
 it('item 11 (Carbon F2): search uses a synchronous in-flight lock matching alternate feed URLs and strong show IDs', () => {
@@ -1566,6 +1571,135 @@ it('item 11 (Carbon F2): search uses a synchronous in-flight lock matching alter
   const add = fs.readFileSync(path.resolve(__dirname, '../../../src/app/(tabs)/add.tsx'), 'utf8');
   const lockPos = add.indexOf('inFlightDirectoryOpsRef.current.some((active) => directoryRowsMatchShow(active, item))');
   const setPos = add.indexOf('inFlightDirectoryOpsRef.current = [...inFlightDirectoryOpsRef.current, item]');
-  const awaitPos = add.indexOf('await ensureDirectoryIdentitiesLoaded()');
+  const awaitPos = add.indexOf('await ', add.indexOf('const handleSubscribeDirectory ='));
+  assert.ok(add.startsWith('await resolvePreviewTarget(item, usePineStore.getState)', awaitPos));
   assert.ok(lockPos > 0 && setPos > lockPos && awaitPos > setPos, 'synchronous lock is checked and acquired before first await');
+});
+
+describe('Show preview', () => {
+  const row: IdentifiedDirectoryPodcast = {
+    id: 'chart', feedUrl: 'https://example.org/rss', title: 'Radio', author: 'Host',
+    genres: ['Arts'], artworkUrl: 'https://example.org/image', itunesId: '12345',
+  };
+  const hidden = { ...row, id: 'local', feedUrl: 'https://other.org/rss', notSubscribed: true,
+    title: 'Saved', categories: ['Music'], description: 'Description' } as unknown as Podcast;
+  const first = { id: 'one', podcastId: hidden.id, pubDate: 2, chapters: [] } as unknown as Episode;
+  const second = { id: 'two', podcastId: hidden.id, pubDate: 0, addedAt: 3 } as Episode;
+  const saved = { ...first, positionMs: 1234, downloadStatus: 'downloaded' as const };
+  it('round trips signed URLs through both Router decoding passes', () => {
+    const feedUrl = 'https://example.org/a%2Fb?token=x%26y%23a%25~p';
+    const route = showRoute({ ...hidden, feedUrl });
+    assert.ok(typeof route !== 'string');
+    const query = new URLSearchParams(route.params).toString();
+    const local = decodeURIComponent(new URLSearchParams(query).get('feedUrl')!);
+    assert.equal(previewFeedUrl(local), feedUrl);
+  });
+
+  it('uses fresh enclosure URLs and stored listener state together', () => {
+    const ep = previewEpisodes([{ ...first, mediaUrl: 'new', chapters: [] }],
+      new Map([[first.id, { ...saved, mediaUrl: 'old', chapters: [] }]]))[0];
+    assert.equal(ep.mediaUrl, 'new');
+    assert.equal(ep.positionMs, saved.positionMs);
+  });
+
+  it('waits for directory identities before choosing a preview and uses current parse options', async () => {
+    let directoryIdentities = {};
+    const read = () => ({
+      podcasts: [hidden], directoryIdentities,
+      ensureDirectoryIdentitiesLoaded: async () => {
+        directoryIdentities = { local: { itunesId: row.itunesId } };
+        return true;
+      },
+    });
+    assert.deepEqual(await resolvePreviewTarget(row, read), { kind: 'preview', feedUrl: hidden.feedUrl });
+    const add = fs.readFileSync(path.join(process.cwd(), 'src/app/(tabs)/add.tsx'), 'utf8');
+    const preview = fs.readFileSync(path.join(process.cwd(), 'src/app/show/preview.tsx'), 'utf8');
+    assert.match(add, /const openPreview = [\s\S]*?await resolvePreviewTarget\(item, usePineStore.getState\)/);
+    assert.match(preview, /savedFeedParseOptions\(.*episodes\)/);
+  });
+
+  it('final preview – even a directory handoff requires a public host', () => {
+    assert.equal(canLoadPreviewFeed('https://machine.local/rss', true), false);
+    assert.equal(canLoadPreviewFeed('http://127.0.0.1/rss', true), false);
+  });
+
+  it('rejects external non-public feed addresses before loading previews', () => {
+    for (const feed of ['https://127.0.0.1/rss', 'http://example.org/rss', 'https://host.local/rss', 'bad']) {
+      assert.equal(canLoadPreviewFeed(feed, false), false);
+    }
+    assert.equal(canLoadPreviewFeed('https://example.org/rss', false), true);
+    assert.equal(canLoadPreviewFeed('http://example.org/rss', true), true);
+    const preview = fs.readFileSync(path.join(process.cwd(), 'src/app/show/preview.tsx'), 'utf8');
+    assert.match(preview, /if \(!canLoadPreviewFeed\(/);
+  });
+
+  it('named breakdowns skip hidden shows while storage totals include them', () => {
+    const stats = fs.readFileSync(path.join(process.cwd(), 'src/app/settings/stats.tsx'), 'utf8');
+    const storage = fs.readFileSync(path.join(process.cwd(), 'src/app/storage.tsx'), 'utf8');
+    assert.match(stats, /selectPodcastsById\(podcasts\)/);
+    assert.match(stats, /visibleListeningStats\(stats, episodes, allPodcasts\)/);
+    assert.match(storage, /totalBytes \+= sz;\s*if \(podcastsById\[ep.podcastId\]\?\.notSubscribed\) continue;/);
+  });
+
+  it('uses the subscription first, then the hidden feed identity, then the directory address', () => {
+    const match = hiddenFeedLookup([hidden], { local: { itunesId: row.itunesId } });
+    assert.deepEqual(previewTarget(row, buildSubscribedShowIndex([row]), match), { kind: 'podcast', id: row.id });
+    assert.deepEqual(previewTarget(row, buildSubscribedShowIndex([]), match), { kind: 'preview', feedUrl: hidden.feedUrl });
+    assert.deepEqual(previewTarget(row, buildSubscribedShowIndex([]), () => undefined), { kind: 'preview', feedUrl: row.feedUrl });
+  });
+
+  it('opens the preview from a saved episode until the show is added', () => {
+    assert.deepEqual(showRoute(hidden), { pathname: '/show/preview', params: { feedUrl: hidden.feedUrl } });
+    assert.equal(showRoute({ ...hidden, notSubscribed: false }), '/podcast/local');
+  });
+
+  it('sorts newest first, preferring saved progress and downloads', () => {
+    const episodes = previewEpisodes([first, second], new Map([[first.id, saved]]));
+    assert.equal(episodes[0], second);
+    assert.equal(episodes[1].positionMs, saved.positionMs);
+    assert.equal(episodes[1].downloadStatus, saved.downloadStatus);
+  });
+
+  it('keeps the saved header and only its episodes on failure, then replaces the list on success', () => {
+    const local = [saved, { ...second, podcastId: 'other' }];
+    const fallback = previewContent(undefined, hidden, local);
+    assert.equal(fallback?.podcast.title, 'Saved');
+    assert.deepEqual(fallback?.episodes, [saved]);
+    assert.equal(previewContent(undefined, undefined, local), undefined);
+    const live = { podcast: { ...hidden, title: 'Live' }, episodes: [first, second] };
+    assert.deepEqual(previewContent(live, hidden, local)?.episodes.map(e => e.id), [second.id, saved.id]);
+    assert.equal(previewContent(live, hidden, local)?.podcast.title, 'Live');
+  });
+
+  it('uses the saved header offline and keeps directory artwork if the live feed has none', () => {
+    assert.equal(previewHeader(row, undefined, false), row);
+    const offline = previewContent(undefined, hidden, [saved]);
+    assert.equal(previewHeader(row, offline, false)?.title, hidden.title);
+    assert.equal(previewHeader(row, offline, false)?.episodeCount, undefined);
+    const podcast = { ...hidden, artworkUrl: '' };
+    const live = previewContent({ podcast, episodes: [first, second] }, undefined, [], row);
+    assert.equal(live?.podcast.artworkUrl, row.artworkUrl);
+    assert.equal(previewHeader(row, live, true)?.episodeCount, 2);
+    assert.equal(podcast.artworkUrl, '');
+  });
+
+  it('hands a row over once by normalized URL and keeps the newest twenty', () => {
+    setPreviewHandoff(row);
+    assert.equal(takePreviewHandoff('https://EXAMPLE.ORG/rss'), row);
+    assert.equal(takePreviewHandoff(row.feedUrl), undefined);
+    const key = (i: number) => row.feedUrl + i;
+    for (let i = 0; i < 21; i++) setPreviewHandoff({ ...row, feedUrl: key(i) });
+    assert.equal(takePreviewHandoff(key(0)), undefined);
+    for (let i = 1; i < 21; i++) assert.equal(takePreviewHandoff(key(i))?.feedUrl, key(i));
+  });
+});
+
+it('a second result tap cannot stack another preview before Add regains focus', () => {
+  const add = fs.readFileSync(path.resolve(__dirname, '../../../src/app/(tabs)/add.tsx'), 'utf8');
+  const open = add.slice(add.indexOf('const openPreview ='), add.indexOf('const handleSubscribeManual'));
+  const lock = open.indexOf('if (openingPreview.current) return;');
+  const acquire = open.indexOf('openingPreview.current = true');
+  assert.ok(lock >= 0 && acquire > lock && acquire < open.indexOf('await resolvePreviewTarget'));
+  assert.match(add, /useFocusEffect[\s\S]*?openingPreview\.current = false/);
+  assert.match(open, /catch[\s\S]*openingPreview\.current = false/);
 });

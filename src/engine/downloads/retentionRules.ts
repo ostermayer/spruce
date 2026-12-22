@@ -6,6 +6,7 @@
  *   and the currently playing episode from automatic retention deletion!
  */
 
+import { syncsAsSubscription } from '../library/hiddenShows';
 import {
   AUDIO_MAX_SPEED,
   AUDIO_MIN_SPEED,
@@ -107,7 +108,7 @@ export function selectEpisodesForAutoDownload(
   newEpisodeIds?: Set<string>,
   options?: { isInitialSubscribe?: boolean }
 ): string[] {
-  if (podcast.isImportedMedia) return [];
+  if (!syncsAsSubscription(podcast)) return [];
   const rules = resolveEffectiveDownloadRules(podcast, globalSettings);
   if (rules.autoDownload === 'off') return [];
 
@@ -181,12 +182,13 @@ export function selectSmartPlaylistAutoDownloadIds(
   nowMs = Date.now()
 ): string[] {
   const selected = new Set<string>();
+  // Apply the same order and limit as the playlist screen before choosing downloads.
   for (const pl of playlists) {
     if (!pl.isSmart || !pl.rules?.autoDownloadMatching) continue;
     const matched = evaluatePlaylist(pl, allEpisodes, podcastsById, nowMs);
     for (const ep of matched) {
       const pod = podcastsById[ep.podcastId];
-      if (pod?.isImportedMedia) continue;
+      if (!pod || !syncsAsSubscription(pod)) continue;
       if (!ep.isPlayed && ep.downloadStatus === 'not_downloaded') {
         selected.add(ep.id);
       }

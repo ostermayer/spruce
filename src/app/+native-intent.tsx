@@ -39,6 +39,10 @@ export function redirectSystemPath({
       return initial ? '/' : null;
     }
 
+    // Directory previews are internal navigation. A system URL must never fetch a feed.
+    const route = decodeURIComponent(path.split(/[?#]/, 1)[0]).replace(/^(spruce|pine):/i, '');
+    if (/^\/+show\/preview\/?$/i.test(route)) return initial ? '/' : null;
+
     if (/^(spruce|pine):\/\//i.test(path)) {
       const parsed = new URL(path);
       if (CUSTOM_ACTION_HOSTS.has(parsed.hostname.toLowerCase())) {

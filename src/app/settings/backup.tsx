@@ -304,7 +304,7 @@ export default function CloudBackupScreen() {
                         Alert.alert(
                           'Backup Restored',
                           `Restored ${res.podcastsRestored} podcast(s), ${res.playlistsRestored} playlist(s), and ${res.episodeStatesApplied} episode state(s).` +
-                            skippedRestoreShowsNote(res.podcastsSkipped)
+                            skippedRestoreShowsNote(res.podcastsSkipped, res.podcastsDeferred)
                         );
                       } catch (err) {
                         Alert.alert(

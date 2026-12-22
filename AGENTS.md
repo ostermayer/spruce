@@ -70,8 +70,8 @@ All code written and systems developed across Spruce — app features, native mo
    - Model & effort: `-m gpt-6.3-astra -c model_reasoning_effort="xhigh"`
    - Enforce read-only full-repo access via `-s read-only -C "$REPO" --ephemeral -o "$SCRATCH/astra/answer.md"`, piping the review brief on stdin (`- < "$SCRATCH/brief/review-brief.md"`). Never pass `--add-dir` on read-only reviews (it grants write access).
 3. **DeepSeek V4.1 Flash via `pi-durable`** — open-source flash reviewer:
-   - Primary route: `--route deepinfra/deepseek-ai/DeepSeek-V4.1-Flash-1017`
-   - Optional fallback route: `--route fireworks/accounts/fireworks/models/deepseek-v4p1-flash-1017`
+   - Primary route: `--route deepinfra/deepseek-ai/DeepSeek-V4.1-Flash-1214`
+   - Optional fallback route: `--route fireworks/accounts/fireworks/models/deepseek-v4p1-flash-1214`
 4. **`zai-org/GLM-5.3-Flash` via DeepInfra via `pi-durable`** — open-source flash reviewer:
    - Route: `--route deepinfra/zai-org/GLM-5.3-Flash`
    - `durable/provider.mjs` matches model IDs strictly against `<agent-dir>/models.json` (no alias resolution). Until `zai-org/GLM-5.3-Flash` is registered directly in `~/.pi/agent/models.json`, pass `--agent-dir /Volumes/WT/scratch/spruce/<task>/agent` pointing to a scratch overlay that symlinks `~/.pi/agent/auth.json` and `~/.pi/agent/bin` and provides a `models.json` registering `zai-org/GLM-5.3-Flash` under `deepinfra` (reusing the provider's existing `baseUrl` and Keychain `apiKey` command reference — never copy raw API keys).
@@ -113,8 +113,8 @@ node ~/.pi/agent/durable/run.mjs \
   --prompt "$SCRATCH/brief/review-brief.md" \
   --out "$SCRATCH/deepseek/answer.json" \
   --session "$SCRATCH/deepseek/session" \
-  --route deepinfra/deepseek-ai/DeepSeek-V4.1-Flash-1017 \
-  --route fireworks/accounts/fireworks/models/deepseek-v4p1-flash-1017 \
+  --route deepinfra/deepseek-ai/DeepSeek-V4.1-Flash-1214 \
+  --route fireworks/accounts/fireworks/models/deepseek-v4p1-flash-1214 \
   --tools read,grep,find,ls \
   --root "$REPO" --root "$SCRATCH/brief" \
   --thinking high

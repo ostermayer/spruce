@@ -577,13 +577,12 @@ describe('Text Size reaches every text in the app', () => {
       'src/components/notes/BackfillPrompt.tsx',
       'src/components/DowncastUI.tsx',
       'src/components/BoostZapModal.tsx',
-      'src/components/ShowPreviewSheet.tsx',
     ]) {
       const src = read(file);
       assert.match(src, /style=\{StyleSheet\.absoluteFill\}\s*onPress=\{(handleClose|onClose)\}\s*\/>/, file);
       assert.doesNotMatch(src, /onPress=\{\(e\) => e\.stopPropagation\(\)\}\s*>\s*(\{\/\*[^]*?\*\/\}\s*)?<ScrollView/, file);
     }
-    const preview = read('src/components/ShowPreviewSheet.tsx');
+    const preview = read('src/components/ShowPreviewHeader.tsx');
     assert.match(preview.slice(preview.indexOf('function AddShowButton')), /<Text\s+chrome\s+style=\{\[/);
   });
 
