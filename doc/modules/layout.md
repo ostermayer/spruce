@@ -1,7 +1,7 @@
 # Module: layout (resizable windows, iPhone Duo)
 
 Files: `src/components/layoutMath.ts` (pure, compiled by `tsconfig.test.json`), `src/components/safeLayout.ts` (hooks), `swipeDragLimits` in `src/components/swipeMath.ts`, and for the now-playing bar `src/engine/navigation/miniPlayerPlacement.ts` (pure) and `src/components/DetailMiniPlayer.tsx`.
-Callers: every screen in `src/app/`, the tab bar, `MiniPlayerBar`, `DismissUndoHud`, the bottom sheets (`ActionSheetModal`, `ShowPreviewSheet`, `BoostZapModal`, the player's speed sheet, the Notes backfill dialog), the page-sheet modals (`NotesCreditsModal`, the podcast info sheet, the Notes capture picker) and `SwipeToDeleteRow`.
+Callers: every screen in `src/app/`, the tab bar, `MiniPlayerBar`, `DismissUndoHud`, the bottom sheets (`ActionSheetModal`, `BoostZapModal`, the player's speed sheet, the Notes backfill dialog), the page-sheet modals (`NotesCreditsModal`, the podcast info sheet, the Notes capture picker) and `SwipeToDeleteRow`.
 Decision records: [ADR-022](../decisions.md), [ADR-038](../decisions.md) (now-playing bar).
 
 ## Purpose
@@ -45,7 +45,7 @@ On current iPhones and iPads held upright the side insets are 0 and every iPhone
 | Settings screens, `podcast/[id]/settings`, `episode/[id]` | `useReadableContentStyle()` on the root `ScrollView` |
 | Notes tab, `note/[id]`, `settings/archive`, `settings/notes` | Side padding on the root `View`, `READABLE_COLUMN` on the scroll content |
 | Podcast info sheet | Side padding on the sheet, `READABLE_COLUMN` on its scroll content |
-| Show preview sheet | The sheet spans the window and is padded like the other bottom sheets; `READABLE_COLUMN` on the scrolling header and description only |
+| Show preview | A scrolling header and episode list share the readable column and horizontal safe padding. The detail wrapper supplies the mini player. |
 | Tab bar, `MiniPlayerBar` | Background spans the window; the tab row and the mini player's content row are padded |
 | `podcast/[id]`, `playlist/[id]` | The list pads its content container; the bottom toolbar's background spans the window and its buttons are padded (`horizontalSafePadding(insets, 20)`), like the tab bar |
 | Tab headers | `renderTabHeader` in `(tabs)/_layout.tsx`: Expo Router's `Header` without the launch-time `layout` (rule 5) |

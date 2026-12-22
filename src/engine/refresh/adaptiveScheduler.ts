@@ -9,6 +9,7 @@
  *    dead servers in background; manual pull-to-refresh always resets and refreshes all shows.
  */
 
+import { syncsAsSubscription } from '../library/hiddenShows';
 import { Episode, Podcast } from '../../models/types';
 import { priorityRank } from '../library/podcastPriority';
 
@@ -139,7 +140,7 @@ export function selectDuePodcasts(
 
   return podcasts
     .filter((p) => {
-      if (p.isImportedMedia) return false;
+      if (!syncsAsSubscription(p)) return false;
       const dueAt = p.nextRefreshAt ?? (p.lastRefreshedAt || 0) + baseMs;
       return dueAt <= nowMs;
     })

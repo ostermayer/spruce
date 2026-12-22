@@ -396,6 +396,8 @@ async function findAndPlayNote(
   // Anything the listener starts while a feed refresh runs wins over this note's play.
   const intent = tap?.intent ?? getPlayIntentMark();
   let { episode, podcast } = findLibraryEpisodeForNote(note);
+  // Hidden shows can resolve saved episodes, but a refresh cannot insert a missing one.
+  if (!episode && podcast?.notSubscribed) podcast = undefined;
 
   // If the show is subscribed but the episode isn't currently loaded, refresh feed once
   if (!episode && podcast && !podcast.isImportedMedia) {

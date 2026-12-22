@@ -1,3 +1,4 @@
+import { subscribedShows } from '../../engine/library/hiddenShows';
 import React, { useEffect, useMemo } from 'react';
 import {
   Linking,
@@ -42,7 +43,8 @@ const UNFINISHED_DOWNLOAD_STATUSES: ReadonlySet<DownloadStatus> = new Set([
 export default function MoreTabScreen() {
   const isFocused = useIsFocused();
   const episodes = useFocusGatedStore(isFocused, (s) => s.episodes);
-  const podcasts = useFocusGatedStore(isFocused, (s) => s.podcasts);
+  const allPodcasts = useFocusGatedStore(isFocused, (s) => s.podcasts);
+  const podcasts = useMemo(() => subscribedShows(allPodcasts), [allPodcasts]);
   const themePref = usePineStore((s) => s.settings.theme);
   const accentTint = usePineStore((s) => s.settings.accentTint);
   // Matches SettingsRow: while Text Size raises the text, the row's value sits under its title.

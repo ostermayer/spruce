@@ -950,7 +950,37 @@ Date: 2026-12-18. Owner request: "some people will want bigger menu text, vs cha
 
 **Consequences.** New screens must import `Text` from `ScaledText` (the test enforces it) and mark reading text with `TextArea`. A container that holds text uses `minHeight`, not `height`. Native-drawn text (alerts, back titles) does not follow Text Size. A global `Text.defaultProps` patch was rejected: React Native 0.88 function components ignore `defaultProps`, and a patch would scale icons too.
 
-## ADR-057: Focus-gated off-screen selectors and SQLite index migrations (v11 / notes v13)
+## ADR-054: Keep a hidden show for individual episodes saved from a preview
+
+Date: 2026-12-21. See the [show preview design](specs/2026-12-20-show-preview-design.md).
+
+**Context.** Playing and downloading need a local episode and its parent podcast. The listener can now do either before adding a show. Browsing must leave the library untouched.
+
+**Decision.** The preview parses a feed in memory. The first Play or Download saves one episode under its real show and sets `Podcast.notSubscribed`. This keeps the feed identity, artwork and episode ids used by playback, Downloads and a later Add. SQLite schema 11 defaults `podcasts.not_subscribed` to zero. Ordinary upserts set it only on insert. Only an explicit promotion through `subscribeToFeed` clears it and sets the new subscription time after a successful fetch. A late refresh cannot reverse the promotion.
+
+**Consequences.** Membership checks go through `isSubscribedShow` or `syncsAsSubscription`. Hidden episodes stay on this device. Local cleanup removes an unused show without a sync event. Enabled automatic Notes and Archive still apply and can use credits. Adding later keeps any surviving local progress and downloads.
+
+**Review update, 2026-12-21.** First Add or promotion commits membership, feed metadata, episode merges, sync records and affected playlist revisions in one SQLite transaction. It preserves playback settings and downloads. An offline cloud or JSON restore keeps the original subscription pending for Restore or Add without exporting hidden episode state. Remote removals apply only to unchanged memberships from the start of the exchange.
+
+Hidden episodes stay out of all CarPlay payloads, playlist results, Unplayed, the badge and named listening and storage breakdowns, including after a download. Retry and swipe Undo keep the local row alive. Preview actions check feed ownership, keep fresh enclosures and wait for the bounded listing check. Only the selected feed can supply payment recipients. A live preview replaces stale show recipients, including when the publisher removes them.
+
+Pear exchanges complete playlist records. A manual list or smart scope with hidden references waits until those references are removed or released by Add. This delays other local edits to that playlist, preventing a partial replacement from deleting a subscribed peer’s entries. Incoming edits retain local hidden references. Stats totals exclude hidden shows and include listening history for former subscriptions.
+
+**Final check, 2026-12-22.** Cloud and JSON backups keep deferred subscriptions, pending restore
+states and the playlist references that arrived with them. Add restores the subscription dates
+and honors the newer settings revision. A newer Pear deletion also applies to a withheld playlist.
+When the same peer supplies the subscription, its winning playlist edit can remove that member.
+
+The preview is an internal route. Directory requests omit cookies and require public hosts at
+each hop. If a saved address fails, a matching directory result can supply its new address.
+Only a successful Add commits that move, preserving the local show id and file sizes.
+
+Preview playback writes no listening stats. Queue history cannot keep a completed stream alive.
+An unfinished current episode, inline playback, explicit placements, Undo and pending actions
+remain protected. Releasing the last use removes the show, saves the queue and lets Pear
+publish any playlists that were waiting.
+
+## ADR-057: Focus-gated off-screen selectors and SQLite index migrations (v12 / notes v13)
 
 Date: 2026-12-21. Performance quick wins pass (`fix/perf-quick-wins`; ADR-056 is used by the parallel caching work).
 
@@ -959,9 +989,9 @@ Date: 2026-12-21. Performance quick wins pass (`fix/perf-quick-wins`; ADR-056 is
 **Decision.**
 - **Focus-gated Zustand selectors (`activeGatedSelector.ts`, `focusGatedStore.ts`).** Heavy list and detail screens (`playlists`, `podcasts`, `downloads`, `more`, `notes/*`, `podcast/[id]`, `playlist/[id]`, `storage`) read library/notes slices through `useFocusGatedStore` / `useFocusGatedNotesStore` (built on `createActiveGatedSelector`, matching `MiniPlayerBar`). Unfocused screens freeze on their last rendered snapshot and snap cleanly to live state when focus returns, leaving mini player visibility, CarPlay, lock-screen controls, Android back, deep links, and screen effect lifecycles untouched. `PlaylistsTabScreen` also skips its initial all-playlists evaluation while cold-launch routing (`launchRoute.ts`) is pending.
 - **Navigator-level `<Activity>` (`activityEnabled`) evaluated and deferred.** Enabling `activityEnabled` on `<Tabs>` and root `<Stack>` was tested in the same pass and reverted after two adversarial review rounds showed that React `<Activity>` cleans up and re-runs effects on every hide/reactivate cycle while preserving component state/refs, creating recurring lifecycle regressions across tabs and covered stack screens (R1: Astra F9, F10, F11, F13, GLM F1; R2: Astra F2, F3, F5, F6, F7, F11, GLM F1, F2). Tracked in `doc/roadmap.md` under Performance: bigger changes.
-- **SQLite index migrations (`database.ts` `SCHEMA_VERSION = 11`, `notesSchema.ts` `NOTES_SCHEMA_VERSION = 13`).**
-  - Library DB v11 drops and rebuilds `idx_episodes_podcast_pub` as `(podcast_id, pub_date DESC, added_at DESC)` (matching `ColdRefreshDatabase.episodes`) and adds `idx_episodes_pub_added ON episodes(pub_date DESC, added_at DESC)` (matching `loadAll`), `idx_pending_episode_states_feed_url ON pending_episode_states(feed_url)`, `idx_sync_actions_synced_ts ON sync_actions(synced, timestamp ASC)`, and `idx_diagnostic_logs_ts ON diagnostic_logs(timestamp DESC)`.
+- **SQLite index migrations (`database.ts` `SCHEMA_VERSION = 12`, `notesSchema.ts` `NOTES_SCHEMA_VERSION = 13`).**
+  - Library DB v12 (on top of ADR-054's v11 `podcasts.not_subscribed`) drops and rebuilds `idx_episodes_podcast_pub` as `(podcast_id, pub_date DESC, added_at DESC)` (matching `ColdRefreshDatabase.episodes`) and adds `idx_episodes_pub_added ON episodes(pub_date DESC, added_at DESC)` (matching `loadAll`), `idx_pending_episode_states_feed_url ON pending_episode_states(feed_url)`, `idx_sync_actions_synced_ts ON sync_actions(synced, timestamp ASC)`, and `idx_diagnostic_logs_ts ON diagnostic_logs(timestamp DESC)`.
   - Notes DB v13 drops and rebuilds `idx_episode_notes_listened` as `(listened_at DESC, published_at DESC, created_at DESC)` (matching `selectAllNotes`) and adds `idx_episode_notes_episode_id ON episode_notes(episode_id)` so `selectNote`'s `OR` clause uses SQLite `MULTI-INDEX OR` lookup instead of scanning full transcript/markdown rows.
   - Widened indexes always execute `DROP INDEX IF EXISTS` before `CREATE INDEX IF NOT EXISTS` so existing installs actually rebuild the index; all steps are idempotent.
 
-**Consequences.** Focus-gated selectors keep unfocused tabs and covered detail screens from recomputing store-driven lists without altering React effect unmount semantics. One-time migration on existing large libraries takes a brief fraction of a second on first open to build the new B-tree indexes, then eliminates temp B-tree sorts and full-table scans on every subsequent launch, cold refresh, and note lookup. `ColdRefreshDatabase.ready()` matches `SCHEMA_VERSION = 11` and defers background checks cleanly until the UI opens and migrates once.
+**Consequences.** Focus-gated selectors keep unfocused tabs and covered detail screens from recomputing store-driven lists without altering React effect unmount semantics. One-time migration on existing large libraries takes a brief fraction of a second on first open to build the new B-tree indexes, then eliminates temp B-tree sorts and full-table scans on every subsequent launch, cold refresh, and note lookup. `ColdRefreshDatabase.ready()` matches `SCHEMA_VERSION = 12` and defers background checks cleanly until the UI opens and migrates once.

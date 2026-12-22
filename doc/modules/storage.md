@@ -10,7 +10,7 @@ Persist the podcast library in SQLite, keep secrets in the OS keychain, and writ
 
 ## `PineDatabase` (`database.ts`)
 
-`expo-sqlite` database `pine_podcasts.db`, `SCHEMA_VERSION = 11`, WAL mode, foreign keys on.
+`expo-sqlite` database `pine_podcasts.db`, `SCHEMA_VERSION = 12`, WAL mode, foreign keys on.
 
 Tables: `podcasts`, `episodes` (FK to `podcasts` with `ON DELETE CASCADE`), `playlists`, `kv_store`, `sync_actions`, `subscription_deltas`, `listening_stats`, `diagnostic_logs`, `pending_episode_states` (v5).
 `kv_store` keys: `global_settings`, `playback_session` (`lastEpisodeId`, `lastQueueIds`, `lastPlaylistId`, `queueEdits`), `sync_tombstones`, `gpodder_pending_adds` (`{ identity, urls, anchors }`; older builds wrote only `identity` and `urls`).
@@ -18,7 +18,8 @@ Tables: `podcasts`, `episodes` (FK to `podcasts` with `ON DELETE CASCADE`), `pla
 | Method | Purpose |
 |---|---|
 | `loadAll()` | Reads everything for `initialize()`: podcasts, episodes, playlists, settings, stats, sync actions, subscription deltas, tombstones, logs, last session. Seeds built-in playlists. |
-| `upsertPodcast(podcast)` | `INSERT ... ON CONFLICT(id) DO UPDATE`. It never uses `INSERT OR REPLACE`, because a replace deletes the row and cascades to its episodes. `subscribed_at`, `peer_subscribed_at` and `awaiting_first_episodes` are written only with a new row. |
+| `upsertPodcast(podcast)` | `INSERT ... ON CONFLICT(id) DO UPDATE`. It never uses `INSERT OR REPLACE`, because a replace deletes the row and cascades to its episodes. `not_subscribed`, `subscribed_at`, `peer_subscribed_at` and `awaiting_first_episodes` are written only with a new row. |
+| `patchPodcastSubscribed(id, subscribedAt)` | After Add fetches a hidden show, clear `not_subscribed` and set the subscription time. Existing shows default to subscribed in schema 11. |
 | `deletePodcast(id)`, `deleteEpisode(id)` | Deletes. Deleting a podcast cascades to its episodes. |
 | `upsertEpisode`, `upsertEpisodesBatch`, `upsertRefreshedEpisodesBatch` | Episode writes. The refresh batch is used by `refreshPodcast`. With `{ firstStoreOf: podcastId }` both batches clear that show's `awaiting_first_episodes` in the same transaction, also with no episodes: the fetch succeeded. |
 | `updateEpisodePlaybackPosition`, `updateEpisodeStarred`, `updateEpisodeBookmarks`, `updateEpisodeChapters`, `updateEpisodeDownloadState`, `clearDownloadsBatch` | Narrow updates, so frequent writes do not rewrite whole rows. |
@@ -36,10 +37,11 @@ Internals:
 
 - `runSerialized(fn)` chains every write on one promise (`writeChain`), so concurrent refreshes and position ticks never interleave transactions.
 - `getDb()` opens the database once, runs `runMigrations`, and calls `excludePodcastDatabaseFromICloudBackup()` from `modules/pine-system-volume`. A failed open is not cached, so the next call retries.
-- `runMigrations` reads `PRAGMA user_version`. Version 0 creates schema v4 directly, then runs v5 through v11. Older versions add columns with `ALTER TABLE` (v2: refresh scheduling and sync columns, v3: artwork time and alternate enclosure, v4: `value_json`). Duplicate-column errors are ignored.
+- `runMigrations` reads `PRAGMA user_version`. Version 0 creates schema v4 directly, then runs v5 through v12. Older versions add columns with `ALTER TABLE` (v2: refresh scheduling and sync columns, v3: artwork time and alternate enclosure, v4: `value_json`). Duplicate-column errors are ignored.
 - v5 (`migrateToSyncRevisions`): revision 0 now means "never edited by the user". Older builds stamped the insert time as the sync revision, so a fresh device's untouched rows beat real edits from peers. The migration sets `updated_at = 0` on untouched episodes (no play, position, star or bookmark, revision within the insert window), on podcasts whose revision equals `subscribed_at`, and on unedited built-in playlists. It also creates `pending_episode_states`. The "Newest only" rule reads `updatedAt > 0` as a listener touch (see [library.md](library.md)).
 - v6: `episodes.listener_touched_at INTEGER NOT NULL DEFAULT 0`, a local-only touch (queuing or starting playback) kept apart from the sync revision. v7: `podcasts.peer_subscribed_at INTEGER NOT NULL DEFAULT 0`, a membership time later than `subscribed_at` (the backlog line): a Pear peer's re-subscribe, or the subscribe time of a gPodder add whose backlog starts earlier; and `podcasts.awaiting_first_episodes INTEGER NOT NULL DEFAULT 0`, set on a row saved without its episodes (local only). v8: `episodes.content_links_json`. v10: `episodes.chapters_source_json` (embedded audio chapter provenance). All are added with `tryAlter`, so a step cut short before its `user_version` write runs again cleanly; existing rows read 0/null. No episode upsert lists `listener_touched_at`, so a new episode row starts at 0. `upsertPodcast` sets `peer_subscribed_at` only in its insert, so `ON CONFLICT DO UPDATE` never moves it. See ADR-040.
-- v11 (ADR-057): drops and widens `idx_episodes_podcast_pub` to `(podcast_id, pub_date DESC, added_at DESC)` and adds `idx_episodes_pub_added ON episodes(pub_date DESC, added_at DESC)`, `idx_pending_episode_states_feed_url ON pending_episode_states(feed_url)`, `idx_sync_actions_synced_ts ON sync_actions(synced, timestamp ASC)`, and `idx_diagnostic_logs_ts ON diagnostic_logs(timestamp DESC)`. `mapEpisodeRow` fast-paths `'[]'` for `chapters_json` and `bookmarks_json` using shared frozen empty arrays to skip ~80,000 `JSON.parse('[]')` calls on cold start.
+- v11 (ADR-054): `podcasts.not_subscribed INTEGER NOT NULL DEFAULT 0` for local-only shows saved from a preview before Add.
+- v12 (ADR-057): drops and widens `idx_episodes_podcast_pub` to `(podcast_id, pub_date DESC, added_at DESC)` and adds `idx_episodes_pub_added ON episodes(pub_date DESC, added_at DESC)`, `idx_pending_episode_states_feed_url ON pending_episode_states(feed_url)`, `idx_sync_actions_synced_ts ON sync_actions(synced, timestamp ASC)`, and `idx_diagnostic_logs_ts ON diagnostic_logs(timestamp DESC)`. `mapEpisodeRow` fast-paths `'[]'` for `chapters_json` and `bookmarks_json` using shared frozen empty arrays to skip ~80,000 `JSON.parse('[]')` calls on cold start.
 
 ## `SecureSecrets` (`secureSecrets.ts`)
 

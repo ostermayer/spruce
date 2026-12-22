@@ -102,6 +102,7 @@ export default function OfflineStorageScreen() {
     for (const ep of downloadedEpisodes) {
       const sz = ep.fileSizeBytes || 0;
       totalBytes += sz;
+      if (podcastsById[ep.podcastId]?.notSubscribed) continue;
       const cur = map.get(ep.podcastId) ?? { count: 0, bytes: 0, deletable: 0, starredKept: 0 };
       cur.count++;
       cur.bytes += sz;

@@ -86,6 +86,7 @@ import {
 } from '../playback/voiceBoost';
 import {
   buildCarPlayLibrarySnapshot,
+  buildCarPlayNowPlayingPayload,
   formatCarPlayEpisodeSubtitle,
   getNextCarPlaySpeed,
 } from '../carplay/carplayModel';
@@ -4253,5 +4254,77 @@ describe('Perf quick wins R1: fractional maxEpisodes truncation (F16)', () => {
       countPlaylistMatches({ isSmart: true, rules, episodes, podcastsById: { [pod.id]: pod }, nowMs: nextExpiry! }),
       1
     );
+  });
+});
+
+describe('Hidden show exclusions', () => {
+  const normal = makePodcast({ settings: { ...DEFAULT_PODCAST_SETTINGS, autoDownload: 'latest_1' } });
+  const hidden = { ...normal, id: 'hidden', feedUrl: 'https://hidden.example/rss', notSubscribed: true };
+  const shows = [normal, hidden];
+  const eps = shows.map(p => makeEpisode({ id: p.id, podcastId: p.id, positionMs: 1 }));
+  it('schedules subscriptions only', () => {
+    assert.deepEqual(selectDuePodcasts(shows, 60), [normal]);
+  });
+  it('exports only subscribed outlines', () => {
+    assert.deepEqual(parseOpml(exportOpml(shows)).map(p => p.title), [normal.title]);
+  });
+  it('disables new episode downloads for hidden shows even when touched', () => {
+    assert.deepEqual(shows.flatMap((p, i) => selectEpisodesForAutoDownload(p, [eps[i]], DEFAULT_GLOBAL_SETTINGS)), [normal.id]);
+  });
+  it('excludes hidden episodes from smart downloads before the playlist limit', () => {
+    const pl: Playlist = {
+      id: 'auto', name: 'All', icon: 'list', isSmart: true, sortOrder: 'newest_first', continuousPlay: true,
+      rules: { ...DEFAULT_SMART_RULES, maxEpisodes: 1, autoDownloadMatching: true },
+      manualEpisodeIds: [], displayOrder: 0, createdAt: 1, updatedAt: 1,
+    };
+    const rows = [eps[0], { ...eps[1], pubDate: eps[0].pubDate + 1 }];
+    assert.deepEqual(selectSmartPlaylistAutoDownloadIds([pl], rows, { [normal.id]: normal, hidden }), [normal.id]);
+  });
+  it('a visible import occupying the smart playlist limit does not admit an extra download', () => {
+    const pl: Playlist = {
+      id: 'auto', name: 'All', icon: 'list', isSmart: true, sortOrder: 'newest_first', continuousPlay: true,
+      rules: { ...DEFAULT_SMART_RULES, playStatus: 'any', maxEpisodes: 1, autoDownloadMatching: true },
+      manualEpisodeIds: [], displayOrder: 0, createdAt: 1, updatedAt: 1,
+    };
+    const imported = { ...normal, id: 'import', isImportedMedia: true };
+    const rows = [eps[0], { ...eps[0], id: 'import', podcastId: 'import', pubDate: eps[0].pubDate + 1 }];
+    const pods = { [normal.id]: normal, import: imported };
+    assert.equal(evaluatePlaylist(pl, rows, pods)[0].id, 'import');
+    assert.deepEqual(selectSmartPlaylistAutoDownloadIds([pl], rows, pods), []);
+  });
+  it('omits hidden rows before manual and smart playlist sorting and limits', () => {
+    const pl: Playlist = {
+      id: 'list', name: 'List', icon: 'list', isSmart: false, sortOrder: 'manual', continuousPlay: true,
+      rules: { ...DEFAULT_SMART_RULES, maxEpisodes: 1 }, manualEpisodeIds: ['hidden', normal.id],
+      displayOrder: 0, createdAt: 1, updatedAt: 1,
+    };
+    const pods = { hidden, [normal.id]: normal };
+    assert.deepEqual(evaluatePlaylist(pl, eps, pods), [eps[0]]);
+    assert.equal(countPlaylistMatches({ isSmart: false, manualEpisodeIds: pl.manualEpisodeIds, episodes: eps, podcastsById: pods }), 1);
+    assert.equal(evaluatePlaylistSummary(pl, eps, pods).count, 1);
+    const smartPl: Playlist = { ...pl, isSmart: true, sortOrder: 'newest_first' };
+    const smartRows = [{ ...eps[1], pubDate: eps[0].pubDate + 1 }, eps[0]];
+    assert.deepEqual(evaluatePlaylist(smartPl, smartRows, pods), [eps[0]]);
+    assert.equal(countPlaylistMatches({ isSmart: true, rules: smartPl.rules, episodes: smartRows, podcastsById: pods }), 1);
+    assert.equal(evaluatePlaylistSummary({ ...smartPl, rules: { ...DEFAULT_SMART_RULES } }, smartRows, pods).count, 1);
+  });
+  it('omits hidden CarPlay shows, queued and downloaded episodes', () => {
+    const snap = buildCarPlayLibrarySnapshot({
+      podcasts: shows, episodes: eps.map(e => ({ ...e, downloadStatus: 'downloaded' })), playlists: [],
+      settings: DEFAULT_GLOBAL_SETTINGS, playback: { currentEpisodeId: normal.id, queueEpisodeIds: ['hidden'],
+        isPlaying: true, positionMs: 1, durationMs: 100, playbackSpeed: 1 },
+    });
+    assert.deepEqual(snap.podcasts.map(p => p.id), [normal.id]);
+    assert.ok(!JSON.stringify(snap).includes('hidden'));
+  });
+  it('hides the current episode even in standalone CarPlay updates', () => {
+    const now = buildCarPlayNowPlayingPayload({
+      episodes: eps, podcastsById: { hidden, [normal.id]: normal },
+      playback: { currentEpisodeId: 'hidden', queueEpisodeIds: ['hidden', normal.id],
+        isPlaying: true, positionMs: 1, durationMs: 100, playbackSpeed: 1 },
+    });
+    assert.equal(now.episodeId, null);
+    assert.equal(now.isPlaying, false);
+    assert.deepEqual(now.upNextEpisodeIds, [normal.id]);
   });
 });

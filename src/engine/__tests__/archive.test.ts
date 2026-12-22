@@ -156,6 +156,12 @@ describe('Archive: shows grouped from archived episodes', () => {
     assert.equal(show.episodes.length, 2);
   });
 
+  it('uses hidden show artwork without treating it as subscribed', () => {
+    const [show] = groupArchiveShows([item({ feedUrl: hardFork.feedUrl })], [{ ...hardFork, notSubscribed: true }]);
+    assert.equal(show.podcastId, undefined);
+    assert.equal(show.artworkUrl, hardFork.artworkUrl);
+  });
+
   it('never guesses between two library shows with the same title', () => {
     const twin = podcast('hf2', 'Hard Fork');
     const [show] = groupArchiveShows([item()], [hardFork, twin]);

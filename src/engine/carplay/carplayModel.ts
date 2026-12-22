@@ -5,6 +5,7 @@
  * Matches `modules/spruce-carplay/ios/SpruceCarPlayManager.swift` Codable structs 1:1.
  */
 
+import { subscribedShows } from '../library/hiddenShows';
 import {
   Episode,
   GlobalSettings,
@@ -216,11 +217,14 @@ export function buildCarPlayNowPlayingPayload(params: {
   playback: CarPlayPlaybackInput;
 }): CarPlayNowPlayingPayload {
   const { episodes, podcastsById, playback } = params;
-  const episodesById = getEpisodesByIdMap(episodes);
+  const rawEpisodesById = getEpisodesByIdMap(episodes);
+  const isVisibleEpisode = (ep: Episode | undefined): ep is Episode =>
+    Boolean(ep && !podcastsById[ep.podcastId]?.notSubscribed);
 
-  const currentEp = playback.currentEpisodeId
-    ? episodesById.get(playback.currentEpisodeId)
+  const currentEpRaw = playback.currentEpisodeId
+    ? rawEpisodesById.get(playback.currentEpisodeId)
     : undefined;
+  const currentEp = isVisibleEpisode(currentEpRaw) ? currentEpRaw : undefined;
   const currentPod = currentEp ? podcastsById[currentEp.podcastId] : undefined;
 
   const chapters: CarPlayChapterPayload[] = currentEp
@@ -238,7 +242,7 @@ export function buildCarPlayNowPlayingPayload(params: {
     : [];
 
   const upNextEpisodeIds = upcomingQueueIds(playback)
-    .filter((id) => episodesById.has(id))
+    .filter((id) => isVisibleEpisode(rawEpisodesById.get(id)))
     .slice(0, MAX_CARPLAY_UP_NEXT);
 
   return {
@@ -266,8 +270,12 @@ export function buildCarPlayLibrarySnapshot(params: {
   playback: CarPlayPlaybackInput;
   settings: GlobalSettings;
 }): CarPlayLibrarySnapshot {
-  const { podcasts, episodes, playlists, playback, settings } = params;
+  const { podcasts, playlists, playback, settings } = params;
   const podcastsById = buildPodcastsMap(podcasts);
+  const hasHiddenPodcast = podcasts.some((pod) => pod.notSubscribed);
+  const episodes = hasHiddenPodcast
+    ? params.episodes.filter((ep) => !podcastsById[ep.podcastId]?.notSubscribed)
+    : params.episodes;
   const episodesById = getEpisodesByIdMap(episodes);
   // "Newest only": a new subscription's older episodes are not unplayed, as on the phone.
   const backlog = getBacklogIndex(podcastsById, episodes);
@@ -341,7 +349,7 @@ export function buildCarPlayLibrarySnapshot(params: {
     else episodesByPodcast.set(ep.podcastId, [ep]);
   }
 
-  const orderedPodcasts = [...podcasts]
+  const orderedPodcasts = subscribedShows(podcasts)
     .sort((a, b) => a.title.localeCompare(b.title))
     .slice(0, MAX_CARPLAY_PODCASTS);
 

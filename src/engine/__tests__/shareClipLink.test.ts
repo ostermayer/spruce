@@ -759,3 +759,8 @@ describe('open-episode links round 2', () => {
     assert.match(storeSrc, /loadedGen = rawStatus\.generation;\s*takeStartCorrection\(rawStatus\.generation\);/);
   });
 });
+
+it('a shared link still asks to add a hidden show', () => {
+  const p = { id: 'h', feedUrl: 'https://example.org/podcast', notSubscribed: true };
+  assert.equal(findPodcastByFeedUrl([p], p.feedUrl), undefined);
+});

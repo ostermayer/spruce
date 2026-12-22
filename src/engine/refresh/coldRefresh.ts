@@ -1,3 +1,4 @@
+import { syncsAsSubscription } from '../library/hiddenShows';
 import * as Network from 'expo-network';
 import type { Episode, Podcast } from '../../models/types';
 import { libraryEpisodeKey, ownsAudioOnlyCopy, restoredCopyArchiveKey } from '../notes/archiveIdentity';
@@ -79,7 +80,7 @@ function snapshot(p: Podcast): string {
 }
 
 function eligible(p: Podcast): boolean {
-  return !p.isImportedMedia && !p.awaitingFirstEpisodes && p.settings.notificationsEnabled === true;
+  return syncsAsSubscription(p) && !p.awaitingFirstEpisodes && p.settings.notificationsEnabled === true;
 }
 
 async function currentSubscription(show: Podcast, interval: number): Promise<Podcast | undefined> {

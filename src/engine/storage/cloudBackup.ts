@@ -97,6 +97,7 @@ export async function writeCloudBackupSnapshot(params: {
   episodes: Episode[];
   playlists: Playlist[];
   pendingEpisodeStates?: CloudBackupEpisodeState[];
+  deferredSubscriptions?: Podcast[];
   notesCreditKey?: string | null;
   nowMs?: number;
 }): Promise<{ backedUpAt: number; sizeBytes: number; written: boolean }> {

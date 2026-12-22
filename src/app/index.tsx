@@ -1,3 +1,4 @@
+import { hasVisibleLibraryContent } from '../engine/library/hiddenShows';
 import React, { useEffect } from 'react';
 import { View } from 'react-native';
 import { router } from 'expo-router';
@@ -29,7 +30,7 @@ export default function Index() {
         playlists: s.playlists,
         playback: s.playback,
         episodes: s.episodes,
-        hasLibraryContent: s.podcasts.length > 0 || s.episodes.length > 0,
+        hasLibraryContent: hasVisibleLibraryContent(s.podcasts, s.episodes),
       });
       router.replace(launch.baseTab);
     }, 350);

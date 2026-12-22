@@ -1,3 +1,4 @@
+import { subscribedShows } from '../../engine/library/hiddenShows';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
@@ -124,7 +125,8 @@ export default function PlaylistEditorScreen() {
   const existing = usePineStore((s) =>
     existingId ? s.playlists.find((p) => p.id === existingId) : undefined
   );
-  const podcasts = usePineStore((s) => s.podcasts);
+  const allPodcasts = usePineStore((s) => s.podcasts);
+  const podcasts = useMemo(() => subscribedShows(allPodcasts), [allPodcasts]);
   const episodes = usePineStore((s) => s.episodes);
   const settings = usePineStore((s) => s.settings);
   const createPlaylist = usePineStore((s) => s.createPlaylist);
@@ -152,7 +154,7 @@ export default function PlaylistEditorScreen() {
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
 
-  const podcastsById = useMemo(() => selectPodcastsById(podcasts), [podcasts]);
+  const podcastsById = useMemo(() => selectPodcastsById(allPodcasts), [allPodcasts]);
   const selectedPodcastIdSet = useMemo(() => new Set(rules.podcastIds), [rules.podcastIds]);
   const manualEpisodeIds = existing?.manualEpisodeIds;
   const [ageClockMs, setAgeClockMs] = useState(() => Date.now());
