@@ -427,3 +427,53 @@ describe('patch-expo-jsi-swift62 (NAT-20)', () => {
     assert.match(result.stderr, /is missing/);
   });
 });
+
+describe('Alternate app icons postinstall', () => {
+  it('enables first, verifies a unique alias and confines UIKit to the main actor on repeat installs', (t) => {
+    const root = scratchDir();
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const pkg = path.join(SCRIPTS_DIR, '../node_modules/expo-alternate-app-icons');
+    const badge = 'android/src/main/java/expo/modules/notifications/badge/BadgeHelper.kt';
+    const notifications = path.join(root, 'notifications');
+    const helper = path.join(notifications, badge);
+    fs.mkdirSync(path.dirname(helper), { recursive: true });
+    fs.copyFileSync(path.join(pkg, '../expo-notifications', badge), helper);
+    const kt = 'android/src/main/java/expo/modules/alternateappicons/ExpoAlternateAppIconsModule.kt';
+    const swift = 'ios/ExpoAlternateAppIconsModule.swift';
+    for (const file of [kt, swift, 'package.json']) {
+      fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+      fs.copyFileSync(path.join(pkg, file), path.join(root, file));
+    }
+    const patch = () => spawnSync(process.execPath, [
+      path.join(SCRIPTS_DIR, 'patch-expo-alternate-app-icons.js'), root, notifications,
+    ], { encoding: 'utf8' });
+    const read = file => fs.readFileSync(path.join(root, file), 'utf8');
+    const result = patch();
+    assert.equal(result.status, 0, result.stderr);
+    const android = read(kt);
+    const ios = read(swift);
+    assert.match(android, /SDK_INT >= 33[\s\S]*pm\.setComponentEnabledSettings\(/);
+    assert.match(android, /filter.*enabled !=.*target/);
+    assert.match(android, /sortedBy.*target[\s\S]*asReversed\(\)[\s\S]*\.previous/);
+    assert.match(android, /single \{ it\.enabled \}/);
+    const badgeSource = fs.readFileSync(helper, 'utf8');
+    assert.match(badgeSource, /CATEGORY_LAUNCHER[\s\S]*executeBadge\(context, component, badgeCount\)/);
+    assert.match(badgeSource, /Build\.MANUFACTURER\.uppercase\(java\.util\.Locale\.ROOT\)/);
+    // Simulate a checkout already patched by the preceding Spruce release.
+    fs.writeFileSync(helper, badgeSource.replace('uppercase(java.util.Locale.ROOT)', 'uppercase()'));
+    assert.equal(patch().status, 0);
+    assert.equal(fs.readFileSync(helper, 'utf8'), badgeSource);
+    assert.doesNotMatch(badgeSource, /ShortcutBadger\.applyCount|cancelAll\(/);
+    assert.doesNotMatch(android, /printStackTrace|\?: return/);
+    assert.match(ios, /onMain \{ UIApplication\.shared\.supportsAlternateIcons \}/);
+    assert.match(ios, /onMain \{ UIApplication\.shared\.alternateIconName \}/);
+    assert.match(ios, /Thread\.isMainThread[\s\S]*MainActor\.assumeIsolated[\s\S]*DispatchQueue\.main\.sync/);
+    assert.match(ios, /Task \{ @MainActor in[\s\S]*UIApplication.shared.setAlternateIconName/);
+    assert.equal(patch().status, 0);
+    assert.equal(read(kt), android);
+    assert.equal(read(swift), ios);
+    assert.equal(fs.readFileSync(helper, 'utf8'), badgeSource);
+    fs.writeFileSync(path.join(root, kt), android.replace('setComponentEnabledSettings', 'changed'));
+    assert.notEqual(patch().status, 0, 'unexpected upstream drift must fail loudly');
+  });
+});

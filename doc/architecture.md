@@ -1,6 +1,6 @@
 # Architecture
 
-Spruce is an Expo SDK 58 / React Native 0.88 app (`package.json`). All app code is TypeScript under `src/`. Local Expo native modules live under `modules/` (see [modules/native-modules.md](modules/native-modules.md)). Two config plugins live under `plugins/`. One Bare worklet lives under `workers/`. The notes server backs the optional Notes & Transcripts feature and the Podcast Index proxy.
+Spruce is an Expo SDK 58 / React Native 0.88 app (`package.json`). All app code is TypeScript under `src/`. Local Expo native modules live under `modules/` (see [modules/native-modules.md](modules/native-modules.md)). Three config plugins live under `plugins/`. One Bare worklet lives under `workers/`. The notes server backs the optional Notes & Transcripts feature and the Podcast Index proxy.
 
 The design has four layers:
 
@@ -34,6 +34,7 @@ Rule of thumb since the 2026-12-04 audit: a store action fetches state, asks a p
 | Native | `modules/`, `plugins/`, `scripts/patch-*`, `scripts/lib/anchoredPatch.js` | Native modules, config plugins, anchored postinstall patches | [modules/native-modules.md](modules/native-modules.md) |
 | Theme | `src/theme/theme.ts`, `src/theme/themeModel.ts` | Colors, style combos, `PINE_TYPOGRAPHY` | [decisions.md](decisions.md) |
 | Text Size | `src/theme/textScale.ts`, `src/theme/textSizeContext.tsx`, `src/components/ScaledText.tsx`, `src/components/TextSizeSettings.tsx` | Text Size per area (All x area), the app's `Text` and `TextInput` | [modules/text-size.md](modules/text-size.md) |
+| App Icons | `src/engine/appIcons/*`, `src/components/AppIconPreview.tsx`, `src/components/useAppIcon.ts`, `src/app/settings/app-icon.tsx`, `plugins/withAppIconAliases.js`, `scripts/app-icons/*` | 30-icon SVG catalog and generator, live preview picker, OS icon switcher, Android alias filter plugin | [modules/app-icons.md](modules/app-icons.md) |
 | Backend | Notes API | App requests, responses and offline behavior | [modules/backend.md](modules/backend.md) |
 
 ## App startup
@@ -241,7 +242,8 @@ Added or extended in the 2026-12-04 audit. Each is free of Expo and React Native
 | V4V | `zapProgress.ts` | `BoostZapModal` |
 | CarPlay | `carplayModel.ts`, `carplayLifecycle.ts` | `carplayBridge` |
 | Layout | `layoutMath.ts`, `swipeMath.ts` (`swipeDragLimits`), `tapSlop.ts`, `miniPlayerPlacement.ts` | Every screen through `safeLayout.ts`, the player, `SwipeToDeleteRow` and its `TapSlopGuard` (ADR-044), the root Stack's `screenLayout` (`DetailMiniPlayer.tsx`) |
+| App Icons | `palettes.ts`, `templates.ts`, `catalog.ts`, `pickerModel.ts` | `AppIconPreview`, `useAppIcon`, `src/app/settings/app-icon.tsx`, `src/app/settings/appearance.tsx`, `scripts/app-icons/generate.ts` |
 
 ## Testing boundary
 
-`npm test` compiles the files in `tsconfig.test.json` to `.test-dist/` and runs the TypeScript suites listed in `package.json` plus plain JavaScript suites (the postinstall patches, the `withCarPlay` and `withCloudBackup` plugins, and the P2P sync worker in `workers/__tests__/pear-sync.test.mjs`) with `node --test`: 817 tests on 2026-12-10. Only pure modules are compiled. Files that import Expo or React Native (`usePineStore`, `audioController`, `downloadManager`, `database`, `notesService`, `notesStorage`, `carplayBridge`) and the Swift and Kotlin code have no automated tests. The server's tests live in the private server repo. See [setup.md](setup.md).
+`npm test` compiles the files in `tsconfig.test.json` to `.test-dist/` and runs the TypeScript suites listed in `package.json` plus plain JavaScript suites (the postinstall patches, the `withCarPlay`, `withCloudBackup`, and `withAppIconAliases` plugins, and the P2P sync worker in `workers/__tests__/pear-sync.test.mjs`) with `node --test`: 817 tests on 2026-12-10. Only pure modules are compiled. Files that import Expo or React Native (`usePineStore`, `audioController`, `downloadManager`, `database`, `notesService`, `notesStorage`, `carplayBridge`) and the Swift and Kotlin code have no automated tests. The server's tests live in the private server repo. See [setup.md](setup.md).
