@@ -1,3 +1,5 @@
+import { showRoute } from '../../engine/discovery/previewModel';
+import { isSubscribedShow } from '../../engine/library/hiddenShows';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useState } from 'react';
 import {
   Alert,
@@ -86,7 +88,7 @@ const DownloadedEpisodeRow = React.memo(function DownloadedEpisodeRow({
     [onDelete, episodeId, isImportedMedia]
   );
   const handleMenu = useCallback(() => onOpenMenu(episodeId), [onOpenMenu, episodeId]);
-  return (
+  const row = (
     <EpisodeRow
       episode={episode}
       podcast={podcast}
@@ -104,6 +106,20 @@ const DownloadedEpisodeRow = React.memo(function DownloadedEpisodeRow({
       onPressDownloadAction={handleDelete}
       onOpenMenu={handleMenu}
     />
+  );
+  if (!podcast || isSubscribedShow(podcast)) return row;
+  return (
+    <>
+      <TouchableOpacity
+        onPress={() => router.push(showRoute(podcast))}
+        accessibilityRole="button"
+        accessibilityHint="Opens the show preview"
+        style={{ paddingHorizontal: 14, minHeight: 44, justifyContent: 'center', backgroundColor: theme.colors.surface }}
+      >
+        <Text chrome numberOfLines={2} style={{ color: theme.colors.accent }}>{podcast.title}</Text>
+      </TouchableOpacity>
+      {row}
+    </>
   );
 });
 

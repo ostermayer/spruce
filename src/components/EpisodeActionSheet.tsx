@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { visibleEpisodeIds } from '../engine/library/hiddenShows';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Share } from 'react-native';
 import { router } from 'expo-router';
 import { PineTheme } from '../theme/theme';
@@ -291,6 +292,9 @@ function EpisodePlaylistPickerSheet({
   theme: PineTheme;
 }) {
   const playlists = usePineStore((s) => s.playlists);
+  const podcasts = usePineStore(s => s.podcasts);
+  const episodes = usePineStore(s => s.episodes);
+  const visible = useMemo(() => visibleEpisodeIds(podcasts, episodes), [podcasts, episodes]);
   const manualPlaylists = playlists.filter((p) => !p.isSmart);
 
   return (
@@ -299,11 +303,12 @@ function EpisodePlaylistPickerSheet({
       title="Add to Manual Playlist"
       items={manualPlaylists.map((pl) => {
         const isMember = pl.manualEpisodeIds.includes(episodeId);
+        const count = pl.manualEpisodeIds.filter(id => visible.has(id)).length;
         return {
           label: pl.name,
           subtitle: isMember
-            ? `In playlist (${pl.manualEpisodeIds.length}) · Tap to remove`
-            : `${pl.manualEpisodeIds.length} episodes`,
+            ? `In playlist (${count}) · Tap to remove`
+            : `${count} episodes`,
           icon: 'list-outline' as const,
           selected: isMember,
           onPress: () => {

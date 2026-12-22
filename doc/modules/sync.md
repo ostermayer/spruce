@@ -7,6 +7,10 @@ UI: `src/app/settings/sync.tsx` (More > Device Sync). Deep link: `spruce://pair?
 
 Keep several devices of one user in step without a Spruce server (Pear / Holepunch), and optionally sync with a gPodder v2 or Nextcloud GPodderSync server. Also serialize the full JSON backup that Tools exports and restores.
 
+## Hidden shows
+
+A single episode saved from a preview belongs to this device. Pear, gPodder, OPML and backups omit hidden shows, their episode state and local playlist references. A remote remove leaves the download alone. A remote add, import or restore can subscribe through the usual fetch and promotion. Incoming playlists can replace local edits, including references to hidden episodes. Cleanup creates neither a tombstone nor a subscription delta. Backup input cannot set the local flag.
+
 ## Revisions
 
 Every synced record carries a revision (`updatedAt`, wall-clock ms). Untouched records keep revision 0, so they never beat another device's real edits: schema v5 stores `updatedAt = 0` for episodes the listener never touched, and untouched podcast settings also stay at 0 (see [storage.md](storage.md)). A subscription's membership revision is `max(settings revision, membershipSubscribedAt)`; its settings follow their own revision (`settingsUpdatedAt`). `membershipSubscribedAt` is the later of this device's `subscribedAt` (the "Newest only" backlog line) and `peerSubscribedAt` (a peer's later re-subscribe, or the add time of a gPodder show whose backlog starts earlier; schema v7). Only membership reads `peerSubscribedAt` (ADR-040). Backup exports carry it, and a restore keeps a valid value (`restoredPeerSubscribedAt`).

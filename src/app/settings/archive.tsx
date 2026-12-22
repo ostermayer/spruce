@@ -1,3 +1,4 @@
+import { subscribedShows } from '../../engine/library/hiddenShows';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { RefreshControl, SectionList, StyleSheet, View } from 'react-native';
 import { router, useFocusEffect, useNavigation } from 'expo-router';
@@ -140,13 +141,14 @@ function useShowMenuItems(show: ArchiveShow | null): ActionSheetItem[] {
 export default function ArchiveScreen() {
   const navigation = useNavigation();
   const theme = usePineTheme(usePineStore((s) => s.settings.theme));
-  const podcasts = usePineStore((s) => s.podcasts);
+  const allPodcasts = usePineStore((s) => s.podcasts);
+  const podcasts = useMemo(() => subscribedShows(allPodcasts), [allPodcasts]);
   const episodes = usePineStore((s) => s.episodes);
   const archivedEpisodes = usePineNotesStore((s) => s.archivedEpisodes);
   const isRefreshingArchive = usePineNotesStore((s) => s.isRefreshingArchive);
   const sidePadding = useHorizontalSafeArea();
   const loader = useArchiveLoader();
-  const browser = useArchiveBrowser(archivedEpisodes, podcasts, episodes);
+  const browser = useArchiveBrowser(archivedEpisodes, allPodcasts, episodes);
   const { loadingKey, play } = useArchivedEpisodePlayer();
   const playingKey = usePlayingArchiveKey();
   const listRef = useRef<ArchiveListRef>(null);

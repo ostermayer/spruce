@@ -1,3 +1,4 @@
+import { subscribedShows } from '../../engine/library/hiddenShows';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AccessibilityInfo,
@@ -15,7 +16,7 @@ import {
 } from 'react-native';
 import { Text, TextInput } from '../../components/ScaledText';
 import { useContentAppFactor } from '../../theme/textSizeContext';
-import { router, useNavigation } from 'expo-router';
+import { router, useFocusEffect, useNavigation } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import * as DocumentPicker from 'expo-document-picker';
 import { usePineStore } from '../../store/usePineStore';
@@ -32,12 +33,13 @@ import {
   findSubscribedPodcastId,
   IdentifiedDirectoryPodcast,
 } from '../../engine/discovery/showIdentity';
-import { directoryIdentityOf } from '../../engine/discovery/savedShowIdentities';
+import { previewRoute, resolvePreviewTarget } from '../../engine/discovery/previewModel';
+import { setPreviewHandoff } from '../../engine/discovery/previewHandoff';
 import { readTextFileFromUri } from '../../engine/downloads/downloadManager';
 import { directoryRowLabel, subscribeButtonLabel } from '../../engine/utils/uiLabels';
 import { PodcastArtwork } from '../../components/PodcastArtwork';
 import { GroupedSection, SettingsRow } from '../../components/DowncastUI';
-import { ShowPreviewSheet } from '../../components/ShowPreviewSheet';
+import { addDirectoryShow } from '../../components/addDirectoryShow';
 import { VoiceSearchButton } from '../../components/VoiceSearchButton';
 import { useHorizontalSafeArea } from '../../components/safeLayout';
 import { SuperSearchDivider } from '../../components/SuperSearchDivider';
@@ -117,7 +119,8 @@ function reportMediaImport({ imported, failures }: MediaImportOutcome) {
  */
 export default function AddTabScreen() {
   const navigation = useNavigation();
-  const podcasts = usePineStore((s) => s.podcasts);
+  const allPodcasts = usePineStore((s) => s.podcasts);
+  const podcasts = useMemo(() => subscribedShows(allPodcasts), [allPodcasts]);
   const discoveryRegion = usePineStore((s) => s.settings.discoveryRegion);
   const subscribeToFeed = usePineStore((s) => s.subscribeToFeed);
   const importOpmlXml = usePineStore((s) => s.importOpmlXml);
@@ -127,7 +130,6 @@ export default function AddTabScreen() {
   // The library keeps only feed URLs; shows added here also remember their iTunes id and
   // GUID across launches, so a chart row under another feed URL still reads "Added".
   const directoryIdentities = usePineStore((s) => s.directoryIdentities);
-  const rememberDirectoryIdentity = usePineStore((s) => s.rememberDirectoryIdentity);
   const ensureDirectoryIdentitiesLoaded = usePineStore((s) => s.ensureDirectoryIdentitiesLoaded);
   const theme = usePineTheme();
   const sidePadding = useHorizontalSafeArea();
@@ -144,7 +146,6 @@ export default function AddTabScreen() {
   const [chartReloadKey, setChartReloadKey] = useState(0);
   const [inFlightShows, setInFlightShows] = useState<IdentifiedDirectoryPodcast[]>([]);
   const inFlightDirectoryOpsRef = useRef<IdentifiedDirectoryPodcast[]>([]);
-  const [previewShow, setPreviewShow] = useState<IdentifiedDirectoryPodcast | null>(null);
   // Search only: why results are local, and where Super Search rows start.
   const [searchNotice, setSearchNotice] = useState<string | null>(null);
   const [superSearchFrom, setSuperSearchFrom] = useState<number | null>(null);
@@ -183,7 +184,6 @@ export default function AddTabScreen() {
     searchSeqRef.current += 1;
     // A chart shows its spinner from the first frame, never the previous list.
     setLoadingDirectory(isChartView(nextView));
-    setPreviewShow(null);
     setSearchNotice(null);
     setSuperSearchFrom(null);
     setView(nextView);
@@ -394,29 +394,13 @@ export default function AddTabScreen() {
       inFlightDirectoryOpsRef.current = [...inFlightDirectoryOpsRef.current, item];
       setInFlightShows(inFlightDirectoryOpsRef.current);
       try {
-        // Match against the saved identities, read again first if launch could not read them.
-        await ensureDirectoryIdentitiesLoaded();
-        const { podcasts: library, directoryIdentities: saved } = usePineStore.getState();
-        const existingId = findSubscribedPodcastId(item, buildSubscribedShowIndex(library, saved));
-        if (existingId) {
-          // An added show opens its page; dismiss the keyboard and close the preview first.
+        const target = await resolvePreviewTarget(item, usePineStore.getState);
+        if (target.kind === 'podcast') {
           Keyboard.dismiss();
-          setPreviewShow(null);
-          router.push(`/podcast/${encodeURIComponent(existingId)}`);
+          router.push(`/podcast/${encodeURIComponent(target.id)}`);
           return;
         }
-
-        const pod = await subscribeToFeed(item.feedUrl, undefined, {
-          fallbackArtworkUrl: item.artworkUrl,
-          fallbackValueBlock: item.valueBlock,
-          // The row lists this exact address: evidence for its listing before its first download.
-          directoryIdentity: directoryIdentityOf(item),
-        });
-        // Only the "Added" match is lost if the save fails; the show is subscribed either way.
-        rememberDirectoryIdentity(pod.id, directoryIdentityOf(item)).catch(() => {});
-        // The row's "Added ✓" confirms it on screen; VoiceOver keeps focus on the button,
-        // so say it aloud too instead of a blocking alert.
-        AccessibilityInfo.announceForAccessibility(subscribeButtonLabel(item.title, true));
+        await addDirectoryShow(target.feedUrl, item);
       } catch (err) {
         Alert.alert(
           'Subscription Failed',
@@ -429,11 +413,34 @@ export default function AddTabScreen() {
         setInFlightShows(inFlightDirectoryOpsRef.current);
       }
     },
-    [ensureDirectoryIdentitiesLoaded, subscribeToFeed, rememberDirectoryIdentity]
+    []
   );
 
-  const handlePreviewAdd = () => {
-    if (previewShow) handleSubscribeDirectory(previewShow).catch(() => {});
+  const openingPreview = useRef(false);
+  useFocusEffect(useCallback(() => {
+    openingPreview.current = false;
+  }, []));
+
+  const openPreview = async (item: IdentifiedDirectoryPodcast) => {
+    Keyboard.dismiss();
+    if (openingPreview.current) return;
+    openingPreview.current = true;
+    try {
+      const target = await resolvePreviewTarget(item, usePineStore.getState);
+      if (!navigation.isFocused()) {
+        openingPreview.current = false;
+        return;
+      }
+      if (target.kind === 'podcast') {
+        router.push(`/podcast/${encodeURIComponent(target.id)}`);
+        return;
+      }
+      setPreviewHandoff(item, target.feedUrl);
+      router.push(previewRoute(target.feedUrl));
+    } catch {
+      openingPreview.current = false;
+      Alert.alert('Could not open show', 'Please try again.');
+    }
   };
 
   const handleSubscribeManual = async () => {
@@ -633,31 +640,14 @@ export default function AddTabScreen() {
                 item={item}
                 subscribed={findSubscribedPodcastId(item, subscribedShowIndex) !== undefined}
                 busy={inFlightShows.some((active) => directoryRowsMatchShow(active, item))}
-                onPreview={() => {
-                  Keyboard.dismiss();
-                  setPreviewShow(item);
-                }}
-                onSubscribe={() => handleSubscribeDirectory(item)}
+                onPreview={openPreview}
+                onSubscribe={handleSubscribeDirectory}
                 theme={theme}
               />
             </>
           )}
         />
       )}
-      <ShowPreviewSheet
-        show={previewShow}
-        subscribed={
-          previewShow !== null &&
-          findSubscribedPodcastId(previewShow, subscribedShowIndex) !== undefined
-        }
-        busy={
-          previewShow !== null &&
-          inFlightShows.some((active) => directoryRowsMatchShow(active, previewShow))
-        }
-        onAdd={handlePreviewAdd}
-        onClose={() => setPreviewShow(null)}
-        theme={theme}
-      />
     </>
   );
 
@@ -1194,8 +1184,8 @@ function DirectoryRow({
   item: IdentifiedDirectoryPodcast;
   subscribed: boolean;
   busy: boolean;
-  onPreview: () => void;
-  onSubscribe: () => void;
+  onPreview: (item: IdentifiedDirectoryPodcast) => void;
+  onSubscribe: (item: IdentifiedDirectoryPodcast) => void;
   theme: PineTheme;
 }) {
   return (
@@ -1207,10 +1197,10 @@ function DirectoryRow({
     >
       <TouchableOpacity
         activeOpacity={0.7}
-        onPress={onPreview}
+        onPress={() => onPreview(item)}
         accessibilityRole="button"
         accessibilityLabel={directoryRowLabel(item.title, item.author, item.hasVideo)}
-        accessibilityHint="Opens a preview"
+        accessibilityHint={subscribed ? 'Opens the show' : 'Opens a preview'}
         style={styles.dirPreviewArea}
       >
         <PodcastArtwork
@@ -1224,7 +1214,7 @@ function DirectoryRow({
         <DirectoryRowText item={item} theme={theme} />
       </TouchableOpacity>
       <TouchableOpacity
-        onPress={onSubscribe}
+        onPress={() => onSubscribe(item)}
         disabled={busy}
         accessibilityRole="button"
         accessibilityLabel={subscribeButtonLabel(item.title, subscribed)}

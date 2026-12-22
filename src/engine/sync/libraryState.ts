@@ -4,6 +4,7 @@
  * `set` and never write arrays captured before an await.
  */
 
+import { isSubscribedShow, syncsAsSubscription } from '../library/hiddenShows';
 import {
   DownloadTransferMetrics,
   Episode,
@@ -118,7 +119,7 @@ export function planUnsubscribe(
   const removedIds = new Set(
     slice.episodes.filter((e) => e.podcastId === podcast.id).map((e) => e.id)
   );
-  const syncs = !podcast.isImportedMedia;
+  const syncs = syncsAsSubscription(podcast);
   const playlists = removeEpisodesFromPlaylists(slice.playlists, removedIds, params.deletedAt);
   const delta: PendingSubscriptionDelta | null =
     syncs && params.recordDelta
@@ -199,4 +200,13 @@ export function withLivePlaybackPosition(
       updatedAt: Math.max(ep.updatedAt ?? 0, nowMs),
     };
   });
+}
+
+/** Cleanup can never turn into an unsubscribe, even if Add won the race. */
+export function planHiddenShowRemoval(slice: LibrarySlice, podcastId: string): UnsubscribePlan {
+  const show = slice.podcasts.find(p => p.id === podcastId);
+  if (!show || isSubscribedShow(show) || show.isImportedMedia) {
+    return { next: slice, changedPlaylists: [], delta: null, tombstoned: false };
+  }
+  return planUnsubscribe(slice, show, { deletedAt: Date.now(), recordDelta: false });
 }
