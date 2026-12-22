@@ -34,7 +34,6 @@ import {
   DEFAULT_NOTES_API_URL,
   DEFAULT_NOTES_PREFERENCES,
   DEFAULT_NOTES_PRICING,
-  DEFERRED_AUTO_CAPTURES_KV_KEY,
   EMPTY_NOTES_WALLET,
   EpisodeNote,
   estimateBackfillApi,
@@ -58,10 +57,8 @@ import {
   lookupAdTimestampsApi,
   lookupEpisodeNoteApi,
   matchesTermInText,
-  MAX_DEFERRED_AUTO_CAPTURES,
   MICROS_PER_USD,
   normalizeAdSegments,
-  normalizeDeferredAutoCaptures,
   normalizeExcludedFeedUrls,
   normalizeServerNotePayload,
   NotesApiError,
@@ -8124,10 +8121,20 @@ describe('Caching fixes Round 1 — Carbon Batch 1 review fixes (A2)', () => {
     }
   });
 
-  it('A1 Astra F5 + DeepSeek F1: offline or transient 5xx/429 error during automatic capture does NOT save failed and resumes once back online (even across restart)', async () => {
+  it('A1 listen-only rule (ADR-056): offline listen stores nothing and never captures in background; later online listen captures once', async () => {
+    // Pure helper checks: transient error classification.
+    assert.equal(isTransientAutoCaptureError(new NotesApiError('NETWORK', 'offline')), true);
+    assert.equal(isTransientAutoCaptureError(new NotesApiError('RATE_LIMITED', '429', { statusCode: 429 })), true);
+    assert.equal(isTransientAutoCaptureError(new NotesApiError('SERVER_ERROR', '500', { statusCode: 500 })), true);
+    assert.equal(isTransientAutoCaptureError(new NotesApiError('SERVER_ERROR', '503', { statusCode: 503 })), true);
+    assert.equal(isTransientAutoCaptureError(new NotesApiError('SERVER_ERROR', '504', { statusCode: 504 })), true);
+    assert.equal(isTransientAutoCaptureError(new NotesApiError('SERVER_ERROR', '408', { statusCode: 408 })), true);
+    assert.equal(isTransientAutoCaptureError(new NotesApiError('INVALID_INPUT', '400', { statusCode: 400 })), false);
+    assert.equal(isTransientAutoCaptureError(new NotesApiError('NOT_CONFIGURED', '503', { statusCode: 503 })), false);
+    assert.equal(isTransientAutoCaptureError(new NotesApiError('SERVER_ERROR', '422', { statusCode: 422 })), false);
+
     const h = createNotesRuntimeHarness();
     const origFetch = globalThis.fetch;
-    let offline = true;
     let lookupCalls = 0;
     let queueCalls = 0;
 
@@ -8135,7 +8142,6 @@ describe('Caching fixes Round 1 — Carbon Batch 1 review fixes (A2)', () => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       if (url.endsWith('/api/notes/lookup')) {
         lookupCalls += 1;
-        if (offline) throw new TypeError('Network request failed');
         return new Response(JSON.stringify({ status: 'miss' }), {
           status: 200,
           headers: { 'content-type': 'application/json' },
@@ -8145,6 +8151,12 @@ describe('Caching fixes Round 1 — Carbon Batch 1 review fixes (A2)', () => {
         queueCalls += 1;
         return new Response(JSON.stringify({ status: 'queued', jobId: `job-online-${queueCalls}` }), {
           status: 202,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/notes/wallet/balance') || url.endsWith('/api/notes/health')) {
+        return new Response(JSON.stringify({ balanceMicros: 500_000, balanceUsd: 0.5, ready: true }), {
+          status: 200,
           headers: { 'content-type': 'application/json' },
         });
       }
@@ -8192,18 +8204,29 @@ describe('Caching fixes Round 1 — Carbon Batch 1 review fixes (A2)', () => {
 
       const api = store.getState() as unknown as {
         onEpisodeListened: (input: Record<string, unknown>) => Promise<EpisodeNote | null>;
+        pollPendingJobs: (opts?: Record<string, unknown>) => Promise<{ completed: number; failed: number }>;
         pauseJobPolling: () => void;
       };
 
-      // 1. Listen while offline (NETWORK failure): must NOT save a `failed` note!
+      // 1. Listen while offline: captures nothing, makes 0 network calls, stores nothing (no failed note, no deferral).
       const offlineRes = await api.onEpisodeListened(captureInput);
-      assert.equal(offlineRes, null, 'offline auto capture does not create a failed note');
-      assert.equal(store.getState().notesByKey[epKey], undefined, 'no failed note stored after offline play');
+      assert.equal(offlineRes, null, 'offline auto capture stores nothing');
+      assert.equal(lookupCalls, 0, 'offline listen sends no lookup');
+      assert.equal(queueCalls, 0, 'offline listen sends no queue');
+      assert.equal(store.getState().notesByKey[epKey], undefined, 'no failed note stored in memory');
       assert.equal(await h.notesStorage.NotesStorage.getNoteById(epKey), null, 'no failed note persisted to SQLite');
+      assert.equal(h.readKv('pine_notes_deferred_auto_v1'), null, 'no persistent deferred-capture record stored');
 
-      // 2. Also verify transient 503/500/429 during online automatic capture does NOT write `failed`.
-      offline = false;
+      // 2. Coming back online (network recovery / pending job poll) NEVER captures in the background!
       h.pineStoreState.networkBlockKind = 'none';
+      h.pineStoreState.emitChange?.({ networkBlockKind: 'offline' });
+      await api.pollPendingJobs();
+      await new Promise((r) => setImmediate(r));
+      assert.equal(lookupCalls, 0, 'reconnecting alone never captures in the background');
+      assert.equal(queueCalls, 0, 'reconnecting alone never queues in the background');
+      assert.equal(store.getState().notesByKey[epKey], undefined);
+
+      // 3. Transient pre-queue 503/500/429 errors during online automatic capture also store nothing.
       for (const status of [503, 500, 429]) {
         const prevFetch = globalThis.fetch;
         globalThis.fetch = (async () =>
@@ -8220,25 +8243,24 @@ describe('Caching fixes Round 1 — Carbon Batch 1 review fixes (A2)', () => {
           };
           const transientKey = computeEpisodeKey({ feedUrl: pod.feedUrl, guid: transientEp.episodeGuid });
           const res = await api.onEpisodeListened(transientEp);
-          assert.equal(res, null, `HTTP ${status} must not persist a failed note`);
+          assert.equal(res, null, `HTTP ${status} pre-queue must not persist a failed note`);
           assert.equal(store.getState().notesByKey[transientKey], undefined, `HTTP ${status} leaves no failed note`);
         } finally {
           globalThis.fetch = prevFetch;
         }
       }
 
-      // 3. Reconnect (`offline` -> `none`): watchNetworkRecovery resumes deferred offline capture automatically!
-      h.pineStoreState.networkBlockKind = 'none';
-      h.pineStoreState.emitChange?.({ networkBlockKind: 'offline' });
-      for (let i = 0; i < 60 && store.getState().notesByKey[epKey]?.status !== 'queued'; i += 1) {
-        await new Promise((r) => setImmediate(r));
-      }
-      assert.equal(
-        store.getState().notesByKey[epKey]?.status,
-        'queued',
-        'reconnecting resumes deferred offline Automatic Notes capture'
-      );
-      assert.ok(lookupCalls >= 1 && queueCalls >= 1);
+      // 4. Later online listen of the same episode captures ONCE; replaying again skips cleanly.
+      const onlineRes = await api.onEpisodeListened(captureInput);
+      assert.equal(onlineRes?.status, 'queued', 'later online listen captures the episode');
+      assert.equal(store.getState().notesByKey[epKey]?.status, 'queued');
+      assert.equal(lookupCalls, 1);
+      assert.equal(queueCalls, 1);
+
+      const secondOnlineRes = await api.onEpisodeListened(captureInput);
+      assert.equal(secondOnlineRes?.status, 'queued');
+      assert.equal(lookupCalls, 1, 'second online listen does not re-lookup');
+      assert.equal(queueCalls, 1, 'second online listen does not re-queue');
     } finally {
       (h.notesService.usePineNotesStore.getState() as unknown as { pauseJobPolling?: () => void }).pauseJobPolling?.();
       globalThis.fetch = origFetch;
@@ -8332,233 +8354,6 @@ describe('Caching fixes Round 1 — Carbon Batch 1 review fixes (A2)', () => {
       assert.equal(memRes.isPrivateFeed, true);
     } finally {
       api.pauseJobPolling();
-      globalThis.fetch = origFetch;
-      h.cleanup();
-    }
-  });
-
-  it('A1 Astra F5 + DeepSeek F1: deferred offline capture persists privacy-safely across restart and honors live eligibility, exclusions, prefs, and wallet switches', async () => {
-    // Pure helper checks: transient error classification & 200-entry cap.
-    assert.equal(isTransientAutoCaptureError(new NotesApiError('NETWORK', 'offline')), true);
-    assert.equal(isTransientAutoCaptureError(new NotesApiError('RATE_LIMITED', '429', { statusCode: 429 })), true);
-    assert.equal(isTransientAutoCaptureError(new NotesApiError('SERVER_ERROR', '500', { statusCode: 500 })), true);
-    assert.equal(isTransientAutoCaptureError(new NotesApiError('SERVER_ERROR', '503', { statusCode: 503 })), true);
-    assert.equal(isTransientAutoCaptureError(new NotesApiError('SERVER_ERROR', '504', { statusCode: 504 })), true);
-    assert.equal(isTransientAutoCaptureError(new NotesApiError('SERVER_ERROR', '408', { statusCode: 408 })), true);
-    assert.equal(isTransientAutoCaptureError(new NotesApiError('INVALID_INPUT', '400', { statusCode: 400 })), false);
-    assert.equal(isTransientAutoCaptureError(new NotesApiError('NOT_CONFIGURED', '503', { statusCode: 503 })), false);
-    assert.equal(isTransientAutoCaptureError(new NotesApiError('SERVER_ERROR', '422', { statusCode: 422 })), false);
-    assert.equal(MAX_DEFERRED_AUTO_CAPTURES, 200);
-    const overCap = Array.from({ length: 205 }, (_, i) => ({
-      episodeKey: `${String(i).padStart(4, '0')}${'b'.repeat(60)}`,
-      listenedAt: 1000 + i,
-      deferredAt: 2000 + i,
-      walletTag: 'tag-1',
-    }));
-    const bounded = normalizeDeferredAutoCaptures(overCap);
-    assert.equal(bounded.length, 200, 'bounded to 200 newest deferred captures');
-    assert.equal(bounded.some((r) => r.deferredAt === 2000), false, 'oldest evicted');
-    assert.equal(bounded.some((r) => r.deferredAt === 2204), true, 'newest kept');
-
-    // Persistence across restart + privacy-safe KV storage (no URLs or raw credit keys).
-    const h = createNotesRuntimeHarness();
-    const origFetch = globalThis.fetch;
-    let queueCalls = 0;
-    globalThis.fetch = (async (input: string | URL | Request) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-      if (url.endsWith('/api/notes/lookup')) {
-        return new Response(JSON.stringify({ status: 'miss' }), {
-          status: 200,
-          headers: { 'content-type': 'application/json' },
-        });
-      }
-      if (url.endsWith('/api/notes/queue')) {
-        queueCalls += 1;
-        return new Response(JSON.stringify({ status: 'queued', jobId: `job-relaunch-${queueCalls}` }), {
-          status: 202,
-          headers: { 'content-type': 'application/json' },
-        });
-      }
-      if (url.endsWith('/api/notes/wallet/balance') || url.endsWith('/api/notes/health')) {
-        return new Response(JSON.stringify({ balanceMicros: 500_000, balanceUsd: 0.5, ready: true }), {
-          status: 200,
-          headers: { 'content-type': 'application/json' },
-        });
-      }
-      throw new Error(`Unexpected URL: ${url}`);
-    }) as typeof fetch;
-
-    const privateFeed = 'https://members.example.com/feed.xml?token=supersecret';
-    const pod = {
-      id: 'pod-priv-plane',
-      title: 'Members Plane Show',
-      feedUrl: privateFeed,
-      isImportedMedia: false,
-      settings: {},
-    };
-    const ep1 = {
-      id: 'ep-priv-1',
-      podcastId: pod.id,
-      title: 'Episode 1',
-      guid: 'guid-priv-1',
-      mediaUrl: 'https://cdn.example.com/priv-1.mp3?sig=secret',
-      durationMs: 1800_000,
-      downloadStatus: 'downloaded',
-      isArchived: false,
-    };
-    const ep2 = {
-      ...ep1,
-      id: 'ep-priv-2',
-      title: 'Episode 2',
-      guid: 'guid-priv-2',
-      mediaUrl: 'https://cdn.example.com/priv-2.mp3?sig=secret',
-    };
-    const ep1Key = computeEpisodeKey({ feedUrl: pod.feedUrl, guid: ep1.guid });
-    const ep2Key = computeEpisodeKey({ feedUrl: pod.feedUrl, guid: ep2.guid });
-
-    let api1Ref: { pauseJobPolling: () => void } | null = null;
-    let api2Ref: { pauseJobPolling: () => void } | null = null;
-    try {
-      h.pineStoreState.podcasts = [pod];
-      h.pineStoreState.episodes = [ep1, ep2];
-      h.pineStoreState.networkBlockKind = 'offline';
-      await h.notesStorage.NotesStorage.saveWalletState(fundedWallet);
-      await h.notesStorage.NotesStorage.savePreferences(autoPrefs);
-      await h.notesService.usePineNotesStore.getState().initializeNotes();
-
-      const api1 = h.notesService.usePineNotesStore.getState() as unknown as {
-        onEpisodeListened: (input: Record<string, unknown>) => Promise<EpisodeNote | null>;
-        hasDeferredAutoCapture: (key: string) => boolean;
-        pauseJobPolling: () => void;
-      };
-      api1Ref = api1;
-      await api1.onEpisodeListened({
-        episodeId: ep1.id,
-        podcastId: pod.id,
-        podcastTitle: pod.title,
-        episodeTitle: ep1.title,
-        feedUrl: pod.feedUrl,
-        episodeGuid: ep1.guid,
-        mediaUrl: ep1.mediaUrl,
-        durationSec: 1800,
-        listenedAt: FIXED_NOW_MS,
-      });
-      await api1.onEpisodeListened({
-        episodeId: ep2.id,
-        podcastId: pod.id,
-        podcastTitle: pod.title,
-        episodeTitle: ep2.title,
-        feedUrl: pod.feedUrl,
-        episodeGuid: ep2.guid,
-        mediaUrl: ep2.mediaUrl,
-        durationSec: 1800,
-        listenedAt: FIXED_NOW_MS,
-      });
-      assert.equal(api1.hasDeferredAutoCapture(ep1Key), true);
-      assert.equal(queueCalls, 0);
-
-      // Privacy invariant: persisted KV stores NO feed URLs, media URLs, tokens, or raw credit key!
-      const rawKv = h.readKv(DEFERRED_AUTO_CAPTURES_KV_KEY) ?? '';
-      assert.ok(rawKv.includes(ep1Key));
-      assert.equal(rawKv.includes('supersecret'), false, 'never persist private feed URL/token');
-      assert.equal(rawKv.includes(SAMPLE_CREDIT_KEY), false, 'never persist raw credit key');
-
-      // Remove ep2 from library while still offline; relaunch online -> ep1 captures, ep2 dropped!
-      h.pineStoreState.episodes = [ep1];
-      h.pineStoreState.networkBlockKind = 'none';
-      const relaunched = h.relaunch();
-      await relaunched.notesService.usePineNotesStore.getState().initializeNotes();
-      for (
-        let i = 0;
-        i < 80 && relaunched.notesService.usePineNotesStore.getState().notesByKey[ep1Key]?.status !== 'queued';
-        i += 1
-      ) {
-        await new Promise((r) => setImmediate(r));
-      }
-      assert.equal(
-        relaunched.notesService.usePineNotesStore.getState().notesByKey[ep1Key]?.status,
-        'queued',
-        'deferred offline capture resumes cleanly after relaunching online'
-      );
-      assert.equal(
-        relaunched.notesService.usePineNotesStore.getState().notesByKey[ep2Key],
-        undefined,
-        'deleted library episode is pruned instead of captured'
-      );
-      assert.equal(queueCalls, 1);
-
-      // Disabling autoCaptureListened or switching credit key clears deferred captures (never bills another key).
-      h.pineStoreState.episodes = [ep2];
-      h.pineStoreState.networkBlockKind = 'offline';
-      const api2 = relaunched.notesService.usePineNotesStore.getState() as unknown as {
-        onEpisodeListened: (input: Record<string, unknown>) => Promise<EpisodeNote | null>;
-        updatePreferences: (patch: Record<string, unknown>) => Promise<void>;
-        setPodcastExcluded: (feedUrl: string, excluded: boolean) => Promise<void>;
-        disconnectCreditKey: () => Promise<void>;
-        flushDeferredAutoCaptures: () => Promise<number>;
-        hasDeferredAutoCapture: (key: string) => boolean;
-        pauseJobPolling: () => void;
-      };
-      api2Ref = api2;
-      await api2.onEpisodeListened({
-        episodeId: ep2.id,
-        podcastId: pod.id,
-        podcastTitle: pod.title,
-        episodeTitle: ep2.title,
-        feedUrl: pod.feedUrl,
-        episodeGuid: ep2.guid,
-        mediaUrl: ep2.mediaUrl,
-        durationSec: 1800,
-      });
-      assert.equal(api2.hasDeferredAutoCapture(ep2Key), true);
-      await api2.updatePreferences({ autoCaptureListened: false });
-      assert.equal(api2.hasDeferredAutoCapture(ep2Key), false, 'disabling Automatic Notes prunes deferred entry');
-      h.pineStoreState.networkBlockKind = 'none';
-      assert.equal(await api2.flushDeferredAutoCaptures(), 0);
-      assert.equal(queueCalls, 1, 'disabling Automatic Notes clears deferred captures');
-
-      // Re-enable, defer offline again, then exclude podcast -> pruned before reconnect.
-      await api2.updatePreferences({ autoCaptureListened: true });
-      h.pineStoreState.networkBlockKind = 'offline';
-      await api2.onEpisodeListened({
-        episodeId: ep2.id,
-        podcastId: pod.id,
-        podcastTitle: pod.title,
-        episodeTitle: ep2.title,
-        feedUrl: pod.feedUrl,
-        episodeGuid: ep2.guid,
-        mediaUrl: ep2.mediaUrl,
-        durationSec: 1800,
-      });
-      assert.equal(api2.hasDeferredAutoCapture(ep2Key), true);
-      await api2.setPodcastExcluded(pod.feedUrl, true);
-      assert.equal(api2.hasDeferredAutoCapture(ep2Key), false, 'excluding show prunes deferred entry');
-      h.pineStoreState.networkBlockKind = 'none';
-      assert.equal(await api2.flushDeferredAutoCaptures(), 0);
-      assert.equal(queueCalls, 1);
-
-      // Unexclude, defer offline again, then disconnectCreditKey -> pruned and never billed.
-      await api2.setPodcastExcluded(pod.feedUrl, false);
-      h.pineStoreState.networkBlockKind = 'offline';
-      await api2.onEpisodeListened({
-        episodeId: ep2.id,
-        podcastId: pod.id,
-        podcastTitle: pod.title,
-        episodeTitle: ep2.title,
-        feedUrl: pod.feedUrl,
-        episodeGuid: ep2.guid,
-        mediaUrl: ep2.mediaUrl,
-        durationSec: 1800,
-      });
-      assert.equal(api2.hasDeferredAutoCapture(ep2Key), true);
-      await api2.disconnectCreditKey();
-      assert.equal(api2.hasDeferredAutoCapture(ep2Key), false, 'disconnectCreditKey clears deferred entries');
-      h.pineStoreState.networkBlockKind = 'none';
-      assert.equal(await api2.flushDeferredAutoCaptures(), 0);
-      assert.equal(queueCalls, 1);
-    } finally {
-      api1Ref?.pauseJobPolling();
-      api2Ref?.pauseJobPolling();
       globalThis.fetch = origFetch;
       h.cleanup();
     }

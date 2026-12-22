@@ -72,7 +72,6 @@ import {
   createNotesWalletApi,
   DEFAULT_ARCHIVE_PREFERENCES,
   DEFAULT_NOTES_PREFERENCES,
-  DeferredAutoCaptureRecord,
   EMPTY_NOTES_WALLET,
   EpisodeNote,
   estimateBackfillApi,
@@ -98,7 +97,6 @@ import {
   listArchivedEpisodesApi,
   lookupAdTimestampsApi,
   lookupEpisodeNoteApi,
-  MAX_DEFERRED_AUTO_CAPTURES,
   microsToUsd,
   normalizeCreditKey,
   normalizeExcludedFeedUrls,
@@ -1280,11 +1278,6 @@ export interface PineNotesStoreState {
     options?: { skipAdLookup?: boolean }
   ) => Promise<{ audioHash?: string; adSegments: NoteAdSegment[]; queued: boolean }>;
 
-  /** Resumes eligible offline/transiently-deferred Automatic Notes captures once online. */
-  flushDeferredAutoCaptures: () => Promise<number>;
-  /** True when `episodeKey` has an offline/transiently-deferred Automatic Notes capture waiting. */
-  hasDeferredAutoCapture: (episodeKey: string) => boolean;
-
   /**
    * Non-blocking free ad-timestamps lookup for Smart Skip (called at playback start so
    * streamed or previously downloaded episodes immediately benefit from hashed ad timestamps).
@@ -1470,12 +1463,6 @@ interface InFlightCapture {
   allowPrivateOverride: boolean;
 }
 const captureInFlightByKey = new Map<string, InFlightCapture>();
-const deferredAutoCaptureKeys = new Set<string>();
-const deferredAutoCaptureSessionByKey = new Map<
-  string,
-  { input: EpisodeCaptureInput; hadStoreEpisode: boolean; deleteGen: number }
->();
-let deferredAutoFlushInFlight: Promise<number> | null = null;
 const noteDeleteGenByKey = new Map<string, number>();
 
 function hasFreshAdLookupMiss(key: string): boolean {
@@ -1670,55 +1657,6 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     // An ad-free final keeps nothing, yet it is final: no ask follows.
     const adSegments = await adTimes.put(update, res.updatedAt);
     return { hit: update.adSegments.length > 0 || update.possibleAdSegments.length > 0, adSegments };
-  };
-
-  const removeDeferredAutoCaptureKeys = async (keys: readonly string[]): Promise<void> => {
-    if (keys.length === 0) return;
-    for (const k of keys) {
-      deferredAutoCaptureKeys.delete(k);
-      deferredAutoCaptureSessionByKey.delete(k);
-    }
-    await NotesStorage.removeDeferredAutoCaptures(keys).catch(() => {});
-  };
-
-  const clearAllDeferredAutoCaptures = async (): Promise<void> => {
-    deferredAutoCaptureKeys.clear();
-    deferredAutoCaptureSessionByKey.clear();
-    await NotesStorage.clearDeferredAutoCaptures().catch(() => {});
-  };
-
-  const deferAutoCapture = async (
-    episodeKey: string,
-    input: EpisodeCaptureInput
-  ): Promise<void> => {
-    const state = get();
-    if (!state.preferences.autoCaptureListened) return;
-    const creditKey = state.wallet.creditKey;
-    if (!creditKey || !hasUsableCredits(state.wallet)) return;
-    const hadStoreEpisode = Boolean(
-      input.episodeId && usePineStore.getState().episodes.some((e) => e.id === input.episodeId)
-    );
-    deferredAutoCaptureKeys.add(episodeKey);
-    deferredAutoCaptureSessionByKey.delete(episodeKey);
-    deferredAutoCaptureSessionByKey.set(episodeKey, {
-      input,
-      hadStoreEpisode,
-      deleteGen: noteDeleteGenByKey.get(episodeKey) ?? 0,
-    });
-    while (deferredAutoCaptureSessionByKey.size > MAX_DEFERRED_AUTO_CAPTURES) {
-      const oldest = deferredAutoCaptureSessionByKey.keys().next().value;
-      if (oldest === undefined) break;
-      deferredAutoCaptureSessionByKey.delete(oldest);
-    }
-    const record: DeferredAutoCaptureRecord = {
-      episodeKey,
-      ...(input.episodeId ? { episodeId: input.episodeId } : {}),
-      ...(input.podcastId ? { podcastId: input.podcastId } : {}),
-      listenedAt: input.listenedAt ?? Date.now(),
-      deferredAt: Date.now(),
-      walletTag: archiveWalletTag(creditKey),
-    };
-    await NotesStorage.upsertDeferredAutoCapture(record).catch(() => {});
   };
 
   const isNotesPollingEnvironmentActive = (): boolean => {
@@ -2045,7 +1983,6 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
             storedArchive,
             cachedSplit,
             alignedRecords,
-            deferredAutoRecords,
           ] = await Promise.all([
             NotesStorage.loadAllNotes(),
             NotesStorage.loadPersonalNotes().catch(() => null),
@@ -2070,11 +2007,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
               (records) => ({ ok: true as const, records }),
               () => ({ ok: false as const, records: [] as AnyDaiAlignmentRecord[] })
             ),
-            NotesStorage.loadDeferredAutoCaptures().catch(() => [] as DeferredAutoCaptureRecord[]),
           ]);
-          for (const rec of deferredAutoRecords) {
-            deferredAutoCaptureKeys.add(rec.episodeKey);
-          }
           // Another wallet's cached list (a key restore whose save failed) shows nothing.
           const archivedCache = itemsForWallet(storedArchive, wallet.creditKey);
           const personalNotesLoadFailed = personalNotesList === null;
@@ -2157,14 +2090,6 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           if (notes.some(hasJobInFlight) && isNotesPollingEnvironmentActive()) {
             get()
               .pollPendingJobs({ silent: true })
-              .catch(() => {});
-          }
-          if (
-            deferredAutoCaptureKeys.size > 0 &&
-            usePineStore.getState().networkBlockKind !== 'offline'
-          ) {
-            get()
-              .flushDeferredAutoCaptures()
               .catch(() => {});
           }
         })().catch((err) => {
@@ -2381,7 +2306,6 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
 
     async disconnectCreditKey() {
       // NEVER deletes or locks any stored notes, transcripts, or `.md` files!
-      await clearAllDeferredAutoCaptures();
       await appStoreCredits.afterCredits(async () => {
         walletMutationSeq += 1;
         const nextWallet: NotesWalletState = {
@@ -2416,9 +2340,6 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       };
       set({ preferences: next });
       await NotesStorage.savePreferences(next);
-      if (!next.autoCaptureListened) {
-        await clearAllDeferredAutoCaptures();
-      }
     },
 
     async setPodcastExcluded(feedUrl, excluded) {
@@ -2450,27 +2371,6 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
             )
           )
         );
-        if (deferredAutoCaptureKeys.size > 0) {
-          const pine = usePineStore.getState();
-          const stored = await NotesStorage.loadDeferredAutoCaptures().catch(() => []);
-          const dropKeys: string[] = [];
-          for (const rec of stored) {
-            const session = deferredAutoCaptureSessionByKey.get(rec.episodeKey);
-            const liveEp = rec.episodeId
-              ? pine.episodes.find((e) => e.id === rec.episodeId)
-              : undefined;
-            const livePod = liveEp
-              ? pine.podcasts.find((p) => p.id === liveEp.podcastId)
-              : rec.podcastId
-                ? pine.podcasts.find((p) => p.id === rec.podcastId)
-                : undefined;
-            const recFeed = livePod?.feedUrl ?? session?.input.feedUrl ?? '';
-            if (recFeed && canonicalizeUrlWithoutQuery(recFeed, true) === target) {
-              dropKeys.push(rec.episodeKey);
-            }
-          }
-          await removeDeferredAutoCaptureKeys(dropKeys);
-        }
       }
     },
 
@@ -2967,9 +2867,9 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
         return existing ?? null;
       }
 
-      // Active credits available -> defer immediately if known offline, else lookup & queue.
+      // Automatic Notes runs only while listening online: when offline, store nothing and send
+      // nothing; the next time the listener plays this episode online, `onEpisodeListened` tries again (ADR-056).
       if (usePineStore.getState().networkBlockKind === 'offline') {
-        await deferAutoCapture(episodeKey, input);
         return existing ?? null;
       }
 
@@ -2977,157 +2877,9 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
         return await get().captureEpisodeNow(input, { isAutoCapture: true });
       } catch (err) {
         if (err instanceof NotesApiError && err.code === 'INSUFFICIENT_CREDITS') {
-          await removeDeferredAutoCaptureKeys([episodeKey]);
           return get().notes.find((n) => n.episodeKey === episodeKey) ?? null;
         }
-        if (isTransientAutoCaptureError(err)) {
-          await deferAutoCapture(episodeKey, input);
-        }
         return get().notes.find((n) => n.episodeKey === episodeKey) ?? null;
-      }
-    },
-
-    hasDeferredAutoCapture(episodeKey) {
-      return deferredAutoCaptureKeys.has(episodeKey);
-    },
-
-    async flushDeferredAutoCaptures() {
-      if (deferredAutoFlushInFlight) return deferredAutoFlushInFlight;
-      if (!get().initialized) return 0;
-      if (usePineStore.getState().networkBlockKind === 'offline') return 0;
-
-      const run = (async (): Promise<number> => {
-        const records = await NotesStorage.loadDeferredAutoCaptures().catch(() => []);
-        if (records.length === 0) {
-          deferredAutoCaptureKeys.clear();
-          deferredAutoCaptureSessionByKey.clear();
-          return 0;
-        }
-
-        if (!get().preferences.autoCaptureListened) {
-          await clearAllDeferredAutoCaptures();
-          return 0;
-        }
-
-        const initialWallet = get().wallet;
-        if (!initialWallet.creditKey) {
-          // Leave persisted deferrals intact when the recovery key is simply unread (e.g. iOS
-          // before first unlock); `disconnectCreditKey` and key switches clear explicitly.
-          return 0;
-        }
-        const activeCreditKey = initialWallet.creditKey;
-        const activeWalletTag = archiveWalletTag(activeCreditKey);
-        if (!hasUsableCredits(initialWallet)) {
-          if (initialWallet.lastSyncedAt !== null) {
-            const drop = records
-              .filter((r) => r.walletTag === activeWalletTag)
-              .map((r) => r.episodeKey);
-            await removeDeferredAutoCaptureKeys(drop);
-          }
-          return 0;
-        }
-        let captured = 0;
-
-        for (const rec of records) {
-          const liveState = get();
-          const pineState = usePineStore.getState();
-          if (pineState.networkBlockKind === 'offline') break;
-          if (!liveState.preferences.autoCaptureListened) {
-            await clearAllDeferredAutoCaptures();
-            break;
-          }
-          if (
-            liveState.wallet.creditKey !== activeCreditKey ||
-            !hasUsableCredits(liveState.wallet)
-          ) {
-            break;
-          }
-
-          // Never bill a different recovery key for an episode listened to under an older key.
-          if (rec.walletTag !== activeWalletTag) {
-            await removeDeferredAutoCaptureKeys([rec.episodeKey]);
-            continue;
-          }
-
-          const session = deferredAutoCaptureSessionByKey.get(rec.episodeKey);
-          if (session && (noteDeleteGenByKey.get(rec.episodeKey) ?? 0) !== session.deleteGen) {
-            await removeDeferredAutoCaptureKeys([rec.episodeKey]);
-            continue;
-          }
-
-          // Resolve live library episode & podcast so unsubscribes, deletions, or feed/privacy edits apply.
-          let liveInput: EpisodeCaptureInput | null = null;
-          const liveEp = rec.episodeId
-            ? pineState.episodes.find((e) => e.id === rec.episodeId)
-            : undefined;
-          if (liveEp) {
-            if (liveEp.isArchived || isArchivePlaybackEpisode(liveEp)) {
-              await removeDeferredAutoCaptureKeys([rec.episodeKey]);
-              continue;
-            }
-            const livePod = pineState.podcasts.find((p) => p.id === liveEp.podcastId);
-            liveInput = {
-              ...buildCaptureInputFromStoreEpisode(liveEp, livePod),
-              listenedAt: rec.listenedAt || Date.now(),
-              localFilePath:
-                liveEp.downloadStatus === 'downloaded' ? liveEp.localFileUri : undefined,
-            };
-          } else if (session && !session.hadStoreEpisode) {
-            liveInput = session.input;
-          } else if ((pineState as { initialized?: boolean }).initialized === false) {
-            // Library has not finished hydrating yet; keep the persisted deferral for the next pass.
-            continue;
-          } else {
-            await removeDeferredAutoCaptureKeys([rec.episodeKey]);
-            continue;
-          }
-
-          const liveEpisodeKey = captureEpisodeKey(liveInput);
-          const existing =
-            liveState.notesByKey[liveEpisodeKey] ?? liveState.notesByKey[rec.episodeKey];
-          const decision = shouldAutoQueueEpisodeForNotes({
-            wallet: liveState.wallet,
-            preferences: liveState.preferences,
-            feedUrl: liveInput.feedUrl,
-            mediaUrl: liveInput.mediaUrl,
-            username: liveInput.username,
-            hasPassword: liveInput.hasPassword,
-            isImportedMedia: liveInput.isImportedMedia,
-            existingNoteStatus: existing?.status,
-          });
-          if (decision.action === 'skip') {
-            await removeDeferredAutoCaptureKeys([rec.episodeKey]);
-            continue;
-          }
-
-          try {
-            const note = await get().captureEpisodeNow(liveInput, { isAutoCapture: true });
-            await removeDeferredAutoCaptureKeys([rec.episodeKey]);
-            if (note.status === 'ready' || note.status === 'queued' || note.status === 'processing') {
-              captured += 1;
-            }
-          } catch (err) {
-            if (isTransientAutoCaptureError(err)) {
-              // Still offline or server transiently unavailable: keep deferred and stop this pass.
-              break;
-            }
-            await removeDeferredAutoCaptureKeys([rec.episodeKey]);
-            if (err instanceof NotesApiError && err.code === 'INSUFFICIENT_CREDITS') {
-              break;
-            }
-          }
-        }
-
-        return captured;
-      })();
-
-      deferredAutoFlushInFlight = run;
-      try {
-        return await run;
-      } finally {
-        if (deferredAutoFlushInFlight === run) {
-          deferredAutoFlushInFlight = null;
-        }
       }
     },
 
@@ -3150,7 +2902,6 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
         // A ready note, or one whose job still runs, opens as it is: nothing is sent, so no
         // capture rule applies, and a running job is never started again under another key.
         if (liveExisting && opensNoteAsIs(liveExisting)) {
-          await removeDeferredAutoCaptureKeys([episodeKey]);
           return liveExisting;
         }
 
@@ -3247,7 +2998,6 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       const run = (async (): Promise<EpisodeNote> => {
         const existing = get().notes.find((n) => n.episodeKey === episodeKey);
         if (existing && opensNoteAsIs(existing)) {
-          await removeDeferredAutoCaptureKeys([episodeKey]);
           return existing;
         }
 
@@ -3363,7 +3113,6 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           }
           // Re-check mid-flight exclusion / auto-capture toggle; a `/queue` job is paid, so kept.
           if (result.via === 'lookup' && isAutoCaptureAborted()) return existing ?? baseNote;
-          await removeDeferredAutoCaptureKeys([episodeKey]);
           return answer.status === 'ready'
             ? await saveServerReadyNote(note, answer.note)
             : await saveInFlightNote(note, answer);
@@ -3382,11 +3131,10 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
 
           if (isEffectiveAuto() && isTransientAutoCaptureError(err)) {
             // Offline / 429 / 5xx / timeout during Automatic Notes: NEVER save a terminal `failed`
-            // note so reconnection or a later listen can capture cleanly (Astra F5, DeepSeek F1).
+            // note so the next online listen can capture cleanly (ADR-056).
             throw err;
           }
 
-          await removeDeferredAutoCaptureKeys([episodeKey]);
           const msg = err instanceof Error ? err.message : String(err);
           await persistNoteUnlessDeleted(
             { ...sentNote, status: 'failed', errorMessage: msg, updatedAt: Date.now() },
@@ -3430,15 +3178,6 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       if (silent && !isNotesPollingEnvironmentActive()) {
         clearJobPollTimer();
         return { completed: 0, failed: 0 };
-      }
-
-      if (
-        deferredAutoCaptureKeys.size > 0 &&
-        usePineStore.getState().networkBlockKind !== 'offline'
-      ) {
-        get()
-          .flushDeferredAutoCaptures()
-          .catch(() => {});
       }
 
       const creditKey = get().wallet.creditKey;
@@ -3619,7 +3358,6 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
 
     async deleteNote(episodeKey) {
       noteDeleteGenByKey.set(episodeKey, (noteDeleteGenByKey.get(episodeKey) ?? 0) + 1);
-      await removeDeferredAutoCaptureKeys([episodeKey]);
       set((s) => notesSlice(s.notes.filter((n) => n.episodeKey !== episodeKey)));
       await NotesStorage.deleteNote(episodeKey);
       noteDeleteGenByKey.set(episodeKey, (noteDeleteGenByKey.get(episodeKey) ?? 0) + 1);
@@ -3942,9 +3680,6 @@ usePineNotesStore.subscribe((next, prev) => {
   // Saved progress knows its wallet: another wallet's goes even when the old key was never read.
   usePineStore.getState().setArchiveProgressWallet(next.wallet.creditKey);
   if (!prev.wallet.creditKey) return;
-  deferredAutoCaptureKeys.clear();
-  deferredAutoCaptureSessionByKey.clear();
-  NotesStorage.clearDeferredAutoCaptures().catch(() => {});
   usePineNotesStore.getState().resetArchiveForNewKey();
   usePineStore.getState().clearArchiveProgress().catch(() => {});
 });
@@ -3983,26 +3718,21 @@ function watchAdTimesAudience(): void {
 let networkRecoveryWatched = false;
 
 /**
- * Network recovery: replay any unfinished App Store / Google Play purchases and flush any
- * offline-deferred Automatic Notes captures once back online. Wired by `initializeNotes`,
- * not at import: when the playback store loads first, it is not built yet while this module runs.
+ * Network recovery: replay any unfinished App Store / Google Play purchases once back online.
+ * Wired by `initializeNotes`, not at import: when the playback store loads first, it is not
+ * built yet while this module runs. Replays need an initialized store anyway.
  */
 function watchNetworkRecovery(): void {
   if (networkRecoveryWatched) return;
   networkRecoveryWatched = true;
   usePineStore.subscribe((next, prev) => {
-    if (!usePineNotesStore.getState().initialized) return;
-    const cameOnline =
-      prev?.networkBlockKind === 'offline' && next?.networkBlockKind !== 'offline';
-    const libraryLoadedOnline =
-      !(prev as { initialized?: boolean } | undefined)?.initialized &&
-      Boolean((next as { initialized?: boolean } | undefined)?.initialized) &&
-      next?.networkBlockKind !== 'offline';
-    if (cameOnline && appStoreCredits.enabled) {
+    if (
+      prev?.networkBlockKind === 'offline' &&
+      next?.networkBlockKind !== 'offline' &&
+      appStoreCredits.enabled &&
+      usePineNotesStore.getState().initialized
+    ) {
       appStoreCredits.replay().catch(() => {});
-    }
-    if ((cameOnline || libraryLoadedOnline) && deferredAutoCaptureKeys.size > 0) {
-      usePineNotesStore.getState().flushDeferredAutoCaptures().catch(() => {});
     }
   });
 }
