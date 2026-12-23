@@ -73,7 +73,7 @@ This order is a proposal for the owner. Nothing here is approved for a version y
 
 | # | Item | Why at this place |
 |---|---|---|
-| 1 | Two privacy fixes from "Deferred findings" | Both are marked high priority: the archive key in a restored episode's GUID, and the external open of a private media link. |
+| 1 | Two privacy fixes from "Deferred findings" | Both have high priority. Harden restored copy identifiers and review how private media links open in other apps. |
 | 2 | Battery and efficiency pass | It helps every listener, and the 1.0.6 device gate already needs phones and battery measurements. |
 | 3 | Smart Speed stage 2 | It completes the fix for clipped words. It also needs an iPhone measurement, and a battery baseline first. |
 | 4 | Reuse results across feed changes | It stops repeated cost for the same recording, and automatic chapters can build on it. |
@@ -225,7 +225,7 @@ Details are in [CHANGELOG.md](../CHANGELOG.md) and [decisions.md](decisions.md).
 | Client | `normalizeCreditTopupMethod` (`spending.ts`) maps an unknown stored method to `'lightning'`, so Credits & Spending can label a top-up "Lightning" on iOS or a Google Play install. Fix: a neutral label for unknown methods. (1.0.2 audit F7.) |
 | Client | A stale gPodder removal unsubscribes a show the listener subscribed to again later, and writes a fresh Pear tombstone. The removal path predates ADR-040. |
 | Backend | Check the app’s behavior when billing, Archive or public feed verification is temporarily unavailable. |
-| Client | Privacy, high priority, separate fix: a restored private copy puts the full archive key in its episode GUID (`buildRestoredEpisode` in `archiveRestore.ts`, via `restoredEpisodeGuid`), and the GUID reaches Pear sync, Cloud Backup and the gPodder play payload. |
+| Client | Harden restored copy identifiers after 1.0.6 (high priority). Give all restored copies opaque episode IDs, GUIDs and transfer filenames. Keep the Archive lookup in a device-only SQLite table. Migrate existing copies without losing downloads, playback position, bookmarks, playlists, Notes matching or Archive recovery. Exclude restored copies from Pear sync, Cloud Backup and manual backups. |
 | Client | Mid-play archive recovery (the playback status listener in `usePineStore`) can resume a stream after the listener paused from the lock screen, CarPlay or a headset: those pauses reach the player, not the store, so a recovery started before them still loads and plays the archived copy. An in-app Pause cancels it. |
 | Client | CarPlay shows no message when an archive play is refused for payment. |
 | Client | A backup restore rechecks the local wallet's live balance just before it adopts the backup key. Today it checks once before the server check, so a purchase or top-up that credits the local key meanwhile is still replaced by a verified backup key. |

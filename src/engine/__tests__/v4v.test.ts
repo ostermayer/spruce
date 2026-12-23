@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { restoredEpisodeGuid } from '../notes/archiveIdentity';
 import { XMLParser } from 'fast-xml-parser';
 
 import {
@@ -581,6 +582,18 @@ describe('V4V: buildBoostagramPayload & formatBoostagramComment', () => {
       value_msat_total: 2_500_000,
       sender_name: 'Dan',
       message: 'Great episode!',
+    });
+  });
+
+  it('keeps an episode boost intact while omitting a restored copy GUID', () => {
+    const episodeGuid = restoredEpisodeGuid('a'.repeat(64));
+    const payload = buildBoostagramPayload({
+      podcastTitle: 'Show', feedUrl: 'https://example.com/feed.xml', episodeTitle: 'Episode',
+      episodeGuid: ' ' + episodeGuid + ' ', positionSec: 42, totalSats: 700, senderName: 'Lee', message: 'Thanks!',
+    });
+    assert.deepEqual(payload, {
+      action: 'boost', app_name: 'Spruce', podcast: 'Show', url: 'https://example.com/feed.xml',
+      episode: 'Episode', ts: 42, value_msat_total: 700_000, sender_name: 'Lee', message: 'Thanks!',
     });
   });
 

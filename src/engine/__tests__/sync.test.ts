@@ -22,6 +22,7 @@ import {
 } from '../../models/types';
 import {
   applyRemoteActions,
+  buildGPodderStateAction,
   buildPlayedStateActions,
   createSingleFlight,
   gpodderAddSubscribedAt,
@@ -112,7 +113,8 @@ import {
   serializeCloudBackupSnapshot,
   shouldAdoptRestoredCreditKey,
 } from '../storage/cloudBackupModel';
-import { computeEpisodeKey } from '../notes/notesModel';
+import { computeEpisodeKey, computePrivateEpisodeKey } from '../notes/notesModel';
+import { buildRestoredEpisode } from '../notes/archiveRestore';
 import {
   deriveFallbackGuid,
   fetchAndParseFeed,
@@ -728,6 +730,103 @@ describe('Live playback position (E06)', () => {
     assert.equal(backup.episodeStates.length, 1);
     assert.equal(backup.episodeStates[0].positionMs, 1_800_000);
   });
+});
+
+describe('Restored copies in gPodder and Nextcloud', () => {
+  function restored(privateFeed: boolean) {
+    const podcast = makePodcast({ feedUrl: privateFeed ? FEED + '?token=example' : FEED });
+    const { guid, mediaUrl } = makeEpisode();
+    const episodeKey = privateFeed
+      ? computePrivateEpisodeKey({ sourceUrl: podcast.feedUrl, guid, mediaUrl }).episodeKey
+      : computeEpisodeKey({ feedUrl: podcast.feedUrl, guid, mediaUrl });
+    const episode = buildRestoredEpisode({
+      item: { episodeKey, bytes: 100, archivedAtMs: T0, monthlyCostMicros: 1, isShared: false, status: 'active' },
+      podcastId: podcast.id,
+      file: { localFileUri: 'file:///archive-transfer_' + episodeKey + '_1.mp3', fileSizeBytes: 100 },
+      description: '',
+      nowMs: T0,
+    });
+    return { podcast, episode: { ...episode, positionMs: 42_000 } };
+  }
+
+  for (const privateFeed of [false, true]) {
+    it('skips every action and bulk mark for a restored ' + (privateFeed ? 'private' : 'public') + ' episode', () => {
+      const { podcast, episode } = restored(privateFeed);
+      for (const action of ['play', 'new', 'download', 'delete'] as const) {
+        assert.equal(buildGPodderStateAction({ podcast, episode, action, id: 'a', nowMs: T0 }), null);
+      }
+      const pods = new Map([[podcast.id, podcast]]);
+      for (const played of [false, true]) {
+        assert.deepEqual(buildPlayedStateActions([episode, makeEpisode()], pods, played, T0),
+          buildPlayedStateActions([makeEpisode()], pods, played, T0));
+      }
+      assert.equal(episode.positionMs, 42_000);
+    });
+  }
+
+  it('ignores restored actions before matching by URL or parking a pending state', () => {
+    const { episode } = restored(false);
+    const copy = remoteAction({ guid: episode.guid });
+    const fileOnly = remoteAction({ guid: undefined, episode: episode.mediaUrl });
+    const normal = remoteAction({ guid: 'other', episode: 'https://cdn.example.com/other.mp3' });
+    const pulled = [copy, normal, fileOnly];
+    assert.deepEqual(applyRemoteActions([makeEpisode(), episode], pulled, actionCtx),
+      { changed: [], unmatched: [normal] });
+    assert.deepEqual(pendingFromGPodderActions(pulled, [], T0).map(row => row.action), [normal]);
+  });
+
+  const first: SyncEpisodeAction = {
+    id: 'first', podcastUrl: FEED, episodeUrl: 'https://cdn.example.com/1.mp3', guid: 'g1',
+    timestamp: '2027-01-15T08:00:00', action: 'play', started: 0, position: 5, total: 42, synced: false,
+  };
+  const last = { ...first, id: 'last', episodeUrl: 'https://cdn.example.com/2.mp3', guid: 'g2' };
+  const { episode, podcast } = restored(true);
+  const legacy = { ...first, id: episode.id, podcastUrl: podcast.feedUrl, episodeUrl: episode.mediaUrl, guid: episode.guid };
+
+  it('refuses to serialize a restored GUID or a local enclosure on its own', () => {
+    assert.equal(toGPodderPayload({ ...first, guid: episode.guid }, 'd'), null);
+    assert.equal(toGPodderPayload({ ...legacy, guid: undefined }, 'd'), null);
+  });
+
+  it('keeps a transiently failed neighbor queued when a rejected batch retries individually', async (t) => {
+    const statuses = [422, 200, 503];
+    const posts: string[][] = [];
+    t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+      if (init.method === 'POST') {
+        posts.push(JSON.parse(String(init.body)).map((row: { guid: string }) => row.guid));
+        return new Response('{}', { status: statuses.shift() });
+      }
+      return new Response(JSON.stringify({ actions: [], timestamp: 1 }));
+    });
+    const config = { ...DEFAULT_GLOBAL_SETTINGS.gpodder, enabled: true, username: 'u', deviceId: 'd' };
+    const queue = [first, legacy, last];
+    const result = await performGPodderSync(config, 'pw', [], [], queue);
+    assert.deepEqual(posts, [['g1', 'g2'], ['g1'], ['g2']]);
+    assert.deepEqual(pruneAcknowledgedActions(queue, result.actionsUploaded), [last]);
+  });
+
+  for (const serverType of ['gpodder', 'nextcloud'] as const) {
+    it(serverType + ' settles legacy rows locally and preserves both neighboring payloads', async (t) => {
+      const posts: unknown[] = [];
+      t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+        if (init.method === 'POST') posts.push(JSON.parse(String(init.body)));
+        return new Response(JSON.stringify({ actions: [], timestamp: 1 }));
+      });
+      const config = { ...DEFAULT_GLOBAL_SETTINGS.gpodder, serverType, enabled: true, username: 'u', deviceId: 'd' };
+      const queue = [first, legacy, last];
+      const result = await performGPodderSync(config, 'pw', [], [], queue);
+      const expected = {
+        podcast: FEED, episode: first.episodeUrl, guid: 'g1', device: 'd', action: 'play',
+        timestamp: '2027-01-15T08:00:00', started: 0, position: 5, total: 42,
+      };
+      assert.deepEqual(posts, [[expected, { ...expected, episode: last.episodeUrl, guid: 'g2' }]]);
+      const newer = { ...last, position: 17 };
+      assert.deepEqual(pruneAcknowledgedActions([...queue, newer], result.actionsUploaded), [newer]);
+      const only = await performGPodderSync(config, 'pw', [], [], [legacy]);
+      assert.deepEqual(only.actionsUploaded, [legacy]);
+      assert.equal(posts.length, 1);
+    });
+  }
 });
 
 describe('gPodder apply and payload (E07-E10, E12, E15, E21, E23)', () => {
@@ -1411,7 +1510,11 @@ describe('gPodder apply and payload (E07-E10, E12, E15, E21, E23)', () => {
   it('Mark Unplayed survives a same-device echo and the lowest peer threshold', () => {
     const ep = makeEpisode({ positionMs: 3_059_000, updatedAt: T0 - 10 });
     const actions = buildPlayedStateActions([ep], new Map([['pod_1', makePodcast()]]), false, T0);
-    const echo = actions.map(a => toGPodderPayload(a, 'this-device'));
+    const echo = actions.map(a => {
+      const payload = toGPodderPayload(a, 'this-device');
+      assert.ok(payload);
+      return payload;
+    });
     for (const markPlayedThresholdPercent of [85, 90, 95, 98, 100]) {
       const { changed } = applyRemoteActions([ep], echo, { ...actionCtx, markPlayedThresholdPercent });
       assert.deepEqual(changed.map(e => [e.positionMs, e.isPlayed]), [[ep.positionMs, false]]);
@@ -1435,6 +1538,7 @@ describe('gPodder apply and payload (E07-E10, E12, E15, E21, E23)', () => {
     };
     for (const kind of ['new', 'download', 'delete'] as const) {
       const payload = toGPodderPayload({ ...action, action: kind }, 'dev');
+      assert.ok(payload);
       assert.ok(!('started' in payload) && !('position' in payload) && !('total' in payload));
     }
     assert.equal((toGPodderPayload({ ...action, action: 'play' }, 'dev') as { total?: number }).total, 10);

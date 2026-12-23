@@ -13,6 +13,7 @@ import {
   gpodderEpisodeUrlKey,
   gpodderGuidKey,
   GPodderRemoteEpisodeAction,
+  isLocalGPodderEpisode,
   parseGPodderTimestamp,
   RemoteActionContext,
 } from './gpodderSync';
@@ -217,6 +218,7 @@ export function pendingFromGPodderActions(
   const previousByKey = new Map(previous.map((p) => [p.key, p]));
   const byKey = new Map<string, PendingEpisodeState>();
   for (const action of actions) {
+    if (isLocalGPodderEpisode(action.guid, action.episode)) continue;
     const key = gpodderPendingKey(action);
     const prev = byKey.get(key)?.action ?? previousByKey.get(key)?.action;
     const ts = parseGPodderTimestamp(action.timestamp);

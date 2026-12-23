@@ -15,6 +15,7 @@
  *  - Keysend node fallback URI + copyable Boostagram TLV payload
  */
 
+import { isRestoredCopy } from '../notes/archiveIdentity';
 import { isPublicHostname } from '../utils/publicHost';
 import lightningWalletsConfig from './lightningWallets.json';
 
@@ -748,7 +749,7 @@ export function buildBoostagramPayload(params: BoostagramParams): BoostagramPayl
     podcast,
     url,
     ...(episode ? { episode } : {}),
-    ...(guid ? { guid } : {}),
+    ...(guid && !isRestoredCopy({ guid }) ? { guid } : {}),
     ...(ts !== undefined ? { ts } : {}),
     value_msat_total: cleanSats * 1000,
     ...(senderName ? { sender_name: senderName } : {}),
