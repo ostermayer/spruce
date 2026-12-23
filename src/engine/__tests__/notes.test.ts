@@ -4864,6 +4864,35 @@ describe('Markdown ownership and export privacy', () => {
     }
   });
 
+  it('playing a restored Archive copy leaves the public note and its file as they were', async () => {
+    const h = createNotesRuntimeHarness();
+    try {
+      const feedUrl = 'https://feeds.example.com/show.xml';
+      const guid = 'public-guid-1';
+      const key = computeEpisodeKey({ feedUrl, guid });
+      const publicNote = makeSampleNote({
+        episodeKey: key, feedUrl, episodeGuid: guid, mediaUrl: 'https://cdn.example.com/public-1.mp3', isPrivateFeed: false,
+      });
+      const saved = await h.notesStorage.NotesStorage.upsertNote(publicNote);
+      const store = readyStore(h, saved);
+      const copy = { id: `restored_${key}`, guid: `archived-copy:${key}`, podcastId: 'public-show', mediaUrl: 'file:///pine_media/copy.mp3' };
+      h.pineStoreState.podcasts = [{ id: 'public-show', title: publicNote.podcastTitle, feedUrl, settings: {} }];
+      h.pineStoreState.episodes = [copy];
+      const listenedAt = publicNote.listenedAt + 5000;
+      const after = await store.getState().onEpisodeListened({
+        ...publicNote, episodeId: copy.id, episodeGuid: copy.guid, mediaUrl: copy.mediaUrl, listenedAt,
+      });
+      const row = await h.notesStorage.NotesStorage.getNoteById(key);
+      assert.equal(after?.episodeKey, key);
+      assert.equal(row?.listenedAt, listenedAt);
+      assert.equal(row?.isPrivateFeed, false);
+      assert.equal(row?.episodeId, publicNote.episodeId);
+      assert.match(fs.readFileSync(location(h, row!.localMdFilename!), 'utf8'), /feed_url: .*feeds\.example\.com/);
+    } finally {
+      h.cleanup();
+    }
+  });
+
   it('uses the note’s own subscription when a public show syndicates the same audio', async () => {
     const h = createNotesRuntimeHarness();
     try {

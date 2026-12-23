@@ -132,7 +132,7 @@ import {
   writeNoteMarkdownFile,
 } from './notesStorage';
 import { noteFileName, splitNotePath } from './noteFilePaths';
-import { isPrivatePersonalNote, withNotePrivacy } from './notePrivacy';
+import { fromArchive, isPrivatePersonalNote, withNotePrivacy } from './notePrivacy';
 import { renderPersonalOnlyMarkdown } from './personalNotes';
 import { isPublicWebMediaUrl } from '../utils/mediaAccess';
 import { ArchiveLinkResult, archiveLinkFailure } from './archiveLink';
@@ -3032,7 +3032,8 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           const refreshed: EpisodeNote = {
             ...existing,
             listenedAt: Math.max(existing.listenedAt, input.listenedAt),
-            episodeId: input.episodeId ?? existing.episodeId,
+            // An Archive copy played is not where this note came from.
+            episodeId: fromArchive({ ...input, episodeKey }) ? existing.episodeId : input.episodeId ?? existing.episodeId,
             updatedAt: Date.now(),
           };
           const saved = await persistNote(refreshed);

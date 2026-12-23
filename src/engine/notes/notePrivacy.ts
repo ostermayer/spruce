@@ -17,7 +17,7 @@ interface OwnSubscription {
   episode?: { guid: string };
 }
 
-function fromArchive(source: PersonalSource): boolean {
+export function fromArchive(source: Pick<PersonalSource, 'podcastId' | 'episodeId' | 'episodeKey'>): boolean {
   return source.podcastId === ARCHIVE_PLAYBACK_PODCAST_ID ||
     source.episodeId === restoredEpisodeId(source.episodeKey) ||
     source.episodeId === archivePlaybackEpisodeId(source.episodeKey);
@@ -33,7 +33,8 @@ function hasPrivateRecord(note: EpisodeSource, own?: OwnSubscription, stored?: E
   const podcast = own?.podcast;
   return [note, stored].some((n) => n &&
     (n.isPrivateFeed || n.privateSourceHash || fromArchive(n) || isRestoredCopyGuid(n.episodeGuid))) ||
-    isRestoredCopyGuid(own?.episode?.guid) ||
+    // A copy in the library says nothing of the feed a note recorded public before it.
+    ((note.isPrivateFeed ?? stored?.isPrivateFeed) !== false && isRestoredCopyGuid(own?.episode?.guid)) ||
     Boolean(podcast && (podcast.isImportedMedia ||
       classifyFeedPrivacy(podcast.feedUrl, podcast.settings, { tokenPathListed: true })));
 }
