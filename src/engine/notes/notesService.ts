@@ -3661,11 +3661,14 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       const isPrivateFeed = personalSourceIsPrivate(input);
       if (!trimmed) {
         // Keep the last privacy fact on the episode before removing the personal row.
-        await NotesStorage.deletePersonalNote(input.episodeKey, isPrivateFeed);
+        const rememberPrivate = existingSpruce
+          ? withNotePrivacy(withLibraryPrivacy(existingSpruce), { ...input, isPrivateFeed }).isPrivateFeed === true
+          : isPrivateFeed;
+        await NotesStorage.deletePersonalNote(input.episodeKey, rememberPrivate);
         set((s) => {
           const next = { ...s.personalNotes };
           delete next[input.episodeKey];
-          const updated = isPrivateFeed && existingSpruce
+          const updated = rememberPrivate && existingSpruce
             ? notesSlice(s.notes.map((n) => n.episodeKey === input.episodeKey ? { ...n, isPrivateFeed: true } : n))
             : {};
           return { ...updated, personalNotes: next };
