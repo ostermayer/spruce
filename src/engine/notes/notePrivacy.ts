@@ -39,10 +39,9 @@ function hasPrivateRecord(note: EpisodeSource, own?: OwnSubscription, stored?: E
 }
 
 /** Signs that also come from a token-shaped address no public listing clears today. */
-function hasPrivateSign(note: EpisodeSource, personal?: PersonalSource | null, own?: OwnSubscription, stored?: EpisodeSource): boolean {
+function hasPrivateSign(note: EpisodeSource, personal?: PersonalSource | null, own?: OwnSubscription): boolean {
   const podcast = own?.podcast;
-  return Boolean(note.authenticatedFeed || stored?.authenticatedFeed) ||
-    Boolean(personal && isPrivatePersonalNote({ ...personal, feedUrl: personal.feedUrl || note.feedUrl })) ||
+  return Boolean(personal && isPrivatePersonalNote({ ...personal, feedUrl: personal.feedUrl || note.feedUrl })) ||
     Boolean(podcast && classifyFeedPrivacy(podcast.feedUrl, podcast.settings));
 }
 
@@ -51,6 +50,7 @@ function hasPrivateSign(note: EpisodeSource, personal?: PersonalSource | null, o
  * Audio-only restrictions still apply at export without reclassifying a public feed.
  * A note recorded public at a token-shaped address was keyed while that address was listed:
  * a listing gone since hides it in exports, but never re-keys the note (ADR-047).
+ * `authenticatedFeed` is this function's own export-only answer: it is kept, never read as proof.
  */
 export function withNotePrivacy<T extends EpisodeSource>(
   note: T,
@@ -61,7 +61,7 @@ export function withNotePrivacy<T extends EpisodeSource>(
   if (note.isPrivateFeed) return note;
   if (hasPrivateRecord(note, own, stored)) return { ...note, isPrivateFeed: true };
   const recordedPublic = (note.isPrivateFeed ?? stored?.isPrivateFeed) === false;
-  if (hasPrivateSign(note, personal, own, stored)) {
+  if (hasPrivateSign(note, personal, own)) {
     return recordedPublic && classifyFeedShape(note.feedUrl) === 'path-token'
       ? { ...note, isPrivateFeed: false, authenticatedFeed: true }
       : { ...note, isPrivateFeed: true };

@@ -445,6 +445,17 @@ describe('a note recorded public keeps its server key (ADR-047)', () => {
     }
   });
 
+  it('a signed audio link the note once had never re-keys it at a later save', () => {
+    const plain = { ...note, feedUrl: 'https://feeds.example.com/show.xml' };
+    const signed = { ...plain, mediaUrl: 'https://cdn.example.com/e1.mp3?token=0123456789abcdef0123456789abcdef' };
+    const saved = withNotePrivacy(plain, null, undefined, signed);
+    assert.equal(isPrivateNoteSource(saved as unknown as EpisodeNote), true);
+    for (const again of [withNotePrivacy(saved), withNotePrivacy(plain, null, undefined, saved)]) {
+      assert.equal(again.isPrivateFeed, false);
+      assert.equal(isPrivateNoteSource(again as unknown as EpisodeNote), true);
+    }
+  });
+
   it('a login, a private address or an Archive copy still turns the record private', () => {
     const own = { podcast: { feedUrl, settings: { username: 'me' } } };
     assert.equal(withNotePrivacy(note, null, own).isPrivateFeed, true);
