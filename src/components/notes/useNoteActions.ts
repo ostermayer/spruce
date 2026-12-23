@@ -11,6 +11,7 @@ import {
   PersonalNote,
   playClipFromNote,
   playOrRedownloadFromNote,
+  PRIVATE_EXTERNAL_OPEN_REFUSED_MESSAGE,
   shareNoteMarkdownFile,
   sharePersonalNoteMarkdownFile,
   usePineNotesStore,
@@ -225,6 +226,10 @@ export function useNoteActions(onNeedCredits: (suggestedUsd?: number) => void) {
           Alert.alert('Already Downloaded', `"${note.episodeTitle}" is already on this device.`);
           return;
         }
+        if (res.action === 'private_link_refused') {
+          Alert.alert('Episode Unavailable', res.message || PRIVATE_EXTERNAL_OPEN_REFUSED_MESSAGE);
+          return;
+        }
         if (res.action === 'needs_resubscribe') {
           Alert.alert(
             'Redownload Episode',
@@ -246,6 +251,16 @@ export function useNoteActions(onNeedCredits: (suggestedUsd?: number) => void) {
                     if (retry.action === 'played') router.push('/player');
                     else if (retry.action === 'downloaded') {
                       Alert.alert('Download Started', `Redownloading "${note.episodeTitle}"…`);
+                    } else if (retry.action === 'already_downloaded') {
+                      Alert.alert(
+                        'Already Downloaded',
+                        `"${note.episodeTitle}" is already on this device.`
+                      );
+                    } else if (retry.action === 'private_link_refused') {
+                      Alert.alert(
+                        'Episode Unavailable',
+                        retry.message || PRIVATE_EXTERNAL_OPEN_REFUSED_MESSAGE
+                      );
                     }
                   } catch (innerErr) {
                     Alert.alert(
@@ -269,7 +284,16 @@ export function useNoteActions(onNeedCredits: (suggestedUsd?: number) => void) {
                 playOrRedownloadFromNote(note, {
                   mode: 'download',
                   bypassWifiCheck: true,
-                }).catch(() => {});
+                })
+                  .then((retry) => {
+                    if (retry.action === 'private_link_refused') {
+                      Alert.alert(
+                        'Episode Unavailable',
+                        retry.message || PRIVATE_EXTERNAL_OPEN_REFUSED_MESSAGE
+                      );
+                    }
+                  })
+                  .catch(() => {});
               },
             },
           ]);
@@ -289,6 +313,10 @@ export function useNoteActions(onNeedCredits: (suggestedUsd?: number) => void) {
         router.push('/player');
         return;
       }
+      if (res.action === 'private_link_refused') {
+        Alert.alert('Clip Unavailable', res.message || PRIVATE_EXTERNAL_OPEN_REFUSED_MESSAGE);
+        return;
+      }
       if (res.action === 'needs_resubscribe') {
         Alert.alert(
           'Play Audio Clip',
@@ -303,6 +331,12 @@ export function useNoteActions(onNeedCredits: (suggestedUsd?: number) => void) {
                     allowResubscribe: true,
                   });
                   if (retry.action === 'played') router.push('/player');
+                  else if (retry.action === 'private_link_refused') {
+                    Alert.alert(
+                      'Clip Unavailable',
+                      retry.message || PRIVATE_EXTERNAL_OPEN_REFUSED_MESSAGE
+                    );
+                  }
                 } catch (innerErr) {
                   Alert.alert(
                     'Clip Unavailable',
@@ -343,10 +377,16 @@ export function useNoteActions(onNeedCredits: (suggestedUsd?: number) => void) {
   );
 
   const shareClipLink = useCallback(async (note: EpisodeNote, clip: NoteAudioClip) => {
-    const { episode, podcast } = findOwnLibraryEpisodeForNote(note);
-    const archivedEpisodes = usePineNotesStore.getState().archivedEpisodes;
-    const isArchivedCopy = archivedEpisodes.some((item) => item.episodeKey === note.episodeKey);
-    const message = buildShareClipMessage({ note, clip, podcast, episode, isArchivedCopy });
+    const state = usePineNotesStore.getState();
+    const live = state.notesByKey[note.episodeKey] ?? note;
+    const message = buildShareClipMessage({
+      note: live,
+      clip,
+      ...findOwnLibraryEpisodeForNote(live),
+      personal: state.personalNotes[live.episodeKey],
+      personalNotesLoadFailed: state.personalNotesLoadFailed,
+      isArchivedCopy: state.archivedEpisodes.some((item) => item.episodeKey === live.episodeKey),
+    });
     if (!message) {
       Alert.alert('Share Link Unavailable', 'This clip cannot be shared as a public web link.');
       return;

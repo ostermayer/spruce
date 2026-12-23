@@ -12,6 +12,7 @@
  *  - Strict schema validation on backup restore before any mutation occurs
  */
 
+import { isRestoredCopyGuid } from '../notes/archiveIdentity';
 import { backupSubscriptions, type DeferredSubscription, shareablePendingStates, shareablePlaylists, syncsAsSubscription } from '../library/hiddenShows';
 import {
   Episode,
@@ -62,7 +63,7 @@ export interface GPodderSyncResult {
   remoteActions: GPodderRemoteEpisodeAction[];
   subscriptionsPushed: boolean;
   actionsUploadedIds: string[];
-  /** The exact queued rows the server accepted; a same-id row queued later is not acknowledged. */
+  /** Exact rows to retire, including local copies and permanent server rejections. */
   actionsUploaded: SyncEpisodeAction[];
   subscriptionsTimestamp: number;
   actionsTimestamp: number;
@@ -189,8 +190,15 @@ export async function testGPodderConnection(
 // gpodder.net drops malformed rows with 400/422; any other failure is transient and retried.
 const PERMANENT_ACTION_REJECTIONS = new Set([400, 422]);
 
+// Older phones can supply a local file URL even when the server drops the GUID.
+export function isLocalGPodderEpisode(guid: string | undefined, episodeUrl: string): boolean {
+  return isRestoredCopyGuid(guid) ||
+    (typeof episodeUrl === 'string' && /^file:\/\//i.test(episodeUrl.trim()));
+}
+
 /** Play-only fields make gpodder.net silently discard `new`, `download` and `delete` actions. */
 export function toGPodderPayload(action: SyncEpisodeAction, deviceId: string) {
+  if (isLocalGPodderEpisode(action.guid, action.episodeUrl)) return null;
   const base = {
     podcast: action.podcastUrl,
     episode: action.episodeUrl,
@@ -203,16 +211,17 @@ export function toGPodderPayload(action: SyncEpisodeAction, deviceId: string) {
   return { ...base, started: action.started, position: action.position, total: action.total };
 }
 
+type GPodderPayload = NonNullable<ReturnType<typeof toGPodderPayload>>;
+
 async function postEpisodeActions(
   url: string,
   headers: Record<string, string>,
-  actions: SyncEpisodeAction[],
-  deviceId: string
+  payloads: GPodderPayload[]
 ): Promise<Response> {
   const res = await fetchSyncWithTimeout(url, {
     method: 'POST',
     headers,
-    body: JSON.stringify(actions.map((a) => toGPodderPayload(a, deviceId))),
+    body: JSON.stringify(payloads),
   });
   // Do NOT advance the pull cursor from a POST response — only GET pulls move it.
   await res.text().catch(() => {});
@@ -220,7 +229,7 @@ async function postEpisodeActions(
 }
 
 /**
- * Uploads queued actions and returns the rows the server accepted or permanently rejected.
+ * Retires local rows from older versions without posting them, even on individual retries.
  * A permanently rejected batch is retried row by row so one bad row cannot block the queue.
  */
 async function uploadEpisodeActions(
@@ -229,19 +238,26 @@ async function uploadEpisodeActions(
   actions: SyncEpisodeAction[],
   deviceId: string
 ): Promise<SyncEpisodeAction[]> {
-  const res = await postEpisodeActions(url, headers, actions, deviceId);
+  const settled = new Set<SyncEpisodeAction>();
+  const batch: { action: SyncEpisodeAction; payload: GPodderPayload }[] = [];
+  for (const action of actions) {
+    const payload = toGPodderPayload(action, deviceId);
+    if (payload) batch.push({ action, payload });
+    else settled.add(action);
+  }
+  if (batch.length === 0) return actions;
+  const res = await postEpisodeActions(url, headers, batch.map(row => row.payload));
   if (res.ok) return actions;
   if (!PERMANENT_ACTION_REJECTIONS.has(res.status)) {
     throw new Error(`Episode action upload failed (HTTP ${res.status})`);
   }
-  if (actions.length === 1) return actions;
-  const settled: SyncEpisodeAction[] = [];
-  for (const action of actions) {
-    const single = await postEpisodeActions(url, headers, [action], deviceId);
+  if (batch.length === 1) return actions;
+  for (const { action, payload } of batch) {
+    const single = await postEpisodeActions(url, headers, [payload]);
     if (!single.ok && !PERMANENT_ACTION_REJECTIONS.has(single.status)) break;
-    settled.push(action);
+    settled.add(action);
   }
-  return settled;
+  return actions.filter(action => settled.has(action));
 }
 
 export async function performGPodderSync(
@@ -315,7 +331,7 @@ export async function performGPodderSync(
     subscriptionsPushed = true;
   }
 
-  // 3. Upload local episode playback actions — only acknowledge rows the server accepted
+  // 3. Upload episode actions and acknowledge only settled rows.
   const actionsUploaded =
     pendingActions.length > 0
       ? await uploadEpisodeActions(endpoints.actionsPostUrl, headers, pendingActions, config.deviceId)
@@ -406,6 +422,7 @@ export function selectLatestStateActions(
   const byEpisodeUrl = new Map<string, GPodderRemoteEpisodeAction>();
   for (const action of actions) {
     if (!action?.podcast || !STATE_ACTIONS.has(action.action)) continue;
+    if (isLocalGPodderEpisode(action.guid, action.episode)) continue;
     if (action.guid) keepNewer(byGuid, gpodderGuidKey(action.podcast, action.guid), action);
     if (action.episode) {
       keepNewer(byEpisodeUrl, gpodderEpisodeUrlKey(action.podcast, action.episode), action);
@@ -490,7 +507,8 @@ export function buildGPodderStateAction(params: {
   startedSec?: number;
   positionSec?: number;
   totalSec?: number;
-}): SyncEpisodeAction {
+}): SyncEpisodeAction | null {
+  if (isLocalGPodderEpisode(params.episode.guid, params.episode.mediaUrl)) return null;
   const isPlay = params.action === 'play';
   return {
     id: params.id,
@@ -513,7 +531,7 @@ export function buildPlayedStateActions(
   played: boolean,
   nowMs: number
 ): SyncEpisodeAction[] {
-  const actions: SyncEpisodeAction[] = [];
+  const actions: (SyncEpisodeAction | null)[] = [];
   for (const episode of changed) {
     const podcast = podcastById.get(episode.podcastId);
     if (!podcast || !syncsAsSubscription(podcast)) continue;
@@ -537,14 +555,14 @@ export function buildPlayedStateActions(
       }));
     }
   }
-  return actions;
+  return actions.filter(action => action !== null);
 }
 
 function ackKey(action: SyncEpisodeAction): string {
   return `${action.id}|${action.timestamp}|${action.action}|${action.position ?? ''}`;
 }
 
-/** Removes only the exact rows the server accepted; a newer row with the same id stays queued. */
+/** Removes only the exact settled rows. A newer row with the same id stays queued. */
 export function pruneAcknowledgedActions(
   queue: SyncEpisodeAction[],
   acknowledged: SyncEpisodeAction[]

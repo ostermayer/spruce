@@ -38,6 +38,7 @@ import {
   NotesStorage,
   NoteTranscriptSegment,
   playOrRedownloadFromNote,
+  PRIVATE_EXTERNAL_OPEN_REFUSED_MESSAGE,
   shareNoteMarkdownFile,
   sharePersonalNoteMarkdownFile,
   stripAdSegmentsFromTranscript,
@@ -404,6 +405,10 @@ export default function NoteDetailScreen() {
           Alert.alert('Already Downloaded', `"${note.episodeTitle}" is already on this device.`);
           return;
         }
+        if (res.action === 'private_link_refused') {
+          Alert.alert('Episode Unavailable', res.message || PRIVATE_EXTERNAL_OPEN_REFUSED_MESSAGE);
+          return;
+        }
         if (res.action === 'needs_resubscribe') {
           Alert.alert(
             'Redownload Episode',
@@ -425,6 +430,16 @@ export default function NoteDetailScreen() {
                     if (retry.action === 'played') router.push('/player');
                     else if (retry.action === 'downloaded') {
                       Alert.alert('Download Started', `Downloading "${note.episodeTitle}"…`);
+                    } else if (retry.action === 'already_downloaded') {
+                      Alert.alert(
+                        'Already Downloaded',
+                        `"${note.episodeTitle}" is already on this device.`
+                      );
+                    } else if (retry.action === 'private_link_refused') {
+                      Alert.alert(
+                        'Episode Unavailable',
+                        retry.message || PRIVATE_EXTERNAL_OPEN_REFUSED_MESSAGE
+                      );
                     }
                   } catch (innerErr) {
                     Alert.alert(
@@ -448,7 +463,16 @@ export default function NoteDetailScreen() {
                 playOrRedownloadFromNote(note, {
                   mode: 'download',
                   bypassWifiCheck: true,
-                }).catch(() => {});
+                })
+                  .then((retry) => {
+                    if (retry.action === 'private_link_refused') {
+                      Alert.alert(
+                        'Episode Unavailable',
+                        retry.message || PRIVATE_EXTERNAL_OPEN_REFUSED_MESSAGE
+                      );
+                    }
+                  })
+                  .catch(() => {});
               },
             },
           ]);

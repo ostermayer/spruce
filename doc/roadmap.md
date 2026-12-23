@@ -73,7 +73,7 @@ This order is a proposal for the owner. Nothing here is approved for a version y
 
 | # | Item | Why at this place |
 |---|---|---|
-| 1 | Two privacy fixes from "Deferred findings" | Both are marked high priority: the archive key in a restored episode's GUID, and the external open of a private media link. |
+| 1 | Two privacy fixes from "Deferred findings" | Both have high priority. Harden restored copy identifiers and review how private media links open in other apps. |
 | 2 | Battery and efficiency pass | It helps every listener, and the 1.0.6 device gate already needs phones and battery measurements. |
 | 3 | Smart Speed stage 2 | It completes the fix for clipped words. It also needs an iPhone measurement, and a battery baseline first. |
 | 4 | Reuse results across feed changes | It stops repeated cost for the same recording, and automatic chapters can build on it. |
@@ -181,6 +181,7 @@ Details are in [CHANGELOG.md](../CHANGELOG.md) and [decisions.md](decisions.md).
 
 | Id | Question |
 |---|---|
+| Sync | Should gPodder and Nextcloud include private subscriptions and their listening history by default, or let listeners choose which feeds to sync? |
 | E17 | Restore: an authoritative replace (current) or a newest-wins merge? Should restored states spread to Pear peers as the newest revision? |
 | E20 | Cloud backup with every category off: delete the existing snapshot (privacy, current) or keep it until the user deletes it (recovery)? |
 | E32 | Must a URL import obey Wi-Fi Only Downloads with a confirm, like Download Now? Today it skips the Wi-Fi check, the download slots and Cancel. |
@@ -200,6 +201,7 @@ Details are in [CHANGELOG.md](../CHANGELOG.md) and [decisions.md](decisions.md).
 
 | Area | Item |
 |---|---|
+| Notes | Coordinate Markdown replacement with other apps and sync providers so an edit made during export survives. |
 | Client / Backend | LLM Caching & Model-Cost Audit open items (deferred beyond Round 1 ADR-056; require paid eval or owner decision): (1) feed-move (`adoptMovedFeedUrl`) local note fallback by `episodeId`/`(podcastId, episodeGuid)` and cross-scheme `http://`/`https://` key lookup (audit #3 / #5); (2) persistent search caches, Super Search typing debounce tuning, and Add-tab directory expansion gating when direct results are abundant (audit #7 / #16); (3) Pear P2P sync and manual JSON backup support for `episode_notes`, `ad_timestamps_cache`, and `video_align_cache_v2` (audit #13); (4) moving `video_align_cache_v2`, `video_show_offsets_v1`, and `video_show_miss_v1` out of non-backed-up `pine_podcasts.db` into OS-backed-up `pine_notes.db` (audit #11 follow-up); (5) prompt-text and model-eval caching optimizations (audit #8 prompt parts, #15, #16). |
 | Client | Persisted ad-free finals, persisted ad-ask holds, and `ensureAdTimestampsForEpisode` early returns (removed from ADR-056 A3, needs its own design; review round 1: Astra F6, F7, F8, F9, F10, F11; DeepSeek F3): source-provenance isolation between private-note and public episode ad finals, consistent memory/SQLite clearing on empty finals, provisional vs authoritative ad-final revalidation, duration provenance on legacy migrated rows, honoring explicit server `retryAfterSec` on `too_long`, non-blocking concurrent hash + free lookup on cold downloaded playback, and rejecting unreadable `ad_segments_json` rows from ad-free verdicts. |
 | Client | Notes AI Search AbortSignal plumbing, local-day `nowIso`, and RAM `/search-expand` LRU (removed from ADR-056 A4, needs its own design; review round 1: Astra F3, F4, F12 Notes expand cache, F15; GLM F1; DeepSeek F2, F4): wallet-generation scoping and clearing across all key restore/adoption/disconnect paths so one key's cached result or 402 balance never leaks to another, decoupling UI cancellation from accepted paid request settlement and scheduler retry accounting, synchronous removal of aborted in-flight entries, and DST-safe midnight timezone offset calculation. |
@@ -225,7 +227,7 @@ Details are in [CHANGELOG.md](../CHANGELOG.md) and [decisions.md](decisions.md).
 | Client | `normalizeCreditTopupMethod` (`spending.ts`) maps an unknown stored method to `'lightning'`, so Credits & Spending can label a top-up "Lightning" on iOS or a Google Play install. Fix: a neutral label for unknown methods. (1.0.2 audit F7.) |
 | Client | A stale gPodder removal unsubscribes a show the listener subscribed to again later, and writes a fresh Pear tombstone. The removal path predates ADR-040. |
 | Backend | Check the app’s behavior when billing, Archive or public feed verification is temporarily unavailable. |
-| Client | Privacy, high priority, separate fix: a restored private copy puts the full archive key in its episode GUID (`buildRestoredEpisode` in `archiveRestore.ts`, via `restoredEpisodeGuid`), and the GUID reaches Pear sync, Cloud Backup and the gPodder play payload. |
+| Client | Harden restored copy identifiers after 1.0.6 (high priority). Give all restored copies opaque episode IDs, GUIDs and transfer filenames. Keep the Archive lookup in a device-only SQLite table. Migrate existing copies without losing downloads, playback position, bookmarks, playlists, Notes matching or Archive recovery. Exclude restored copies from Pear sync, Cloud Backup and manual backups. |
 | Client | Mid-play archive recovery (the playback status listener in `usePineStore`) can resume a stream after the listener paused from the lock screen, CarPlay or a headset: those pauses reach the player, not the store, so a recovery started before them still loads and plays the archived copy. An in-app Pause cancels it. |
 | Client | CarPlay shows no message when an archive play is refused for payment. |
 | Client | A backup restore rechecks the local wallet's live balance just before it adopts the backup key. Today it checks once before the server check, so a purchase or top-up that credits the local key meanwhile is still replaced by a verified backup key. |
@@ -238,6 +240,8 @@ Details are in [CHANGELOG.md](../CHANGELOG.md) and [decisions.md](decisions.md).
 | Client | A lock-screen, CarPlay or headset pause during a load is dropped, and the loaded episode plays (round 6 review, DeepSeek F1). It predates Continuous Play. |
 | Client | **Privacy, high priority (separate fix).** The Notes last-resort fallback (`playOrRedownloadFromNote` in `notesService.ts`, episode aged off its feed) opens `note.mediaUrl` in an external app with no private-source check (`isPrivateSourceForSharing`), so a subscriber token in a private feed's media link can reach the browser (round 5 review, Hy4 F1). It predates Continuous Play. Fix: refuse the external open for a private source and say why. |
 | Client | A note keyed locally by its audio path (no GUID, or no feed) still cannot follow a changed audio path on its own: a new path is another note, so Retry and backfill keep the old link (never a double charge). The failed note now tells the listener to delete it and capture the episode again if Retry keeps failing (`failedNoteRecaptureHint`); Retry itself is unchanged. |
+| Client | A note recorded public stays private once it is saved while its show has a login (privacy round 2, GLM F1). If the login is removed later and the server job has expired, Retry uses the private key and can charge again. The mark is deliberate: without it, later exports of a removed show could carry a login feed's address. A fix must keep that protection, for example by recording the login apart from the note's key, for notes that are not ready too (round 3, DeepSeek F2), and when My Notes written on an Archive copy is deleted after such a show is removed (round 4, DeepSeek F1). |
+| Client | Use the clip link rule (`isPublicWebMediaUrl`) for audio links in Markdown exports, clip quotes and clip requests too (privacy round 4, DeepSeek F3). Today they use the shorter list in `isPrivateEpisodeForNotes`. Decide first what happens to clips of public shows with signed audio links. |
 | Native | NAT-22: the Android OPML intent filter also claims every `text/xml` and `application/xml` file. A narrower filter can hide OPML files in some file managers; needs an Android device check. |
 | Native | NAT-24: every play, pause or speed change rebuilds all CarPlay lists. Needs a head unit to see whether scroll position resets. |
 | Native | NAT-25: the Now Playing template can be pushed twice (native tap handler and JS `showNowPlaying`). Needs a head unit. |

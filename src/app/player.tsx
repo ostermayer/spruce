@@ -4118,7 +4118,7 @@ export default function PlayerScreen() {
           onClose={() => setZapModalVisible(false)}
           valueBlock={effectiveValueBlock}
           podcastTitle={showTitle}
-          feedUrl={podcast?.feedUrl ?? ''}
+          podcast={podcast}
           episodeTitle={episode.title}
           episodeGuid={episode.guid}
           zapTarget="episode"

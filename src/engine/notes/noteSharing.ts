@@ -13,6 +13,7 @@ import {
   NoteAudioClip,
   PersonalNote,
 } from './notesModel';
+import { withNotePrivacy } from './notePrivacy';
 import { withPersonalSection } from './personalNotes';
 
 /**
@@ -25,9 +26,10 @@ export function resolveExportMarkdown(
   bookmarks?: BookmarkLike[],
   personal?: PersonalNote | null
 ): string {
-  const stored = note.notesMarkdown?.trim() ? note.notesMarkdown : '';
-  const needsFresh = (bookmarks && bookmarks.length > 0) || !stored || isPrivateNoteSource(note);
-  const base = needsFresh ? generateNoteMarkdown(note, bookmarks) : stored;
+  const source = withNotePrivacy(note, personal);
+  const stored = source.notesMarkdown?.trim() ? source.notesMarkdown : '';
+  const needsFresh = (bookmarks && bookmarks.length > 0) || !stored || isPrivateNoteSource(source);
+  const base = needsFresh ? generateNoteMarkdown(source, bookmarks) : stored;
   return withPersonalSection(base, personal);
 }
 

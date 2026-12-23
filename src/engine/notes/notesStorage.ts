@@ -53,8 +53,11 @@ import {
   NotesPricingInfo,
   NotesWalletState,
   PersonalNote,
+  markdownBelongsToEpisode,
+  privateMarkdownKey,
   resolveUniqueNoteFilename,
 } from './notesModel';
+import { withNotePrivacy } from './notePrivacy';
 import { resolveExportMarkdown } from './noteSharing';
 import { mergePendingTopup } from './pendingTopups';
 import { migrateNotesDatabase } from './notesSchema';
@@ -202,21 +205,19 @@ async function resolveUniqueFileInDir(
     } catch {
       existingContent = '';
     }
-    if (
-      existingContent.length > 0 &&
-      resolveUniqueNoteFilename(candidateName, episodeKey, existingContent) === candidateName
-    ) {
+    if (markdownBelongsToEpisode(existingContent, episodeKey)) {
       return { fileName: candidateName, file: candidateFile, ownedExisting: true, existingContent };
     }
     if (attempt === 0) {
-      const keyed = resolveUniqueNoteFilename(baseFileName, episodeKey, existingContent || 'other');
-      candidateName = keyed !== candidateName ? keyed : `${stem} (2).md`;
+      candidateName = resolveUniqueNoteFilename(baseFileName, episodeKey, existingContent);
     } else {
       candidateName = `${stem} (${attempt + 2}).md`;
     }
   }
   const fallbackName = `${stem} (${episodeKey.slice(0, 8)}-${Date.now()}).md`;
-  return { fileName: fallbackName, file: new File(parentDir, fallbackName), ownedExisting: false, existingContent: '' };
+  const file = new File(parentDir, fallbackName);
+  if (file.exists) throw new Error('Could not find a free note filename.');
+  return { fileName: fallbackName, file, ownedExisting: false, existingContent: '' };
 }
 
 /**
@@ -234,47 +235,49 @@ export async function writeNoteMarkdownFile(
     const basePath =
       note.localMdFilename ||
       relativeNotePath(folderForNewNote(note, others ?? []), noteFileName(note));
-    const markdown = resolveExportMarkdown(note, bookmarks, personal);
+    const source = withNotePrivacy(note, personal);
+    const markdown = resolveExportMarkdown(source, bookmarks, personal);
+    // A cached public body can predate frontmatter. Mark only our permanent copy,
+    // keeping the bytes shared by the listener unchanged.
+    const fileMarkdown = markdownBelongsToEpisode(markdown, note.episodeKey)
+      ? markdown
+      : '---\nepisode_key: ' + JSON.stringify(isPrivateNoteSource(source) ? privateMarkdownKey(note.episodeKey) : note.episodeKey) + '\n---\n\n' + markdown;
 
     const initial = resolveNoteFile(rootDir, basePath);
     ensureDirExists(initial.parentDir);
 
-    // Verify episode_key ownership in a loop so multi-collisions never overwrite another note.
-    const resolved = await resolveUniqueFileInDir(
-      initial.parentDir,
-      initial.fileName,
-      note.episodeKey
-    );
-    const filename = initial.folder
-      ? relativeNotePath(initial.folder, resolved.fileName)
-      : resolved.fileName;
-
     const tmpName = `.${note.episodeKey.slice(0, 12)}-${Date.now()}-${++mdTmpCounter}.tmp`;
     const tmpFile = new File(initial.parentDir, tmpName);
     const tmpUri = tmpFile.uri;
-    let moved = false;
+    tmpFile.create({ overwrite: false });
+    let keepTemporary = false;
     try {
-      tmpFile.create({ overwrite: true });
-      await tmpFile.write(markdown);
-      await tmpFile.move(resolved.file, { overwrite: true });
-      moved = true;
-    } catch (err) {
-      // If overwrite-move failed after removing the target, write directly so no file is lost.
+      await tmpFile.write(fileMarkdown);
+      // Another note may have taken the name while the temporary file was being written.
+      const resolved = await resolveUniqueFileInDir(initial.parentDir, initial.fileName, note.episodeKey);
       try {
-        if (!resolved.file.exists) {
-          resolved.file.create({ overwrite: true });
-          await resolved.file.write(markdown);
-          moved = true;
+        await tmpFile.move(resolved.file, { overwrite: resolved.ownedExisting });
+      } catch (err) {
+        // An overwrite move can fail after removing the old file. Only fill an empty slot.
+        if (resolved.file.exists) throw err;
+        keepTemporary = true;
+        resolved.file.create({ overwrite: false });
+        try {
+          await resolved.file.write(fileMarkdown);
+          keepTemporary = false;
+        } catch (writeError) {
+          // The complete temporary copy is now the only recovery path.
+          if ((await resolved.file.text().catch(() => null)) === '') resolved.file.delete();
+          throw writeError;
         }
-      } catch {
-        // Rethrow original error below
       }
-      if (!moved) {
-        throw err;
-      }
+      const filename = initial.folder
+        ? relativeNotePath(initial.folder, resolved.fileName)
+        : resolved.fileName;
+      return { uri: resolved.file.uri, filename, markdown };
     } finally {
-      // `File.move` updates `tmpFile.uri` to the destination on success; only clean up the temp path.
-      if (tmpFile.uri === tmpUri && tmpFile.uri !== resolved.file.uri) {
+      // A successful move updates the temporary file's URI to the destination.
+      if (!keepTemporary && tmpFile.uri === tmpUri) {
         try {
           if (tmpFile.exists) tmpFile.delete();
         } catch {
@@ -282,8 +285,6 @@ export async function writeNoteMarkdownFile(
         }
       }
     }
-
-    return { uri: resolved.file.uri, filename, markdown };
   });
 }
 
@@ -294,17 +295,18 @@ export async function ensureNoteMarkdownFile(
   personal?: PersonalNote | null
 ): Promise<{ uri: string; filename: string; markdown: string }> {
   const hasPersonal = Boolean(personal?.markdown.trim());
+  note = withNotePrivacy(note, personal);
   if ((bookmarks && bookmarks.length > 0) || hasPersonal) {
     return writeNoteMarkdownFile(note, bookmarks, others, personal);
   }
   const rootDir = getPineNotesDirectory();
-  // Private notes are rewritten so files saved by older versions lose their private URLs.
+  // Regenerate older private exports with the current frontmatter and privacy rules.
   if (note.localMdFilename && !isPrivateNoteSource(note)) {
     const existing = resolveNoteFile(rootDir, note.localMdFilename).file;
     if (existing.exists) {
       const existingText = await existing.text().catch(() => '');
       // Regenerate if a previously deleted My Notes section still lingers in the cached file.
-      if (existingText && !/^## My Notes$/m.test(existingText)) {
+      if (markdownBelongsToEpisode(existingText, note.episodeKey) && !/^## My Notes$/m.test(existingText)) {
         const markdown = note.notesMarkdown?.trim() ? note.notesMarkdown : existingText;
         return { uri: existing.uri, filename: note.localMdFilename, markdown };
       }
@@ -313,20 +315,17 @@ export async function ensureNoteMarkdownFile(
   return writeNoteMarkdownFile(note, undefined, others, null);
 }
 
-export function deleteNoteMarkdownFile(filename: string | undefined): void {
-  if (!filename) return;
-  try {
-    const rootDir = getPineNotesDirectory();
-    const { parentDir, file, folder } = resolveNoteFile(rootDir, filename);
-    if (file.exists) {
+export function deleteNoteMarkdownFile(filename: string, episodeKey: string): Promise<void> {
+  return runMdWriteSerialized(async () => {
+    try {
+      const { parentDir, file, folder } = resolveNoteFile(getPineNotesDirectory(), filename);
+      if (!file.exists || !markdownBelongsToEpisode(await file.text(), episodeKey)) return;
       file.delete();
+      if (folder && parentDir.exists && parentDir.list().length === 0) parentDir.delete();
+    } catch {
+      // Leave unreadable files alone. File cleanup must not block a database deletion.
     }
-    if (folder && parentDir.exists && parentDir.list().length === 0) {
-      parentDir.delete();
-    }
-  } catch {
-    // Non-fatal cleanup error
-  }
+  });
 }
 
 /**
@@ -335,6 +334,13 @@ export function deleteNoteMarkdownFile(filename: string | undefined): void {
  * only after its file exists at the target.
  */
 export async function moveLegacyNoteFiles(
+  notes: EpisodeNote[],
+  save: (note: EpisodeNote, fromFilename: string) => Promise<boolean>
+): Promise<number> {
+  return runMdWriteSerialized(() => moveLegacyFilesInOrder(notes, save));
+}
+
+async function moveLegacyFilesInOrder(
   notes: EpisodeNote[],
   save: (note: EpisodeNote, fromFilename: string) => Promise<boolean>
 ): Promise<number> {
@@ -359,17 +365,15 @@ export async function moveLegacyNoteFiles(
       if (!src.file.exists) {
         if (initialDst.file.exists) {
           const existingContent = await initialDst.file.text().catch(() => '');
-          if (
-            existingContent.length > 0 &&
-            resolveUniqueNoteFilename(initialDst.fileName, note.episodeKey, existingContent) ===
-              initialDst.fileName
-          ) {
+          if (markdownBelongsToEpisode(existingContent, note.episodeKey)) {
             if (await save({ ...live, localMdFilename: move.to }, move.from)) movedCount++;
           }
         }
         continue;
       }
 
+      const srcContent = await src.file.text();
+      if (!markdownBelongsToEpisode(srcContent, note.episodeKey)) continue;
       ensureDirExists(initialDst.parentDir);
       const resolved = await resolveUniqueFileInDir(
         initialDst.parentDir,
@@ -381,35 +385,15 @@ export async function moveLegacyNoteFiles(
         : resolved.fileName;
 
       if (resolved.ownedExisting) {
-        const srcContent = await src.file.text().catch(() => '');
-        if (srcContent && srcContent === resolved.existingContent) {
-          try {
-            src.file.delete();
-          } catch {
-            // ignore stale source cleanup error
-          }
-        } else if (srcContent) {
-          // Keep the newer source content rather than losing an edit made before move finished.
-          await src.file.move(resolved.file, { overwrite: true });
-        }
+        // Neither path proves which version is newer. Preserve both if they differ.
+        if (srcContent !== resolved.existingContent) continue;
+        src.file.delete();
       } else {
-        await src.file.move(resolved.file);
+        await src.file.move(resolved.file, { overwrite: false });
       }
 
-      const saved = await save({ ...live, localMdFilename: finalTo }, move.from);
-      if (saved) {
-        movedCount++;
-      } else {
-        // Note was deleted or concurrently replaced while moving; clean up destination if unreferenced.
-        const after = await NotesStorage.getNoteById(move.episodeKey);
-        if (!after && resolved.file.exists) {
-          try {
-            resolved.file.delete();
-          } catch {
-            // ignore
-          }
-        }
-      }
+      // If the row changed during the move, leave the file for a later recovery.
+      if (await save({ ...live, localMdFilename: finalTo }, move.from)) movedCount++;
     } catch {
       // Skip failing file so remaining notes still migrate safely.
     }
@@ -873,11 +857,11 @@ export const NotesStorage = {
     return selectNote(await getNotesDb(), idOrKey);
   },
 
-  async upsertNote(note: EpisodeNote, others?: readonly EpisodeNote[]): Promise<EpisodeNote> {
-    let noteToPersist = note;
+  async upsertNote(note: EpisodeNote, others?: readonly EpisodeNote[], skipMarkdown = false): Promise<EpisodeNote> {
 
     // Preserve a foldered path written by background migration while this note was in memory.
     const existingRow = await NotesStorage.getNoteById(note.episodeKey);
+    let noteToPersist = withNotePrivacy(note, null, undefined, existingRow ?? undefined);
     if (
       existingRow?.localMdFilename &&
       splitNotePath(existingRow.localMdFilename).folder &&
@@ -887,13 +871,13 @@ export const NotesStorage = {
     }
 
     // Permanently save Markdown `.md` file whenever a note is ready
-    if (noteToPersist.status === 'ready') {
+    if (noteToPersist.status === 'ready' && !skipMarkdown) {
       try {
         const peerNotes =
           others ?? (noteToPersist.localMdFilename ? undefined : await NotesStorage.loadAllNotes());
-        const personal = await NotesStorage.getPersonalNoteByKey(noteToPersist.episodeKey).catch(
-          () => null
-        );
+        // A failed read must not erase My Notes or its privacy facts from the file.
+        const personal = await NotesStorage.getPersonalNoteByKey(noteToPersist.episodeKey);
+        noteToPersist = withNotePrivacy(noteToPersist, personal);
         // Keep `episode_notes.notes_markdown` free of `## My Notes` so exports never double-prepend.
         const baseMarkdown = resolveExportMarkdown(noteToPersist, undefined, null);
         const written = await writeNoteMarkdownFile(
@@ -942,7 +926,7 @@ export const NotesStorage = {
   async deleteNote(idOrKey: string): Promise<void> {
     const existing = await this.getNoteById(idOrKey);
     if (existing?.localMdFilename) {
-      deleteNoteMarkdownFile(existing.localMdFilename);
+      await deleteNoteMarkdownFile(existing.localMdFilename, existing.episodeKey);
     }
     await runSerialized(async () => {
       const db = await getNotesDb();
@@ -968,9 +952,13 @@ export const NotesStorage = {
     return note;
   },
 
-  async deletePersonalNote(episodeKey: string): Promise<void> {
+  async deletePersonalNote(episodeKey: string, rememberPrivate: boolean): Promise<void> {
     await runSerialized(async () => {
-      await deletePersonalNoteRow(await getNotesDb(), episodeKey);
+      const db = await getNotesDb();
+      if (rememberPrivate) {
+        await db.runAsync('UPDATE episode_notes SET is_private_feed = 1 WHERE episode_key = ?', [episodeKey]);
+      }
+      await deletePersonalNoteRow(db, episodeKey);
     });
   },
 
