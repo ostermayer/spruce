@@ -34,8 +34,8 @@ import { getBacklogIndex, isBacklogEpisode } from '../engine/library/backlog';
 import { useIsArchivedCopy } from './useArchivePlayback';
 
 const STATUS_DOT_SIZE = 12;
-/** The box PlayStatusDot draws in. */
-const STATUS_GLYPH_BOX = STATUS_DOT_SIZE + 4;
+/** The playing speaker; the loading sign takes the same width, so the glyphs after it stay put. */
+const SPEAKER_ICON_SIZE = 15;
 
 /** VoiceOver reads the row as one button, so the row label carries the Archived badge. */
 function describeRow(
@@ -132,7 +132,7 @@ export const EpisodeRow = React.memo(function EpisodeRow({
     isBacklogEpisode(episode, getBacklogIndex(s.podcasts, s.episodes))
   );
   const isArchivedCopy = useIsArchivedCopy(episode, podcast);
-  const isLoading = usePlaybackLoading(isCurrentEpisode);
+  const isLoading = usePlaybackLoading(isCurrentEpisode ? episode.id : undefined);
   const metaRaised = useContentAppFactor() > 1;
   const downloadProgress =
     liveProgress !== undefined ? liveProgress : episode.downloadProgress;
@@ -488,9 +488,9 @@ export const EpisodeRow = React.memo(function EpisodeRow({
       <View style={styles.bottomRow}>
         <View style={styles.leftGlyphs}>
           {isLoading ? (
-            <PlaybackLoadingIndicator size={STATUS_GLYPH_BOX} color={theme.colors.accent} />
+            <PlaybackLoadingIndicator size={SPEAKER_ICON_SIZE} color={theme.colors.accent} />
           ) : isCurrentEpisode && isPlaying ? (
-            <Ionicons name="volume-high" size={15} color={theme.colors.accent} />
+            <Ionicons name="volume-high" size={SPEAKER_ICON_SIZE} color={theme.colors.accent} />
           ) : isBacklog ? (
             <View style={styles.statusDotPlaceholder} />
           ) : (
@@ -617,8 +617,8 @@ const styles = StyleSheet.create({
   },
   // Same box as PlayStatusDot, so the glyphs after it do not shift.
   statusDotPlaceholder: {
-    width: STATUS_GLYPH_BOX,
-    height: STATUS_GLYPH_BOX,
+    width: STATUS_DOT_SIZE + 4,
+    height: STATUS_DOT_SIZE + 4,
   },
   rightMeta: {
     fontSize: 13,

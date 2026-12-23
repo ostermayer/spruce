@@ -439,6 +439,7 @@ function createHarness(platformOS: 'ios' | 'android' = 'ios', options: HarnessOp
       seekToMs: (positionMs: number, generation?: number) => Promise<boolean>;
       getGeneration: () => number;
       getActiveEpisodeId: () => string | null;
+      setAwaitingSoundListener: (cb: (episodeId: string | null) => void) => void;
       takeStartCorrection: (gen: number) => number | undefined;
     };
   };
@@ -3035,13 +3036,15 @@ describe('audioController Android audio access for Smart Speed', () => {
   });
 });
 
-describe('audioController reports a silent wait for sound as buffering', () => {
+describe('audioController says which episode the listener waits to hear', () => {
   async function startEpisode(startPositionMs = 0, platformOS: 'ios' | 'android' = 'ios') {
     const h = createHarness(platformOS);
-    const seen: Record<string, unknown>[] = [];
-    h.controller.setStatusListener((s) => seen.push(s));
-    await h.controller.loadAndPlay({
-      episode: makeEpisode(),
+    const waits: (string | null)[] = [];
+    const statuses: Record<string, unknown>[] = [];
+    h.controller.setAwaitingSoundListener((episodeId) => waits.push(episodeId));
+    h.controller.setStatusListener((s) => statuses.push(s));
+    const load = (id: string) => h.controller.loadAndPlay({
+      episode: makeEpisode({ id }),
       podcast: makePodcast(),
       startPositionMs,
       playbackRate: 1.0,
@@ -3049,64 +3052,141 @@ describe('audioController reports a silent wait for sound as buffering', () => {
       skipBackwardSeconds: 15,
       autoPlay: true,
     });
+    // As on a phone: a new item is not loaded, so a start seek waits for its first status.
+    await load('one');
     const ap = h.getAudioPlayer()!;
-    const emit = (over: Record<string, unknown>) =>
+    ap.isLoaded = false;
+    await load('one');
+    ap.isLoaded = true;
+    let live: Record<string, unknown> = {};
+    const status = () => ({ ...ap.currentStatus, ...live });
+    const waitsAfter = (over: Record<string, unknown>) => {
       ap.emit('playbackStatusUpdate', { ...ap.currentStatus, ...over });
-    const isBufferingAfter = (over: Record<string, unknown>) => {
-      emit(over);
-      return seen.at(-1)?.isBuffering;
+      return waits.at(-1) ?? null;
     };
-    return { h, ap, seen, emit, isBufferingAfter };
-  }
-
-  it('is buffering while a wanted stream waits, also when the native flag is false after a start seek', async () => {
-    const fromStart = await startEpisode();
-    assert.equal(fromStart.isBufferingAfter({ playing: false, isBuffering: true }), true);
-    assert.equal(fromStart.isBufferingAfter({ playing: true }), false, 'sound has started');
-    fromStart.h.controller.dispose();
-
-    const resumed = await startEpisode(600_000);
-    assert.equal(resumed.isBufferingAfter({ playing: false, isBuffering: false }), true);
-    assert.equal(resumed.seen.at(-1)?.isPlaying, false);
-    resumed.h.controller.dispose();
-  });
-
-  it('is not buffering after a pause, a finish or an error, whatever the native flag says', async () => {
-    const { h, isBufferingAfter } = await startEpisode();
-    isBufferingAfter({ playing: true });
-    h.controller.pause();
-    assert.equal(isBufferingAfter({ playing: false, isBuffering: true }), false, 'paused, buffer empty');
-    h.controller.play();
-    assert.equal(isBufferingAfter({ playing: false, isBuffering: true }), true, 'played again');
-    assert.equal(isBufferingAfter({ playing: false, isBuffering: true, error: 'offline' }), false);
-    h.controller.play();
-    assert.equal(isBufferingAfter({ playing: false, isBuffering: true, didJustFinish: true }), false);
-    h.controller.dispose();
-  });
-
-  it('keeps an Android rebuffer buffering, although its status still says playing', async () => {
-    const { h, isBufferingAfter } = await startEpisode(0, 'android');
-    isBufferingAfter({ playing: true });
-    assert.equal(isBufferingAfter({ playing: true, isBuffering: true, isLoaded: false }), true);
-    h.controller.dispose();
-  });
-
-  it('applies the same rule to the status sent on return to the foreground', async () => {
-    const { h, ap, seen, isBufferingAfter } = await startEpisode();
-    const returnToApp = () => {
+    /** The app returns to the foreground and reads the player, which now says `over`. */
+    const waitsOnReturn = (over: Record<string, unknown>) => {
+      live = over;
+      const read = Object.getOwnPropertyDescriptor(ap, 'currentStatus')!;
+      const snapshot = status();
+      Object.defineProperty(ap, 'currentStatus', { configurable: true, get: () => snapshot });
       h.controller.setAppInBackground(true);
       h.controller.setAppInBackground(false);
-      return seen.at(-1)?.isBuffering;
+      Object.defineProperty(ap, 'currentStatus', read);
+      return waits.at(-1) ?? null;
     };
-    isBufferingAfter({ playing: false, isBuffering: true });
-    ap.playing = false;
-    assert.equal(returnToApp(), true, 'still waiting for the first sound');
-    ap.playing = true;
-    isBufferingAfter({ playing: true });
-    ap.playing = false; // paused from the lock screen; its own status has not arrived yet
-    assert.equal(returnToApp(), false, 'an outside pause is not a wait');
+    return { h, waits, statuses, load, waitsAfter, waitsOnReturn };
+  }
+
+  const SOUND = { playing: true, isBuffering: false };
+  const REBUFFER = { playing: false, isBuffering: true };
+  const SILENT = { playing: false, isBuffering: false };
+
+  it('waits from the load through a start seek until the first sound', async () => {
+    for (const startMs of [0, 600_000]) {
+      const { h, waits, waitsAfter } = await startEpisode(startMs);
+      assert.equal(waits.at(-1), 'one', 'before any status');
+      if (startMs) {
+        assert.equal(waitsAfter(REBUFFER), 'one');
+        assert.equal(waitsAfter(SILENT), 'one', 'ready: the start seek begins');
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(waitsAfter(SILENT), 'one', 'the seek has landed, its status comes after Play');
+      } else assert.equal(waitsAfter(REBUFFER), 'one');
+      assert.equal(waitsAfter(SOUND), null);
+      assert.equal(waitsAfter(REBUFFER), 'one', 'a stall later on');
+      h.controller.dispose();
+    }
+  });
+
+  it('hands the native buffering flag on unchanged, also on return to the foreground', async () => {
+    const { h, statuses, waitsAfter, waitsOnReturn } = await startEpisode(600_000);
+    waitsAfter(SILENT); // starts the seek
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(waitsAfter(SILENT), 'one');
+    assert.equal(statuses.at(-1)?.isBuffering, false, 'waiting, but the flag is the player\'s');
     h.controller.pause();
-    assert.equal(returnToApp(), false);
+    assert.equal(waitsAfter(REBUFFER), null);
+    assert.equal(statuses.at(-1)?.isBuffering, true, 'paused, but the flag is the player\'s');
+    assert.equal(waitsOnReturn({ playing: true, isBuffering: true, isLoaded: false }), null);
+    assert.deepEqual([statuses.at(-1)?.isPlaying, statuses.at(-1)?.isBuffering], [true, true]);
+    h.controller.dispose();
+  });
+
+  it('stops waiting on a pause, a finish, a new load and a stop', async () => {
+    const { h, waits, load, waitsAfter } = await startEpisode();
+    h.controller.pause();
+    assert.equal(waits.at(-1), null);
+    assert.equal(waitsAfter(SOUND), null);
+    assert.equal(waitsAfter(REBUFFER), null, 'one queued playing status is no resume');
+    h.controller.play();
+    assert.equal(waits.at(-1), 'one');
+    assert.equal(waitsAfter({ ...REBUFFER, didJustFinish: true }), null);
+    waits.length = 0;
+    await load('two');
+    assert.equal(waits.at(-1), 'two');
+    h.controller.stopAndClear();
+    assert.equal(waits.at(-1), null);
+    h.controller.dispose();
+  });
+
+  it('F2: an outside pause during a rebuffer ends the wait', async () => {
+    const { h, waitsAfter, waitsOnReturn } = await startEpisode();
+    waitsAfter(SOUND);
+    assert.equal(waitsAfter(REBUFFER), 'one');
+    assert.equal(waitsAfter(SILENT), null, 'its own status');
+    waitsAfter(SOUND);
+    waitsAfter(SOUND); // resumed from the lock screen
+    assert.equal(waitsAfter(REBUFFER), 'one', 'a stall after an outside resume');
+    assert.equal(waitsOnReturn(SILENT), null, 'seen on return to the app');
+    h.controller.play();
+    h.controller.pause();
+    h.controller.play(); // GLM F1: resumed in the app, and silent
+    assert.equal(waitsAfter(REBUFFER), 'one');
+    assert.equal(waitsAfter(SILENT), null, 'an outside pause in the silent wait after a resume');
+    h.controller.play(); // DeepSeek F1: iOS paused with an empty buffer still says buffering
+    const paused = { ...REBUFFER, timeControlStatus: 'paused' };
+    assert.equal(waitsAfter(paused), 'one', 'queued from before Play');
+    assert.equal(waitsAfter({ ...REBUFFER, timeControlStatus: 'waitingToPlayAtSpecifiedRate' }), 'one');
+    assert.equal(waitsAfter(paused), null);
+    h.controller.dispose();
+  });
+
+  it('F3: a failed stream never waits again until real sound or a new load', async () => {
+    const { h, waits, load, waitsAfter, waitsOnReturn } = await startEpisode(0, 'android');
+    const idle = { playing: false, isBuffering: false, isLoaded: false, error: null };
+    assert.equal(waitsAfter({ ...idle, error: 'Source error' }), null);
+    h.controller.play();
+    assert.equal(waitsAfter(idle), null);
+    assert.equal(waitsOnReturn(idle), null);
+    await load('one');
+    assert.equal(waits.at(-1), 'one', 'a new load of the same episode');
+    waitsAfter({ ...idle, error: 'Source error' });
+    h.controller.play();
+    waitsAfter(SOUND);
+    assert.equal(waitsAfter(REBUFFER), 'one', 'it recovered');
+    h.controller.dispose();
+  });
+
+  it('F4: Play after a pause before the data came waits at once, with no new status', async () => {
+    const { h, waits, waitsAfter } = await startEpisode();
+    h.controller.pause();
+    assert.equal(waitsAfter(REBUFFER), null);
+    h.controller.play();
+    assert.equal(waits.at(-1), 'one');
+    waitsAfter(SOUND);
+    h.controller.pause();
+    waits.length = 0;
+    h.controller.play();
+    assert.deepEqual(waits, [], 'a resume with data in hand waits for nothing');
+    h.controller.dispose();
+  });
+
+  it('an outside pause before the first sound ends the wait on return to the app', async () => {
+    const { h, waitsAfter, waitsOnReturn } = await startEpisode();
+    waitsAfter(REBUFFER);
+    const waiting = 'waitingToPlayAtSpecifiedRate';
+    assert.equal(waitsOnReturn({ ...REBUFFER, timeControlStatus: waiting }), 'one');
+    assert.equal(waitsOnReturn({ ...REBUFFER, timeControlStatus: 'paused' }), null);
     h.controller.dispose();
   });
 });

@@ -443,6 +443,13 @@ export interface PlaybackState {
   usingAlternateMedia: boolean;
   isPlaying: boolean;
   isBuffering: boolean;
+  /**
+   * Display only: the audio episode whose sound the listener waits for, or null. Only
+   * `PlaybackLoading.tsx` (the loading sign of the row and the mini player) may read it. Taps,
+   * listening time, Notes, sync, CarPlay and the lock screen use `isPlaying` and `isBuffering`.
+   * The controller alone sets it, so its load, pause and stop clear it wherever they come from.
+   */
+  awaitingSoundEpisodeId: string | null;
   positionMs: number;
   durationMs: number;
   playbackSpeed: number;
@@ -2473,7 +2480,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     deadArchiveSource = { gen, message, resumeMs };
     // Stop the player too, so its own status can't report playing on a dead source.
     audioController.pause();
-    set((s) => ({ playback: { ...s.playback, isPlaying: false, isBuffering: false, playbackError: message } }));
+    set((s) => ({ playback: { ...s.playback, isPlaying: false, playbackError: message } }));
   };
 
   /**
@@ -4225,7 +4232,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     // The outgoing episode's pause status must not wipe the reason away.
     stickyPlaybackError = true;
     streamErrorMark = null;
-    set((s) => ({ playback: { ...s.playback, isPlaying: false, isBuffering: false, playbackError: msg } }));
+    set((s) => ({ playback: { ...s.playback, isPlaying: false, playbackError: msg } }));
     recordLog('warn', 'Playback', `${logLabel}: ${msg}`);
   };
 
@@ -4737,6 +4744,10 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     lastAppSeek?.handback && lastAppSeek.gen === status.generation && !status.error &&
     !status.isPlaying && Date.now() - lastAppSeek.atMs < APP_SEEK_LANDING_LIMIT_MS;
 
+  audioController.setAwaitingSoundListener((awaitingSoundEpisodeId) =>
+    set((s) => ({ playback: { ...s.playback, awaitingSoundEpisodeId } }))
+  );
+
   // Wire unified native audio + video playback status updates
   audioController.setStatusListener((rawStatus) => {
     const state = get();
@@ -4835,7 +4846,6 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             positionMs: status.positionMs,
             durationMs: effectiveDuration,
             isPlaying: false,
-            isBuffering: false,
             sleepTimer: { type: 'off' },
             sleepRemainingMs: null,
           },
@@ -4871,7 +4881,6 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             positionMs: status.positionMs,
             durationMs: effectiveDuration,
             isPlaying: false,
-            isBuffering: false,
             sleepTimer: { type: 'off' },
             sleepRemainingMs: null,
           },
@@ -5594,6 +5603,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       usingAlternateMedia: false,
       isPlaying: false,
       isBuffering: false,
+      awaitingSoundEpisodeId: null,
       positionMs: 0,
       durationMs: 0,
       playbackSpeed: DEFAULT_GLOBAL_SETTINGS.defaultPlaybackSpeed,
@@ -9731,7 +9741,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       const selection = resolveNextEpisodeSelection(currentId ?? '', state, { allowLoop: true });
       if (!selection.nextId) {
         audioController.pause();
-        set((s) => ({ playback: { ...s.playback, isPlaying: false, isBuffering: false } }));
+        set((s) => ({ playback: { ...s.playback, isPlaying: false } }));
         return;
       }
       const nextId = selection.nextId;

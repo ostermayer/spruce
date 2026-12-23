@@ -155,7 +155,7 @@ export const MiniPlayerBar = React.memo(function MiniPlayerBar({
     return ep ? findPodcastById(s.podcasts, ep.podcastId) : undefined;
   });
   const isPlaying = usePineStore((s) => wantsPlayback(s.playback));
-  const isLoading = usePlaybackLoading(active);
+  const isLoading = usePlaybackLoading(active ? episode?.id : undefined);
   const activeMediaType = usePineStore((s) => s.playback.activeMediaType);
   const theme = usePineTheme();
   const sidePadding = useHorizontalSafeArea();

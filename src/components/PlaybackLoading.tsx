@@ -2,24 +2,34 @@ import React, { useEffect, useState } from 'react';
 import { ActivityIndicator, StyleSheet, View } from 'react-native';
 import { usePineStore } from '../store/usePineStore';
 
-/** A start or stall shorter than this shows no spinner, so ordinary starts never flash one. */
+/** A wait for sound shorter than this shows no spinner, so ordinary starts never flash one. */
 export const LOADING_INDICATOR_DELAY_MS = 300;
 /** `ActivityIndicator` size="small" on iOS, which ignores a numeric size. */
 const SMALL_SPINNER_SIZE = 20;
 
-/** Whether to show that the current episode is loading. Position ticks never re-render the caller. */
-export function usePlaybackLoading(watching: boolean): boolean {
-  const isBuffering = usePineStore((s) => watching && s.playback.isBuffering);
-  const [isDelayOver, setIsDelayOver] = useState(false);
+/**
+ * Whether to show that this episode, the current one, waits for its sound (audio only). Position
+ * ticks never re-render the caller. The delay belongs to one episode, so the next starts its own.
+ */
+export function usePlaybackLoading(episodeId: string | undefined): boolean {
+  const waitingId = usePineStore(({ playback }) =>
+    episodeId !== undefined &&
+    playback.currentEpisodeId === episodeId &&
+    playback.activeMediaType === 'audio' &&
+    playback.awaitingSoundEpisodeId === episodeId
+      ? episodeId
+      : null
+  );
+  const [delayOverFor, setDelayOverFor] = useState<string | null>(null);
   useEffect(() => {
-    if (!isBuffering) return;
-    const timer = setTimeout(() => setIsDelayOver(true), LOADING_INDICATOR_DELAY_MS);
+    if (waitingId === null) return;
+    const timer = setTimeout(() => setDelayOverFor(waitingId), LOADING_INDICATOR_DELAY_MS);
     return () => {
       clearTimeout(timer);
-      setIsDelayOver(false);
+      setDelayOverFor(null);
     };
-  }, [isBuffering]);
-  return isBuffering && isDelayOver;
+  }, [waitingId]);
+  return waitingId !== null && delayOverFor === waitingId;
 }
 
 /** A spinner in the box of the icon it replaces, so nothing around it moves. */

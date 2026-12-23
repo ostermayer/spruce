@@ -29,9 +29,19 @@ Re-exports from `chapterNavigation.ts`: `findActiveChapterIndex` (also as `getAc
 
 Status events carry `PlaybackStatusCallbackPayload` (`generation`, `episodeId`, `positionMs`, `durationMs`, `isPlaying`, `didJustFinish`, `effectivePlaybackRate`, `error`, ...). Each `loadAndPlay` increments `generation`. The store ignores events whose generation is not current. The controller also drops events from the previous item before the new one is in place (`playbackGuards.ts`).
 
-For audio, `isBuffering` means "play is wanted and there is no sound yet", not the native flag (`isAudioAwaited`): that flag is false after a start seek and true after a pause with an empty buffer. It is false after a pause, a finish or an error. Android reports `playing` during a rebuffer, so there the native flag still counts. Video keeps its own rule.
+`isBuffering` is the native flag, for accounting, taps and the full player. It does not say whether the listener waits: for audio it is false after a start seek and true after a pause with an empty buffer.
 
-`usePlaybackLoading` (`components/PlaybackLoading.tsx`) turns it into the spinner of the current episode's row and the mini player, after 300 ms (`LOADING_INDICATOR_DELAY_MS`), so an ordinary start shows none. A tap during loading does what it did before: `wantsPlayback` does not count audio buffering, so once the store shows not playing, the tap plays again and never pauses.
+### Loading sign (`soundWait.ts`, pure; `components/PlaybackLoading.tsx`)
+
+`SoundWait` follows the loads, Play, Pause and native audio statuses, and tells the store which episode the listener waits to hear (`setAwaitingSoundListener` -> `playback.awaitingSoundEpisodeId`, or null). It is for display only: only `PlaybackLoading.tsx` reads it (a test checks this). Every load, pause and stop goes through the controller, so no store action clears it by hand.
+
+- It waits from Play until the first sound, through a start seek and in a later rebuffer.
+- It stops on a pause, a finish, an error, a stop or a new load. After an error it stays off until real sound or a new load, because Play on a failed item stays silent.
+- An outside pause (lock screen, headset, call) shows as a loaded item that is silent and not buffering after the player had acted on Play. With an empty buffer iOS still reports buffering; `timeControlStatus: 'paused'` tells it from a stall. Before the player acted on Play such a status can predate it (a start seek), so only the live status on return to the foreground counts then. Limit: Android reports a pause during a rebuffer as `playing`, like a stall, so the sign stays until data arrives.
+- Resuming an item that had data waits for nothing unless a status says it is out of data.
+- Video has no loading sign in the lists.
+
+`usePlaybackLoading` shows the spinner in the current episode's row and the mini player after 300 ms (`LOADING_INDICATOR_DELAY_MS`), counted per episode. A tap does what it did before: `wantsPlayback` does not count audio buffering.
 
 ## Next episode (`queueSelection.ts`, `queueEdits.ts`, `playlistQueue.ts`, `showContinuation.ts`, `showQueue.ts`, pure)
 

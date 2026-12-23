@@ -58,6 +58,7 @@
     "src/engine/playback/smartSpeedAccess.ts",
     "src/engine/utils/screenAlert.ts",
     "src/engine/playback/playbackGuards.ts",
+    "src/engine/playback/soundWait.ts",
     "src/engine/playback/speedSteps.ts",
     "src/engine/playback/volumeAdjustment.ts",
     "src/engine/library/libraryEdits.ts",

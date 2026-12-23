@@ -51,6 +51,7 @@ import { localFileExists } from '../downloads/downloadManager';
 import { resolveEpisodeArtwork } from '../utils/artwork';
 import { computePcmRms } from './pcmLevel';
 import { SilenceTrimmer } from './silenceTrimmer';
+import { SoundWait } from './soundWait';
 import {
   AUDIO_UPDATE_INTERVAL_MS,
   computeNativeSmartSpeedSamplingWanted,
@@ -186,6 +187,8 @@ class PinePlaybackController {
   private audioModeConfigured = false;
   private onStatusCallback: ((status: PlaybackStatusCallbackPayload) => void) | null =
     null;
+  private onAwaitingSound: ((episodeId: string | null) => void) | null = null;
+  private readonly soundWait = new SoundWait((episodeId) => this.onAwaitingSound?.(episodeId));
   private onSmartSpeedCallback: ((savedDeltaMs: number, isTrimming: boolean) => void) | null =
     null;
 
@@ -351,27 +354,6 @@ class PinePlaybackController {
     }
   }
 
-  /** The loaded item stopped after it played, and the app did not ask: AirPods, lock screen, a call. */
-  private pausedFromOutside(status: AudioStatus): boolean {
-    return (
-      this.lastAudioPlaying &&
-      status.isLoaded &&
-      !status.playing &&
-      !status.isBuffering &&
-      !status.didJustFinish
-    );
-  }
-
-  /**
-   * Play is wanted and there is no sound yet: opening, seeking to the start, or a rebuffer. The
-   * native flag alone is false after a start seek, and true after a pause with an empty buffer.
-   * It still counts while `playing`: Android reports both during a rebuffer.
-   */
-  private isAudioAwaited(status: AudioStatus): boolean {
-    if (!this.intendsToPlay || status.didJustFinish || status.error) return false;
-    return status.playing ? status.isBuffering : !this.pausedFromOutside(status);
-  }
-
   private emitAudioStatusNow(): void {
     if (this.activeBackend !== 'audio' || !this.activeEpisodeId || !this.audioPlayer) {
       return;
@@ -385,6 +367,7 @@ class PinePlaybackController {
       ) {
         return;
       }
+      if (!this.loadingEpisodeId) this.soundWait.onStatus(status, true);
       this.onStatusCallback?.({
         generation: this.generation,
         episodeId: this.activeEpisodeId,
@@ -392,7 +375,7 @@ class PinePlaybackController {
         positionMs: Math.round((status.currentTime || 0) * 1000),
         durationMs: Math.round((status.duration || 0) * 1000),
         isPlaying: Boolean(status.playing),
-        isBuffering: this.isAudioAwaited(status),
+        isBuffering: Boolean(status.isBuffering),
         isLoaded: Boolean(status.isLoaded),
         didJustFinish: false,
         effectivePlaybackRate: this.silenceTrimmer.getBaseRate(),
@@ -506,6 +489,11 @@ class PinePlaybackController {
 
   isOpeningRemoteVideo(): boolean {
     return Boolean(this.videoStart?.streaming && !this.videoStart.sourceGeneration);
+  }
+
+  /** Display only: the audio episode whose sound the listener waits for, or null (`soundWait.ts`). */
+  setAwaitingSoundListener(cb: (episodeId: string | null) => void): void {
+    this.onAwaitingSound = cb;
   }
 
   setSmartSpeedListener(
@@ -693,11 +681,18 @@ class PinePlaybackController {
           } else if (status.error) {
             this.intendsToPlay = false;
             this.idleSessionDeactivator.schedule(FINISH_IDLE_DEACTIVATE_MS);
-          } else if (this.pausedFromOutside(status)) {
+          } else if (
+            this.lastAudioPlaying &&
+            status.isLoaded &&
+            !status.isBuffering &&
+            !status.didJustFinish
+          ) {
+            // External pause (AirPods / Lock Screen / Bluetooth disconnect)
             this.intendsToPlay = false;
             this.idleSessionDeactivator.schedule(PAUSE_IDLE_DEACTIVATE_MS);
           }
           this.lastAudioPlaying = isEffectivelyPlaying;
+          this.soundWait.onStatus(status);
           this.syncSmartSpeedWithStatus(status, isEffectivelyPlaying);
 
           // Re-apply playback rate once per generation after native preparation completes
@@ -782,7 +777,7 @@ class PinePlaybackController {
             positionMs: Math.round((status.currentTime || 0) * 1000),
             durationMs: Math.round((status.duration || 0) * 1000),
             isPlaying: status.playing,
-            isBuffering: this.isAudioAwaited(status),
+            isBuffering: status.isBuffering,
             isLoaded: status.isLoaded,
             didJustFinish,
             effectivePlaybackRate: this.silenceTrimmer.getBaseRate(),
@@ -1049,6 +1044,7 @@ class PinePlaybackController {
     if (!this.audioPlayer) return;
     if (this.pendingBaseRate) this.applyExpectedAudioRate();
     this.audioPlayer.play();
+    this.soundWait.playStarted();
   }
 
   /** Keep one native player, media session and Android service binding across item changes. */
@@ -1276,6 +1272,7 @@ class PinePlaybackController {
     const superseded = { generation: gen, effectiveRate: params.playbackRate, superseded: true, playingLocal: false };
     this.startGuard.begin(gen, params.startCheck ?? null);
     this.loadingEpisodeId = params.episode.id;
+    this.soundWait.clear();
     this.seekCancelled = false;
     this.idleSessionDeactivator.cancel();
     try {
@@ -1300,6 +1297,7 @@ class PinePlaybackController {
     this.smartSpeedAwaitsPlayback = false;
     this.rateUnconfirmed = false;
     this.activeEpisodeId = params.episode.id;
+    if (!session) this.soundWait.load(params.episode.id, effectiveAutoPlay);
     if (params.volumeAdjustment !== undefined) {
       this.baseVolume = volumeFromAdjustment(params.volumeAdjustment);
     }
@@ -1552,6 +1550,7 @@ class PinePlaybackController {
     this.videoStart?.cancel();
     this.videoStart = null;
     this.activeEpisodeId = null;
+    this.soundWait.clear();
     this.loadingEpisodeId = null;
     this.pendingSeekMs = null;
     this.startGuard.cancel();
@@ -1614,6 +1613,7 @@ class PinePlaybackController {
       return;
     }
     if (!this.audioPlayer) return;
+    this.soundWait.play();
     configureSpokenAudioSession();
     if (this.lastVolume < targetVolume) {
       this.audioPlayer.volume = targetVolume;
@@ -1627,6 +1627,7 @@ class PinePlaybackController {
 
   pause(options?: { deactivateImmediately?: boolean }): void {
     this.nativePlayAttempt++;
+    this.soundWait.pause();
     const session = this.videoStart;
     if (session) {
       session.stopWatch();
@@ -1664,6 +1665,7 @@ class PinePlaybackController {
     this.videoStart?.cancel();
     this.videoStart = null;
     this.activeEpisodeId = null;
+    this.soundWait.clear();
     this.loadingEpisodeId = null;
     this.pendingSeekMs = null;
     this.startGuard.cancel();
