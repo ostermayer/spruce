@@ -3980,6 +3980,14 @@ interface NotesRuntimeHarness {
   };
   setDbRunError: (err: Error | null) => void;
   sharedFiles: string[];
+  openedUrls: string[];
+  alerts: {
+    title: string;
+    message?: string;
+    buttons?: { text?: string; style?: string; onPress?: () => unknown }[];
+  }[];
+  routerPushes: string[];
+  bumpPlayIntent: () => void;
   setBeforeMoveHook: (fn: ((srcPath: string, destPath: string) => void) | null) => void;
   /** Runs before every file write; throw from it to fail the write. */
   setBeforeWriteHook: (fn: ((filePath: string) => void) | null) => void;
@@ -3998,6 +4006,11 @@ interface NotesRuntimeHarness {
     episodes?: Record<string, unknown>[];
     /** The library's podcasts as the player store holds them. */
     podcasts?: Record<string, unknown>[];
+    /** Optional store action overrides for Notes play/redownload tests. */
+    refreshPodcast?: (podcastId: string, force?: boolean) => Promise<void>;
+    subscribeToFeed?: (feedUrl: string, credentials?: unknown, options?: unknown) => Promise<void>;
+    downloadEpisode?: (episodeId: string, options?: unknown) => Promise<void>;
+    playEpisode?: (episodeId: string, options?: unknown) => Promise<void>;
     /** Fires subscribed `usePineStore` listeners (e.g. `watchNetworkRecovery`) with a previous snapshot. */
     emitChange?: (prev: Record<string, unknown>) => void;
     /** The native DAI decoder: absent unless a test sets one. */
@@ -4118,6 +4131,22 @@ interface NotesRuntimeHarness {
       note: EpisodeNote,
       clip: { title: string; startSec: number; endSec: number; quote?: string }
     ) => Promise<{ method: string; filename?: string; reason?: string }>;
+    playOrRedownloadFromNote: (
+      note: EpisodeNote,
+      options: {
+        mode: 'play' | 'download';
+        startPositionSec?: number;
+        clipEndMs?: number;
+        bypassWifiCheck?: boolean;
+        allowResubscribe?: boolean;
+      }
+    ) => Promise<{ action: string; episodeId?: string; message?: string }>;
+    playClipFromNote: (
+      note: EpisodeNote,
+      startSec: number,
+      endSec: number,
+      options?: { allowResubscribe?: boolean }
+    ) => Promise<{ action: string; episodeId?: string; message?: string }>;
     dropUnpaidTopup: (record: { invoiceId: string; expiresAtMs: number }, status: string) => Promise<boolean>;
   };
   mergePersonalSearchHits: (
@@ -4165,6 +4194,10 @@ function createNotesRuntimeHarness(): NotesRuntimeHarness {
 
   const secureStore = new Map<string, string>();
   const sharedFiles: string[] = [];
+  const openedUrls: string[] = [];
+  const alerts: NotesRuntimeHarness['alerts'] = [];
+  const routerPushes: string[] = [];
+  let playIntentSeq = 1;
   const sqliteDb = new DatabaseSync(':memory:');
   const execStatements: string[] = [];
   const appState = { currentState: 'active' };
@@ -4175,6 +4208,18 @@ function createNotesRuntimeHarness(): NotesRuntimeHarness {
     podcasts: pineStoreState.podcasts ?? [],
     playback: { currentEpisodeId: null, isPlaying: false, queueEpisodeIds: [] },
     networkBlockKind: pineStoreState.networkBlockKind,
+    refreshPodcast: async (podcastId: string, force?: boolean) => {
+      await pineStoreState.refreshPodcast?.(podcastId, force);
+    },
+    subscribeToFeed: async (feedUrl: string, credentials?: unknown, options?: unknown) => {
+      await pineStoreState.subscribeToFeed?.(feedUrl, credentials, options);
+    },
+    downloadEpisode: async (episodeId: string, options?: unknown) => {
+      await pineStoreState.downloadEpisode?.(episodeId, options);
+    },
+    playEpisode: async (episodeId: string, options?: unknown) => {
+      await pineStoreState.playEpisode?.(episodeId, options);
+    },
     clearArchiveProgress: async () => {
       pineStoreState.archiveProgressClears += 1;
     },
@@ -4311,6 +4356,8 @@ function createNotesRuntimeHarness(): NotesRuntimeHarness {
     },
   };
 
+  const nodeRequire = createRequire(__filename);
+
   const stubs: Record<string, unknown> = {
     'expo-sqlite': { openDatabaseAsync: async () => fakeDb },
     'expo-secure-store': secureStoreApi,
@@ -4326,12 +4373,39 @@ function createNotesRuntimeHarness(): NotesRuntimeHarness {
         sharedFiles.push(uri);
       },
     },
+    'expo-haptics': {
+      ImpactFeedbackStyle: { Light: 'light', Medium: 'medium', Heavy: 'heavy' },
+      NotificationFeedbackType: { Success: 'success', Warning: 'warning', Error: 'error' },
+      selectionAsync: async () => {},
+      impactAsync: async () => {},
+      notificationAsync: async () => {},
+    },
+    'expo-router': {
+      router: {
+        push: (href: string) => {
+          routerPushes.push(href);
+        },
+      },
+    },
     'react-native': {
       Platform: { OS: 'ios' },
       AppState: appState,
       AccessibilityInfo: { announceForAccessibility: () => {} },
+      Alert: {
+        alert: (
+          title: string,
+          message?: string,
+          buttons?: { text?: string; style?: string; onPress?: () => unknown }[]
+        ) => {
+          alerts.push({ title, message, buttons });
+        },
+      },
       Clipboard: { setString: () => {} },
-      Linking: { openURL: async () => {} },
+      Linking: {
+        openURL: async (url: string) => {
+          openedUrls.push(url);
+        },
+      },
       Share: { share: async () => ({ action: 'sharedAction' }) },
     },
     react: {
@@ -4340,11 +4414,29 @@ function createNotesRuntimeHarness(): NotesRuntimeHarness {
       useMemo: <T>(fn: () => T) => fn(),
       useRef: <T>(initial: T) => ({ current: initial }),
       useState: <T>(initial: T) => [initial, () => {}],
+      useSyncExternalStore: <T>(_subscribe: unknown, getSnapshot: () => T) => getSnapshot(),
+    },
+    zustand: {
+      create: <T>(initializer: unknown) => {
+        const { createStore } = nodeRequire('zustand/vanilla') as {
+          createStore: (init: unknown) => {
+            getState: () => T;
+            setState: unknown;
+            subscribe: unknown;
+            getInitialState?: () => T;
+          };
+        };
+        const api = createStore(initializer);
+        const hook = (selector?: (state: T) => unknown) =>
+          selector ? selector(api.getState()) : api.getState();
+        return Object.assign(hook, api);
+      },
+      useStore: <T>(api: { getState: () => T }, selector?: (state: T) => unknown) =>
+        selector ? selector(api.getState()) : api.getState(),
     },
   };
 
   const adTimesServices: import('../notes/adTimesService').AdTimesService[] = [];
-  const nodeRequire = createRequire(__filename);
   const moduleCache = new Map<string, { exports: Record<string, unknown> }>();
 
   function loadTsModule(absFilePath: string): Record<string, unknown> {
@@ -4415,6 +4507,17 @@ function createNotesRuntimeHarness(): NotesRuntimeHarness {
               };
             },
           },
+          beginListenerTap: () => {
+            playIntentSeq += 1;
+            const mark = playIntentSeq;
+            return { intent: mark, release: () => {} };
+          },
+          getPlayIntentMark: () => playIntentSeq,
+          isPlayIntentCurrent: (mark: number) => mark === playIntentSeq,
+          noListenerActionSince: (mark: number) => mark === playIntentSeq,
+          canSeekCurrentInPlace: () => false,
+          getMeasuredDurationMs: () => 0,
+          getPlaybackGeneration: () => 1,
           nextEpisodeIdToPlay: () => null,
         };
       }
@@ -4496,6 +4599,12 @@ function createNotesRuntimeHarness(): NotesRuntimeHarness {
       dbRunError = err;
     },
     sharedFiles,
+    openedUrls,
+    alerts,
+    routerPushes,
+    bumpPlayIntent: () => {
+      playIntentSeq += 1;
+    },
     setBeforeMoveHook: (fn) => {
       beforeMoveHook = fn;
     },
@@ -9943,6 +10052,306 @@ describe('Caching fixes Round 2 — Astra F1, F4, F5, F6, F11', () => {
       h.notesStorage.NotesStorage.upsertNote = origUpsert;
       api.pauseJobPolling();
       globalThis.fetch = origFetch;
+      h.cleanup();
+    }
+  });
+});
+
+describe('playOrRedownloadFromNote private media link guard', () => {
+  it('refuses external open for private feed/media links when episode aged off and gives plain-words guidance', async () => {
+    const h = createNotesRuntimeHarness();
+    try {
+      const privateFeed = 'https://www.patreon.com/rss/creator?auth=SUB_SECRET_123';
+      const privateMedia = 'https://cdn.example.com/private-ep.mp3?token=MEDIA_SECRET_456';
+      h.pineStoreState.podcasts = [
+        { id: 'pod-priv', title: 'Member Show', feedUrl: privateFeed, settings: {} },
+      ];
+      h.pineStoreState.episodes = [];
+      const note = makeSampleNote({
+        podcastId: 'pod-priv',
+        podcastTitle: 'Member Show',
+        feedUrl: privateFeed,
+        mediaUrl: privateMedia,
+        durationSec: 1200,
+      });
+
+      const playRes = await h.notesService.playOrRedownloadFromNote(note, { mode: 'play' });
+      const dlRes = await h.notesService.playOrRedownloadFromNote(note, { mode: 'download' });
+      const clipRes = await h.notesService.playClipFromNote(note, 10, 40);
+
+      assert.deepEqual(h.openedUrls, [], 'private media URL must never be passed to Linking.openURL');
+      for (const res of [playRes, dlRes, clipRes]) {
+        assert.equal(res.action, 'private_link_refused');
+        assert.ok(res.message && res.message.length > 20, 'must return plain-words guidance');
+        assert.match(res.message!, /private/i);
+        assert.match(res.message!, /browser/i);
+        assert.match(res.message!, /Archive|Spruce/i);
+        assert.ok(!res.message!.includes('SUB_SECRET_123'), 'must never leak feed token in message');
+        assert.ok(!res.message!.includes('MEDIA_SECRET_456'), 'must never leak media token in message');
+      }
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it('detects an authenticated library show (subscribed or hidden) even when note URLs look public', async () => {
+    const h = createNotesRuntimeHarness();
+    try {
+      const feedUrl = 'https://feeds.example.com/members.xml';
+      const mediaUrl = 'https://cdn.example.com/members-ep1.mp3';
+      const note = makeSampleNote({
+        podcastId: 'pod-auth',
+        podcastTitle: 'Password Show',
+        feedUrl,
+        mediaUrl,
+        isPrivateFeed: undefined,
+      });
+
+      // 1. Subscribed authenticated show whose episode aged off the feed
+      h.pineStoreState.podcasts = [
+        {
+          id: 'pod-auth',
+          title: 'Password Show',
+          feedUrl,
+          settings: { username: 'alice', hasPassword: true },
+        },
+      ];
+      h.pineStoreState.episodes = [];
+
+      const subscribedRes = await h.notesService.playOrRedownloadFromNote(note, { mode: 'play' });
+      assert.deepEqual(h.openedUrls, []);
+      assert.equal(subscribedRes.action, 'private_link_refused');
+      assert.match(subscribedRes.message ?? '', /private/i);
+
+      // 2. Hidden (`notSubscribed: true`) authenticated show
+      h.pineStoreState.podcasts = [
+        {
+          id: 'pod-auth',
+          title: 'Password Show',
+          feedUrl,
+          notSubscribed: true,
+          settings: { hasPassword: true },
+        },
+      ];
+      h.pineStoreState.subscribeToFeed = async () => {
+        throw new Error('401 Unauthorized');
+      };
+
+      const promptRes = await h.notesService.playOrRedownloadFromNote(note, { mode: 'play' });
+      assert.equal(promptRes.action, 'needs_resubscribe');
+      assert.ok(
+        !/stream the original audio url directly/i.test(promptRes.message ?? ''),
+        'private needs_resubscribe message must not offer external streaming'
+      );
+      assert.match(promptRes.message ?? '', /private/i);
+      assert.deepEqual(h.openedUrls, []);
+
+      const retryRes = await h.notesService.playOrRedownloadFromNote(note, {
+        mode: 'play',
+        allowResubscribe: true,
+      });
+      assert.deepEqual(h.openedUrls, []);
+      assert.equal(retryRes.action, 'private_link_refused');
+      assert.match(retryRes.message ?? '', /Archive/i);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it('refuses external open for isPrivateFeed, privateSourceHash, token mediaUrl, and imported media notes', async () => {
+    const h = createNotesRuntimeHarness();
+    try {
+      h.pineStoreState.podcasts = [];
+      h.pineStoreState.episodes = [];
+      h.pineStoreState.subscribeToFeed = async () => {
+        throw new Error('401 Unauthorized');
+      };
+
+      // Unsubscribed note marked isPrivateFeed: true with public-looking URLs
+      const flaggedPrivate = makeSampleNote({
+        feedUrl: 'https://feeds.example.com/subscribers.xml',
+        mediaUrl: 'https://cdn.example.com/ep-auth.mp3',
+        isPrivateFeed: true,
+      });
+      const first = await h.notesService.playOrRedownloadFromNote(flaggedPrivate, { mode: 'download' });
+      assert.equal(first.action, 'needs_resubscribe');
+      assert.ok(!/stream the original audio url directly/i.test(first.message ?? ''));
+      const second = await h.notesService.playOrRedownloadFromNote(flaggedPrivate, {
+        mode: 'download',
+        allowResubscribe: true,
+      });
+      assert.equal(second.action, 'private_link_refused');
+      assert.match(second.message ?? '', /re-subscribe|Archive/i);
+
+      // Note carrying privateSourceHash without isPrivateFeed
+      const hashedOnly = makeSampleNote({
+        feedUrl: 'https://feeds.example.com/subscribers.xml',
+        mediaUrl: 'https://cdn.example.com/ep-hashed.mp3',
+        isPrivateFeed: undefined,
+        privateSourceHash: 'a'.repeat(64),
+      });
+      const hashedRes = await h.notesService.playOrRedownloadFromNote(hashedOnly, {
+        mode: 'play',
+        allowResubscribe: true,
+      });
+      assert.equal(hashedRes.action, 'private_link_refused');
+
+      // Token query param on mediaUrl alone
+      const tokenMedia = makeSampleNote({
+        feedUrl: 'https://feeds.example.com/show.xml',
+        mediaUrl: 'https://cdn.example.com/ep.mp3?sig=TOPSECRET',
+      });
+      h.pineStoreState.podcasts = [
+        { id: 'pod-pub-shape', title: 'Show', feedUrl: tokenMedia.feedUrl, settings: {} },
+      ];
+      const tokenMediaRes = await h.notesService.playOrRedownloadFromNote(tokenMedia, { mode: 'play' });
+      assert.equal(tokenMediaRes.action, 'private_link_refused');
+
+      // Imported media feedUrl must not offer RSS resubscribe and must never open externally
+      h.pineStoreState.podcasts = [];
+      const importedNote = makeSampleNote({
+        feedUrl: 'pine://imported-media',
+        mediaUrl: 'https://cdn.example.com/imported-copy.mp3',
+      });
+      const importedRes = await h.notesService.playOrRedownloadFromNote(importedNote, { mode: 'play' });
+      assert.equal(importedRes.action, 'private_link_refused');
+
+      assert.deepEqual(h.openedUrls, [], 'none of the private variants may call Linking.openURL');
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it('keeps existing Linking.openURL fallback and needs_resubscribe wording for public notes', async () => {
+    const h = createNotesRuntimeHarness();
+    try {
+      const publicFeed = 'https://feeds.example.com/public.xml';
+      const publicMedia = 'https://cdn.example.com/public-ep.mp3';
+      const note = makeSampleNote({
+        podcastTitle: 'Public Show',
+        feedUrl: publicFeed,
+        mediaUrl: publicMedia,
+      });
+      h.pineStoreState.podcasts = [];
+      h.pineStoreState.episodes = [];
+
+      // Unsubscribed public note still prompts with original wording
+      const prompt = await h.notesService.playOrRedownloadFromNote(note, { mode: 'play' });
+      assert.equal(prompt.action, 'needs_resubscribe');
+      assert.match(prompt.message ?? '', /stream the original audio URL directly/i);
+      assert.deepEqual(h.openedUrls, []);
+
+      // After allowResubscribe retry when episode aged off, public note still opens externally
+      const retry = await h.notesService.playOrRedownloadFromNote(note, {
+        mode: 'play',
+        allowResubscribe: true,
+      });
+      assert.equal(retry.action, 'opened_stream_url');
+      assert.deepEqual(h.openedUrls, [publicMedia]);
+
+      // Subscribed public show whose episode aged off also keeps Linking.openURL behavior
+      h.openedUrls.length = 0;
+      h.pineStoreState.podcasts = [{ id: 'pod-pub', title: 'Public Show', feedUrl: publicFeed, settings: {} }];
+      const agedOff = await h.notesService.playOrRedownloadFromNote(note, { mode: 'play' });
+      assert.equal(agedOff.action, 'opened_stream_url');
+      assert.deepEqual(h.openedUrls, [publicMedia]);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it('returns superseded without opening externally when listener starts another play during private refresh', async () => {
+    const h = createNotesRuntimeHarness();
+    try {
+      const privateFeed = 'https://www.patreon.com/rss/creator?auth=SUB_SECRET';
+      h.pineStoreState.podcasts = [{ id: 'pod-p', title: 'Member Show', feedUrl: privateFeed, settings: {} }];
+      h.pineStoreState.episodes = [];
+      h.pineStoreState.refreshPodcast = async () => {
+        h.bumpPlayIntent();
+      };
+      const note = makeSampleNote({
+        feedUrl: privateFeed,
+        mediaUrl: 'https://cdn.example.com/private.mp3?token=SECRET',
+      });
+
+      const res = await h.notesService.playOrRedownloadFromNote(note, { mode: 'play' });
+      assert.equal(res.action, 'superseded');
+      assert.deepEqual(h.openedUrls, []);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it('surfaces plain-words refusal alert in useNoteActions (normal + allowResubscribe retry + playClip) and note/[id].tsx', async () => {
+    const h = createNotesRuntimeHarness();
+    try {
+      const { useNoteActions } = h.loadModule('src/components/notes/useNoteActions.ts') as {
+        useNoteActions: (onNeedCredits: () => void) => {
+          playOrRedownload: (note: EpisodeNote, mode: 'play' | 'download', startSec?: number) => Promise<void>;
+          playClip: (note: EpisodeNote, clip: { title: string; startSec: number; endSec: number }) => Promise<void>;
+        };
+      };
+      const actions = useNoteActions(() => {});
+      const privateFeed = 'https://www.patreon.com/rss/creator?auth=SUB_SECRET';
+      const privateMedia = 'https://cdn.example.com/private.mp3?token=MEDIA_SECRET';
+      const note = makeSampleNote({
+        podcastId: 'pod-priv',
+        podcastTitle: 'Private Show',
+        feedUrl: privateFeed,
+        mediaUrl: privateMedia,
+        durationSec: 600,
+      });
+
+      // 1. Subscribed show, aged-off episode: normal play & playClip both surface refusal Alert
+      h.pineStoreState.podcasts = [{ id: 'pod-priv', title: 'Private Show', feedUrl: privateFeed, settings: {} }];
+      h.pineStoreState.episodes = [];
+      await actions.playOrRedownload(note, 'play');
+      assert.equal(h.alerts.length, 1);
+      assert.match(h.alerts[0].message ?? '', /private/i);
+      assert.match(h.alerts[0].message ?? '', /Archive|Spruce/i);
+
+      await actions.playClip(note, { title: 'Quote', startSec: 5, endSec: 25 });
+      assert.equal(h.alerts.length, 2);
+      assert.match(h.alerts[1].message ?? '', /private/i);
+
+      // 2. Unsubscribed private show: needs_resubscribe prompt -> tap confirm -> retry surfaces refusal Alert
+      h.alerts.length = 0;
+      h.pineStoreState.podcasts = [];
+      await actions.playOrRedownload(note, 'download');
+      assert.equal(h.alerts.length, 1);
+      assert.ok(!/stream the original audio url directly/i.test(h.alerts[0].message ?? ''));
+      const confirmDl = h.alerts[0].buttons?.find((b) => b.style !== 'cancel');
+      assert.ok(confirmDl?.onPress, 'resubscribe confirm button must exist');
+      await confirmDl!.onPress!();
+      assert.equal(h.alerts.length, 2, 'allowResubscribe retry refusal must surface an Alert');
+      assert.match(h.alerts[1].message ?? '', /private/i);
+      assert.match(h.alerts[1].message ?? '', /Archive|Spruce/i);
+
+      // 3. Unsubscribed private show via playClip: needs_resubscribe -> confirm -> refusal Alert
+      h.alerts.length = 0;
+      await actions.playClip(note, { title: 'Quote', startSec: 5, endSec: 25 });
+      assert.equal(h.alerts.length, 1);
+      assert.ok(!/stream the original audio url directly/i.test(h.alerts[0].message ?? ''));
+      const confirmClip = h.alerts[0].buttons?.find((b) => b.style !== 'cancel');
+      assert.ok(confirmClip?.onPress);
+      await confirmClip!.onPress!();
+      assert.equal(h.alerts.length, 2, 'playClip allowResubscribe retry refusal must surface an Alert');
+      assert.match(h.alerts[1].message ?? '', /private/i);
+
+      assert.deepEqual(h.openedUrls, [], 'no caller path may open a private link externally');
+
+      // 4. Verify src/app/note/[id].tsx handles private_link_refused in both normal and retry paths
+      const noteScreenSrc = fs.readFileSync(
+        path.resolve(__dirname, '../../../src/app/note/[id].tsx'),
+        'utf8'
+      );
+      const handlerStart = noteScreenSrc.indexOf('const handlePlayOrRedownload = useCallback(');
+      assert.ok(handlerStart !== -1);
+      const handlerSrc = noteScreenSrc.slice(handlerStart, handlerStart + 3200);
+      assert.ok(handlerSrc.includes("res.action === 'private_link_refused'"), 'note/[id].tsx must surface refusal on normal path');
+      assert.ok(handlerSrc.includes("retry.action === 'private_link_refused'"), 'note/[id].tsx must surface refusal on retry path');
+      assert.ok(!handlerSrc.includes('Linking.openURL'), 'note/[id].tsx handlePlayOrRedownload must never call Linking.openURL');
+    } finally {
       h.cleanup();
     }
   });
