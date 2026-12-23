@@ -1,7 +1,9 @@
+import { parsePodcastFeedXml } from '../parser/feedParser';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { restoredEpisodeGuid } from '../notes/archiveIdentity';
 import { XMLParser } from 'fast-xml-parser';
 
 import {
@@ -560,6 +562,7 @@ describe('V4V: buildBoostagramPayload & formatBoostagramComment', () => {
     assert.equal(BOOSTAGRAM_TLV_KEY, 7629169);
 
     const payload = buildBoostagramPayload({
+      feedAccess: {},
       podcastTitle: 'Spruce Tech Weekly',
       feedUrl: 'https://sprucetech.example.com/feed.xml',
       episodeTitle: 'Ep 10: Value for Value',
@@ -584,8 +587,85 @@ describe('V4V: buildBoostagramPayload & formatBoostagramComment', () => {
     });
   });
 
+  it('omits credential-bearing GUIDs from parsed boosts and the Keysend copy', () => {
+    const feedUrl = 'https://example.org/feed';
+    const link = 'https://example.org/post?token=synthetic';
+    const xml = '<rss><channel><title>Test</title><item><title>One</title><link>' + link +
+      '</link><enclosure url="https://example.org/1.mp3" type="audio/mpeg"/></item></channel></rss>';
+    const guid = parsePodcastFeedXml(xml, feedUrl).episodes[0].guid;
+    assert.equal(guid, link);
+    for (const episodeGuid of [guid, 'episode#access_token=synthetic', 'https://u:synthetic@example.org/post',
+      'https://example.org/private/synthetic/episode', 'https://example.org/abcdef1234567890/post']) {
+      const payload = buildBoostagramPayload({
+        podcastTitle: 'Test', feedUrl, feedAccess: { hasPassword: true }, episodeGuid, totalSats: 5,
+      });
+      assert.equal(payload.guid, undefined);
+      const info = buildKeysendFallbackInfo(
+        { type: 'node', name: 'Host', address: VALID_PUBKEY_A, split: 100 }, 5, JSON.stringify(payload)
+      );
+      assert.ok(!info.copyText.includes(episodeGuid));
+    }
+  });
+
+  it('keeps a publisher GUID with only the Archive prefix', () => {
+    const episodeGuid = 'archived-copy:42';
+    const payload = buildBoostagramPayload({
+      podcastTitle: 'Show', feedUrl: 'https://example.org/rss', feedAccess: {}, episodeGuid, totalSats: 5,
+    });
+    assert.equal(payload.guid, episodeGuid);
+  });
+
+  it('preserves a harmless public feed query in byte-identical boost JSON', () => {
+    const url = 'https://feeds.example.com/show.xml?format=rss';
+    const params = { podcastTitle: 'Show', feedUrl: url, totalSats: 5 };
+    assert.equal(JSON.stringify(buildBoostagramPayload({ ...params, feedAccess: {} })), JSON.stringify({
+      action: 'boost', app_name: 'Spruce', podcast: 'Show', url, value_msat_total: 5000,
+    }));
+    for (const feedAccess of [{ hasPassword: true }, { isPrivateFeed: true }, { isImportedMedia: true }]) {
+      assert.equal(buildBoostagramPayload({ ...params, feedAccess }).url, undefined);
+    }
+  });
+
+  it('omits a private feed URL from the boost and the copy or share text', () => {
+    const plain = 'https://feeds.example.com/show.xml';
+    for (const [feedUrl, feedAccess] of [
+      [plain, { hasPassword: true }],
+      [plain, { username: 'listener' }],
+      [plain, { isPrivateFeed: true }],
+      [plain, { isImportedMedia: true }],
+      ['https://reader:example@feeds.example.com/show.xml', {}],
+      [plain + '?token=example', {}],
+      ['https://feeds.example.com/show/abcdef1234567890/feed.xml', {}],
+    ] as const) {
+      const params = { feedUrl, feedAccess, podcastTitle: 'Show', episodeGuid: 'guid', totalSats: 500 };
+      const payload = buildBoostagramPayload(params);
+      assert.deepEqual(payload, {
+        action: 'boost', app_name: 'Spruce', podcast: 'Show', guid: 'guid', value_msat_total: 500_000,
+      });
+      const info = buildKeysendFallbackInfo(
+        { type: 'node', name: 'Host', address: VALID_PUBKEY_A, split: 100 }, 500, JSON.stringify(payload)
+      );
+      assert.ok(info.copyText.includes('Boostagram TLV (7629169): ' + JSON.stringify(payload)));
+      assert.ok(!info.copyText.includes(feedUrl));
+    }
+  });
+
+  it('keeps an episode boost intact while omitting a restored copy GUID', () => {
+    const episodeGuid = restoredEpisodeGuid('a'.repeat(64));
+    const payload = buildBoostagramPayload({
+      feedAccess: {},
+      podcastTitle: 'Show', feedUrl: 'https://example.com/feed.xml', episodeTitle: 'Episode',
+      episodeGuid: ' ' + episodeGuid + ' ', positionSec: 42, totalSats: 700, senderName: 'Lee', message: 'Thanks!',
+    });
+    assert.deepEqual(payload, {
+      action: 'boost', app_name: 'Spruce', podcast: 'Show', url: 'https://example.com/feed.xml',
+      episode: 'Episode', ts: 42, value_msat_total: 700_000, sender_name: 'Lee', message: 'Thanks!',
+    });
+  });
+
   it('omits empty optional fields cleanly for Podcast Zap', () => {
     const payload = buildBoostagramPayload({
+      feedAccess: {},
       podcastTitle: 'Spruce Tech Weekly',
       feedUrl: 'https://sprucetech.example.com/feed.xml',
       totalSats: 1000,
@@ -727,6 +807,7 @@ describe('V4V: buildWalletDeepLink & buildKeysendFallbackInfo', () => {
   it('builds keysend deep link and copyable Boostagram TLV payload for node recipients', () => {
     const boostJson = JSON.stringify(
       buildBoostagramPayload({
+        feedAccess: {},
         podcastTitle: 'Spruce Show',
         feedUrl: 'https://spruce.example.com/feed.xml',
         totalSats: 500,
@@ -1182,7 +1263,7 @@ describe('V4V review fixes: one hostname rule and the Boostagram record', () => 
 
   it('keeps the Boostagram over a stored recipient record on its key in the keysend details', () => {
     const boostJson = JSON.stringify(
-      buildBoostagramPayload({ podcastTitle: 'Show', feedUrl: 'https://example.com/feed.xml', totalSats: 100 })
+      buildBoostagramPayload({ feedAccess: {}, podcastTitle: 'Show', feedUrl: 'https://example.com/feed.xml', totalSats: 100 })
     );
     const info = buildKeysendFallbackInfo(
       { name: 'Host', type: 'node', address: VALID_PUBKEY_A, customKey: '7629169', customValue: 'hijack', split: 100 },
@@ -1219,7 +1300,7 @@ describe('V4V round 2: every spelling of the Boostagram key, and stored blocks',
 
   it('reads a stored block\'s record through the same rule: one-tap, keysend details and the manual record', () => {
     const boostJson = JSON.stringify(
-      buildBoostagramPayload({ podcastTitle: 'Show', feedUrl: 'https://example.com/feed.xml', totalSats: 100 })
+      buildBoostagramPayload({ feedAccess: {}, podcastTitle: 'Show', feedUrl: 'https://example.com/feed.xml', totalSats: 100 })
     );
     for (const customKey of ['7629169', ...spellings]) {
       const stored = { ...plainNode, customKey, customValue: 'hijack' };

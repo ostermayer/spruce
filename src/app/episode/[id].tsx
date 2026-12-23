@@ -1204,7 +1204,7 @@ export default function EpisodeDetailScreen() {
           onClose={() => setZapModalVisible(false)}
           valueBlock={effectiveValueBlock}
           podcastTitle={podcast?.title ?? 'Spruce'}
-          feedUrl={podcast?.feedUrl ?? ''}
+          podcast={podcast}
           episodeTitle={episode.title}
           episodeGuid={episode.guid}
           positionMs={isCurrent ? undefined : episode.positionMs}

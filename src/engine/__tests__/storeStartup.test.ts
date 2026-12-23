@@ -2480,8 +2480,10 @@ describe('Merge review fixes in the running store (M1 to M6)', () => {
     assert.equal(state().episodes, before);
   });
 
-  it("keeps a manual played mark's gPodder report through a refused replay (M6)", async () => {
-    const { store, notes, player, epoch, state, action, playEpisode, linkIs } = recordingRuntime();
+  it("keeps a restored copy's played mark local through a refused replay and switch (gPodder, M6)", async () => {
+    const { store, notes, player, epoch, state, action, playEpisode, linkIs, saved, database } = recordingRuntime();
+    const writes: unknown[] = [];
+    database.enqueueSyncAction = async (row: unknown) => { writes.push(row); };
     const settings = state().settings as { gpodder: object };
     store.setState({
       settings: { ...settings, gpodder: { ...settings.gpodder, enabled: true } },
@@ -2493,15 +2495,38 @@ describe('Merge review fixes in the running store (M1 to M6)', () => {
     player.loadAndPlay = async () => loadedAt(++generation);
     await playEpisode('restored');
     player.onStatusCallback?.(statusOf('restored', 600_000));
-    // Marked played by hand at 10:00, then paused: gPodder hears the end, not 10:00.
+    // The listener marks it played at 10:00, then pauses there.
     await action<[string, boolean]>('setEpisodePlayed')('restored', true);
     (state().pausePlayback as () => void)();
     // Play again is refused for payment, then another episode plays.
     notes.setState({ getArchivedMediaUrl: async () => ({ kind: 'payment_due', epoch: epoch() }) });
     await assert.rejects(playEpisode('restored'), { name: 'ArchivePaymentDueError' });
     await playEpisode('next');
+    assert.deepEqual([saved('restored')?.isPlayed, saved('restored')?.positionMs], [true, 600_000]);
+    assert.deepEqual(state().syncActions, []);
+    assert.deepEqual(writes, []);
+  });
+
+  it("keeps a feed episode's manual gPodder report through a refused replay (M6)", async () => {
+    const { store, state, player, downloads, playEpisode, action } = recordingRuntime();
+    const settings = state().settings as { gpodder: object };
+    store.setState({
+      settings: { ...settings, gpodder: { ...settings.gpodder, enabled: true } },
+      podcasts: [podcastFixture('show')],
+      episodes: [episodeFixture('feed'), episodeFixture('next')],
+    });
+    let generation = 0;
+    player.loadAndPlay = async () => loadedAt(++generation);
+    await playEpisode('feed');
+    player.onStatusCallback?.(statusOf('feed', 600_000));
+    await action<[string, boolean]>('setEpisodePlayed')('feed', true);
+    (state().pausePlayback as () => void)();
+    downloads.canStreamOnCurrentNetwork = async () => ({ allowed: false, reason: 'Wi-Fi only' });
+    await assert.rejects(playEpisode('feed'), /Wi-Fi only/);
+    downloads.canStreamOnCurrentNetwork = async () => ({ allowed: true });
+    await playEpisode('next');
     const actions = state().syncActions as Record<string, unknown>[];
-    const report = actions.find((a) => a.id === 'sync_play_restored');
+    const report = actions.find((a) => a.id === 'sync_play_feed');
     assert.deepEqual([report?.position, report?.total], [3_600, 3_600]);
   });
 });

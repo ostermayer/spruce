@@ -111,6 +111,8 @@ export function NotesSearchResults({
   onShareClipLink,
 }: NotesSearchResultsProps) {
   const notesByKey = usePineNotesStore((s) => s.notesByKey);
+  const personalNotes = usePineNotesStore((s) => s.personalNotes);
+  const personalNotesLoadFailed = usePineNotesStore((s) => s.personalNotesLoadFailed);
   const archivedEpisodes = usePineNotesStore((s) => s.archivedEpisodes);
   const episodes = usePineStore((s) => s.episodes);
   const podcasts = usePineStore((s) => s.podcasts);
@@ -128,7 +130,7 @@ export function NotesSearchResults({
   return (
     <FlatList
       data={hits}
-      extraData={{ notesByKey, archivedKeys, episodes, podcasts, actionsWrap }}
+      extraData={{ notesByKey, personalNotes, personalNotesLoadFailed, archivedKeys, episodes, podcasts, actionsWrap }}
       keyExtractor={(item) => item.note.episodeKey}
       windowSize={7}
       maxToRenderPerBatch={8}
@@ -283,7 +285,9 @@ export function NotesSearchResults({
                         </TouchableOpacity>
                         {onShareClipLink &&
                         canShareClipLink({
-                          note,
+                          note: storedSpruce ?? note,
+                          personal: personalNotes[note.episodeKey],
+                          personalNotesLoadFailed,
                           clip,
                           podcast: ownLibrary.podcast,
                           episode: ownLibrary.episode,

@@ -1862,7 +1862,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       positionSec,
       totalSec: total,
     });
-    queueGPodderActions([queued]);
+    if (queued) queueGPodderActions([queued]);
     return queued;
   };
 
