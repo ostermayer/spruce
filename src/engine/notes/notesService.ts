@@ -134,6 +134,7 @@ import {
 import { noteFileName, splitNotePath } from './noteFilePaths';
 import { isPrivatePersonalNote, withNotePrivacy } from './notePrivacy';
 import { renderPersonalOnlyMarkdown } from './personalNotes';
+import { isPublicWebMediaUrl } from '../utils/mediaAccess';
 import { ArchiveLinkResult, archiveLinkFailure } from './archiveLink';
 import { walletEpoch } from './walletEpoch';
 import { archiveWalletTag, itemsForWallet } from './walletTag';
@@ -481,7 +482,7 @@ async function findAndPlayNote(
   ) {
     return {
       action: 'needs_resubscribe',
-      message: isPrivateSourceForSharing(note)
+      message: !mayOpenOutside(note)
         ? `Re-subscribe to "${note.podcastTitle}" to ${
             options.mode === 'download' ? 'download' : 'play'
           } this episode in Spruce. Private feed links are not opened outside Spruce.`
@@ -493,7 +494,7 @@ async function findAndPlayNote(
   if (note.mediaUrl && /^https?:\/\//i.test(note.mediaUrl)) {
     // Not over something the listener started while the feed refreshed.
     if (!isPlayIntentCurrent(intent)) return { action: 'superseded' };
-    if (isPrivateSourceForSharing(note)) {
+    if (!mayOpenOutside(note)) {
       return {
         action: 'private_link_refused',
         message: privateExternalOpenRefusedMessage(Boolean(podcast)),
@@ -692,6 +693,11 @@ function withLibraryPrivacy(note: EpisodeNote): EpisodeNote {
 
 function isPrivateSourceForSharing(note: EpisodeNote): boolean {
   return isPrivateNoteSource(withLibraryPrivacy(note));
+}
+
+/** The audio link may open outside Spruce: a public note, and by the rule clip links use, no access in it. */
+function mayOpenOutside(note: EpisodeNote): boolean {
+  return !isPrivateSourceForSharing(note) && isPublicWebMediaUrl(note.mediaUrl);
 }
 
 function persistNote(note: EpisodeNote): Promise<EpisodeNote> {

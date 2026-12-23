@@ -10207,6 +10207,16 @@ describe('playOrRedownloadFromNote private media link guard', () => {
       const tokenMediaRes = await h.notesService.playOrRedownloadFromNote(tokenMedia, { mode: 'play' });
       assert.equal(tokenMediaRes.action, 'private_link_refused');
 
+      // Access that only the shared media rule knows: signed storage links, private paths, member hosts
+      for (const mediaUrl of [
+        'https://cdn.example.com/ep.mp3?X-Amz-Signature=abc',
+        'https://cdn.example.com/private/ep.mp3',
+        'https://www.patreon.com/posts/123.mp3',
+      ]) {
+        const res = await h.notesService.playOrRedownloadFromNote({ ...tokenMedia, mediaUrl }, { mode: 'play' });
+        assert.equal(res.action, 'private_link_refused', mediaUrl);
+      }
+
       // Imported media feedUrl must not offer RSS resubscribe and must never open externally
       h.pineStoreState.podcasts = [];
       const importedNote = makeSampleNote({

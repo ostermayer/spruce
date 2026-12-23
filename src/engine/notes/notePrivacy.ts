@@ -50,6 +50,7 @@ function hasPrivateSign(note: EpisodeSource, personal?: PersonalSource | null, o
  * Audio-only restrictions still apply at export without reclassifying a public feed.
  * A note recorded public at a token-shaped address was keyed while that address was listed:
  * a listing gone since hides it in exports, but never re-keys the note (ADR-047).
+ * So does My Notes written on an Archive copy: the copy is private, the episode's feed is not.
  * `authenticatedFeed` is this function's own export-only answer: it is kept, never read as proof.
  */
 export function withNotePrivacy<T extends EpisodeSource>(
@@ -62,7 +63,7 @@ export function withNotePrivacy<T extends EpisodeSource>(
   if (hasPrivateRecord(note, own, stored)) return { ...note, isPrivateFeed: true };
   const recordedPublic = (note.isPrivateFeed ?? stored?.isPrivateFeed) === false;
   if (hasPrivateSign(note, personal, own)) {
-    return recordedPublic && classifyFeedShape(note.feedUrl) === 'path-token'
+    return recordedPublic && (classifyFeedShape(note.feedUrl) === 'path-token' || (personal && fromArchive(personal)))
       ? { ...note, isPrivateFeed: false, authenticatedFeed: true }
       : { ...note, isPrivateFeed: true };
   }

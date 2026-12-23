@@ -456,6 +456,16 @@ describe('a note recorded public keeps its server key (ADR-047)', () => {
     }
   });
 
+  it('My Notes written on an Archive copy hides the public note in exports but never re-keys it', () => {
+    const plain = { ...note, feedUrl: 'https://feeds.example.com/show.xml' };
+    const onCopy = { ...personal, feedUrl: plain.feedUrl, episodeId: restoredEpisodeId(note.episodeKey), isPrivateFeed: true };
+    const saved = withNotePrivacy(plain, onCopy, { podcast: { feedUrl: plain.feedUrl } });
+    assert.equal(saved.isPrivateFeed, false);
+    assert.equal(isPrivateNoteSource(saved as unknown as EpisodeNote), true);
+    const withLogin = { podcast: { feedUrl: plain.feedUrl, settings: { username: 'me' } } };
+    assert.equal(withNotePrivacy(plain, onCopy, withLogin).isPrivateFeed, true);
+  });
+
   it('a login, a private address or an Archive copy still turns the record private', () => {
     const own = { podcast: { feedUrl, settings: { username: 'me' } } };
     assert.equal(withNotePrivacy(note, null, own).isPrivateFeed, true);
