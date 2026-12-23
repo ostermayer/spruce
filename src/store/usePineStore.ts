@@ -2473,7 +2473,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     deadArchiveSource = { gen, message, resumeMs };
     // Stop the player too, so its own status can't report playing on a dead source.
     audioController.pause();
-    set((s) => ({ playback: { ...s.playback, isPlaying: false, playbackError: message } }));
+    set((s) => ({ playback: { ...s.playback, isPlaying: false, isBuffering: false, playbackError: message } }));
   };
 
   /**
@@ -4225,7 +4225,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
     // The outgoing episode's pause status must not wipe the reason away.
     stickyPlaybackError = true;
     streamErrorMark = null;
-    set((s) => ({ playback: { ...s.playback, isPlaying: false, playbackError: msg } }));
+    set((s) => ({ playback: { ...s.playback, isPlaying: false, isBuffering: false, playbackError: msg } }));
     recordLog('warn', 'Playback', `${logLabel}: ${msg}`);
   };
 
@@ -4835,6 +4835,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             positionMs: status.positionMs,
             durationMs: effectiveDuration,
             isPlaying: false,
+            isBuffering: false,
             sleepTimer: { type: 'off' },
             sleepRemainingMs: null,
           },
@@ -4870,6 +4871,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             positionMs: status.positionMs,
             durationMs: effectiveDuration,
             isPlaying: false,
+            isBuffering: false,
             sleepTimer: { type: 'off' },
             sleepRemainingMs: null,
           },
@@ -9729,7 +9731,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       const selection = resolveNextEpisodeSelection(currentId ?? '', state, { allowLoop: true });
       if (!selection.nextId) {
         audioController.pause();
-        set((s) => ({ playback: { ...s.playback, isPlaying: false } }));
+        set((s) => ({ playback: { ...s.playback, isPlaying: false, isBuffering: false } }));
         return;
       }
       const nextId = selection.nextId;

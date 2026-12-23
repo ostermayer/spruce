@@ -3034,3 +3034,79 @@ describe('audioController Android audio access for Smart Speed', () => {
     h.controller.dispose();
   });
 });
+
+describe('audioController reports a silent wait for sound as buffering', () => {
+  async function startEpisode(startPositionMs = 0, platformOS: 'ios' | 'android' = 'ios') {
+    const h = createHarness(platformOS);
+    const seen: Record<string, unknown>[] = [];
+    h.controller.setStatusListener((s) => seen.push(s));
+    await h.controller.loadAndPlay({
+      episode: makeEpisode(),
+      podcast: makePodcast(),
+      startPositionMs,
+      playbackRate: 1.0,
+      skipForwardSeconds: 30,
+      skipBackwardSeconds: 15,
+      autoPlay: true,
+    });
+    const ap = h.getAudioPlayer()!;
+    const emit = (over: Record<string, unknown>) =>
+      ap.emit('playbackStatusUpdate', { ...ap.currentStatus, ...over });
+    const isBufferingAfter = (over: Record<string, unknown>) => {
+      emit(over);
+      return seen.at(-1)?.isBuffering;
+    };
+    return { h, ap, seen, emit, isBufferingAfter };
+  }
+
+  it('is buffering while a wanted stream waits, also when the native flag is false after a start seek', async () => {
+    const fromStart = await startEpisode();
+    assert.equal(fromStart.isBufferingAfter({ playing: false, isBuffering: true }), true);
+    assert.equal(fromStart.isBufferingAfter({ playing: true }), false, 'sound has started');
+    fromStart.h.controller.dispose();
+
+    const resumed = await startEpisode(600_000);
+    assert.equal(resumed.isBufferingAfter({ playing: false, isBuffering: false }), true);
+    assert.equal(resumed.seen.at(-1)?.isPlaying, false);
+    resumed.h.controller.dispose();
+  });
+
+  it('is not buffering after a pause, a finish or an error, whatever the native flag says', async () => {
+    const { h, isBufferingAfter } = await startEpisode();
+    isBufferingAfter({ playing: true });
+    h.controller.pause();
+    assert.equal(isBufferingAfter({ playing: false, isBuffering: true }), false, 'paused, buffer empty');
+    h.controller.play();
+    assert.equal(isBufferingAfter({ playing: false, isBuffering: true }), true, 'played again');
+    assert.equal(isBufferingAfter({ playing: false, isBuffering: true, error: 'offline' }), false);
+    h.controller.play();
+    assert.equal(isBufferingAfter({ playing: false, isBuffering: true, didJustFinish: true }), false);
+    h.controller.dispose();
+  });
+
+  it('keeps an Android rebuffer buffering, although its status still says playing', async () => {
+    const { h, isBufferingAfter } = await startEpisode(0, 'android');
+    isBufferingAfter({ playing: true });
+    assert.equal(isBufferingAfter({ playing: true, isBuffering: true, isLoaded: false }), true);
+    h.controller.dispose();
+  });
+
+  it('applies the same rule to the status sent on return to the foreground', async () => {
+    const { h, ap, seen, isBufferingAfter } = await startEpisode();
+    const returnToApp = () => {
+      h.controller.setAppInBackground(true);
+      h.controller.setAppInBackground(false);
+      return seen.at(-1)?.isBuffering;
+    };
+    isBufferingAfter({ playing: false, isBuffering: true });
+    ap.playing = false;
+    assert.equal(returnToApp(), true, 'still waiting for the first sound');
+    ap.playing = true;
+    isBufferingAfter({ playing: true });
+    ap.playing = false; // paused from the lock screen; its own status has not arrived yet
+    assert.equal(returnToApp(), false, 'an outside pause is not a wait');
+    h.controller.pause();
+    assert.equal(returnToApp(), false);
+    h.controller.dispose();
+  });
+});

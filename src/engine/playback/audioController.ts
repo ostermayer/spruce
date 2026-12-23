@@ -351,6 +351,27 @@ class PinePlaybackController {
     }
   }
 
+  /** The loaded item stopped after it played, and the app did not ask: AirPods, lock screen, a call. */
+  private pausedFromOutside(status: AudioStatus): boolean {
+    return (
+      this.lastAudioPlaying &&
+      status.isLoaded &&
+      !status.playing &&
+      !status.isBuffering &&
+      !status.didJustFinish
+    );
+  }
+
+  /**
+   * Play is wanted and there is no sound yet: opening, seeking to the start, or a rebuffer. The
+   * native flag alone is false after a start seek, and true after a pause with an empty buffer.
+   * It still counts while `playing`: Android reports both during a rebuffer.
+   */
+  private isAudioAwaited(status: AudioStatus): boolean {
+    if (!this.intendsToPlay || status.didJustFinish || status.error) return false;
+    return status.playing ? status.isBuffering : !this.pausedFromOutside(status);
+  }
+
   private emitAudioStatusNow(): void {
     if (this.activeBackend !== 'audio' || !this.activeEpisodeId || !this.audioPlayer) {
       return;
@@ -371,7 +392,7 @@ class PinePlaybackController {
         positionMs: Math.round((status.currentTime || 0) * 1000),
         durationMs: Math.round((status.duration || 0) * 1000),
         isPlaying: Boolean(status.playing),
-        isBuffering: Boolean(status.isBuffering),
+        isBuffering: this.isAudioAwaited(status),
         isLoaded: Boolean(status.isLoaded),
         didJustFinish: false,
         effectivePlaybackRate: this.silenceTrimmer.getBaseRate(),
@@ -672,13 +693,7 @@ class PinePlaybackController {
           } else if (status.error) {
             this.intendsToPlay = false;
             this.idleSessionDeactivator.schedule(FINISH_IDLE_DEACTIVATE_MS);
-          } else if (
-            this.lastAudioPlaying &&
-            status.isLoaded &&
-            !status.isBuffering &&
-            !status.didJustFinish
-          ) {
-            // External pause (AirPods / Lock Screen / Bluetooth disconnect)
+          } else if (this.pausedFromOutside(status)) {
             this.intendsToPlay = false;
             this.idleSessionDeactivator.schedule(PAUSE_IDLE_DEACTIVATE_MS);
           }
@@ -767,7 +782,7 @@ class PinePlaybackController {
             positionMs: Math.round((status.currentTime || 0) * 1000),
             durationMs: Math.round((status.duration || 0) * 1000),
             isPlaying: status.playing,
-            isBuffering: status.isBuffering,
+            isBuffering: this.isAudioAwaited(status),
             isLoaded: status.isLoaded,
             didJustFinish,
             effectivePlaybackRate: this.silenceTrimmer.getBaseRate(),

@@ -6,6 +6,7 @@ import { router } from 'expo-router';
 import { wantsPlayback } from '../engine/playback/playbackGuards';
 import { usePineStore } from '../store/usePineStore';
 import { PineTheme, usePineTheme } from '../theme/theme';
+import { PlaybackLoadingIndicator, usePlaybackLoading } from './PlaybackLoading';
 import { PodcastArtwork } from './PodcastArtwork';
 import { findEpisodeById, findPodcastById } from './DowncastUI';
 import { useArchivePlaybackShowTitle } from './useArchivePlayback';
@@ -34,6 +35,8 @@ export function quantizeMiniPlayerProgressPct(
   const raw = Math.min(100, Math.max(0, (Math.max(0, positionMs) / durationMs) * 100));
   return Math.round(raw * 2) / 2;
 }
+
+const PLAY_ICON_SIZE = 28;
 
 type PineStoreState = ReturnType<typeof usePineStore.getState>;
 
@@ -152,6 +155,7 @@ export const MiniPlayerBar = React.memo(function MiniPlayerBar({
     return ep ? findPodcastById(s.podcasts, ep.podcastId) : undefined;
   });
   const isPlaying = usePineStore((s) => wantsPlayback(s.playback));
+  const isLoading = usePlaybackLoading(active);
   const activeMediaType = usePineStore((s) => s.playback.activeMediaType);
   const theme = usePineTheme();
   const sidePadding = useHorizontalSafeArea();
@@ -168,6 +172,7 @@ export const MiniPlayerBar = React.memo(function MiniPlayerBar({
 
   if (!episode) return null;
 
+  const playLabel = isPlaying ? 'Pause' : 'Play';
   const showTitle = podcast?.title ?? archiveShowTitle;
   const podcastArtworkUri = resolvePodcastArtwork(podcast);
   const artworkUri = resolveEpisodeArtwork(episode, podcast);
@@ -233,14 +238,19 @@ export const MiniPlayerBar = React.memo(function MiniPlayerBar({
             hitSlop={8}
             style={styles.ctrlBtn}
             accessibilityRole="button"
-            accessibilityLabel={isPlaying ? 'Pause' : 'Play'}
+            accessibilityLabel={isLoading ? `${playLabel}, loading` : playLabel}
+            accessibilityState={{ busy: isLoading }}
           >
-            <Ionicons
-              name={isPlaying ? 'pause' : 'play'}
-              size={28}
-              color={theme.colors.text}
-              style={!isPlaying ? styles.playIconOpticalOffset : undefined}
-            />
+            {isLoading ? (
+              <PlaybackLoadingIndicator size={PLAY_ICON_SIZE} color={theme.colors.text} />
+            ) : (
+              <Ionicons
+                name={isPlaying ? 'pause' : 'play'}
+                size={PLAY_ICON_SIZE}
+                color={theme.colors.text}
+                style={!isPlaying ? styles.playIconOpticalOffset : undefined}
+              />
+            )}
           </TouchableOpacity>
         </View>
       </View>

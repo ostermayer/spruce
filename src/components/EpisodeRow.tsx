@@ -19,6 +19,7 @@ import {
 import { PineTheme } from '../theme/theme';
 import { useContentAppFactor } from '../theme/textSizeContext';
 import { DownloadProgressRing, PlayStatusDot } from './DowncastUI';
+import { PlaybackLoadingIndicator, usePlaybackLoading } from './PlaybackLoading';
 import { PodcastArtwork } from './PodcastArtwork';
 import { SwipeToDeleteRow } from './SwipeToDeleteRow';
 import { EpisodeSwipeMode, getEpisodeSwipeActionConfig } from './swipeMath';
@@ -33,11 +34,19 @@ import { getBacklogIndex, isBacklogEpisode } from '../engine/library/backlog';
 import { useIsArchivedCopy } from './useArchivePlayback';
 
 const STATUS_DOT_SIZE = 12;
+/** The box PlayStatusDot draws in. */
+const STATUS_GLYPH_BOX = STATUS_DOT_SIZE + 4;
 
 /** VoiceOver reads the row as one button, so the row label carries the Archived badge. */
-function describeRow(title: string, isPlayingNow: boolean, isArchivedCopy: boolean): string {
+function describeRow(
+  title: string,
+  isLoading: boolean,
+  isPlayingNow: boolean,
+  isArchivedCopy: boolean
+): string {
   const parts = [title];
-  if (isPlayingNow) parts.push('playing');
+  if (isLoading) parts.push('loading');
+  else if (isPlayingNow) parts.push('playing');
   if (isArchivedCopy) parts.push('archived');
   return parts.join(', ');
 }
@@ -123,6 +132,7 @@ export const EpisodeRow = React.memo(function EpisodeRow({
     isBacklogEpisode(episode, getBacklogIndex(s.podcasts, s.episodes))
   );
   const isArchivedCopy = useIsArchivedCopy(episode, podcast);
+  const isLoading = usePlaybackLoading(isCurrentEpisode);
   const metaRaised = useContentAppFactor() > 1;
   const downloadProgress =
     liveProgress !== undefined ? liveProgress : episode.downloadProgress;
@@ -317,10 +327,11 @@ export const EpisodeRow = React.memo(function EpisodeRow({
         accessibilityRole="button"
         accessibilityLabel={describeRow(
           previewExpanded ? [episode.title, episode.description].join('. ') : episode.title,
+          isLoading,
           isCurrentEpisode && isPlaying,
           isArchivedCopy
         )}
-        accessibilityState={preview ? { expanded: previewExpanded } : undefined}
+        accessibilityState={preview ? { expanded: previewExpanded, busy: isLoading } : { busy: isLoading }}
         accessibilityHint={preview ? 'Toggles the episode description' :
           isCurrentEpisode && isPlaying ? 'Pauses the episode' : 'Plays the episode'}
         accessibilityActions={accessibilityActions}
@@ -430,7 +441,7 @@ export const EpisodeRow = React.memo(function EpisodeRow({
         ) : preview ? (
           <TouchableOpacity
             accessibilityRole="button"
-            accessibilityLabel={playLabel}
+            accessibilityLabel={isLoading ? `${playLabel}, loading` : playLabel}
             onPress={(e) => { e.stopPropagation(); onPressPlay(); }}
             style={[styles.previewPlay, { backgroundColor: theme.colors.accentSubtle }]}
           >
@@ -476,7 +487,9 @@ export const EpisodeRow = React.memo(function EpisodeRow({
       {/* Bottom Status Strip: Left Glyphs | Right "1:40:47 · Today" */}
       <View style={styles.bottomRow}>
         <View style={styles.leftGlyphs}>
-          {isCurrentEpisode && isPlaying ? (
+          {isLoading ? (
+            <PlaybackLoadingIndicator size={STATUS_GLYPH_BOX} color={theme.colors.accent} />
+          ) : isCurrentEpisode && isPlaying ? (
             <Ionicons name="volume-high" size={15} color={theme.colors.accent} />
           ) : isBacklog ? (
             <View style={styles.statusDotPlaceholder} />
@@ -604,8 +617,8 @@ const styles = StyleSheet.create({
   },
   // Same box as PlayStatusDot, so the glyphs after it do not shift.
   statusDotPlaceholder: {
-    width: STATUS_DOT_SIZE + 4,
-    height: STATUS_DOT_SIZE + 4,
+    width: STATUS_GLYPH_BOX,
+    height: STATUS_GLYPH_BOX,
   },
   rightMeta: {
     fontSize: 13,
