@@ -2905,6 +2905,37 @@ describe('Private URLs never leave the device in exports or shares (E81, E82)', 
     mediaUrl: 'https://cdn.example.com/private.mp3?token=abc123',
   });
 
+  it('writes a domain-separated private Markdown key and preserves the public key', () => {
+    const expected = 'private-v1:' + sha256Hex('pine-note-export-v1|' + privateNote.episodeKey);
+    for (const note of [
+      privateNote,
+      makeSampleNote({ episodeKey: privateNote.episodeKey, authenticatedFeed: true }),
+      makeSampleNote({ episodeKey: privateNote.episodeKey, isPrivateFeed: true }),
+      makeSampleNote({ episodeKey: privateNote.episodeKey, privateSourceHash: 'c'.repeat(64) }),
+    ]) {
+      const legacy = 'episode_key: "' + note.episodeKey + '"';
+      const md = resolveExportMarkdown({ ...note, notesMarkdown: legacy });
+      assert.ok(!md.includes(note.episodeKey));
+      assert.ok(md.includes('episode_key: "' + expected + '"'));
+      assert.ok(!generateBulkMarkdownDigest([note]).includes(note.episodeKey));
+    }
+    const published = makeSampleNote({ episodeKey: privateNote.episodeKey });
+    assert.ok(generateNoteMarkdown(published).includes('episode_key: "' + published.episodeKey + '"'));
+  });
+
+  it('checks private Markdown ownership in frontmatter alone, even on a suffixed name', () => {
+    const key = 'a'.repeat(64);
+    const other = 'a'.repeat(63) + 'b';
+    const marker = (value: string) => 'episode_key: "' + value + '"';
+    const name = 'News (aaaaaa).md';
+    const otherFile = '---\n' + marker(other) + '\n---\n\n' + marker(key);
+    assert.notEqual(resolveUniqueNoteFilename('News.md', key, otherFile), 'News.md');
+    assert.notEqual(resolveUniqueNoteFilename(name, key, '---\n' + marker(other) + '\n---'), name);
+    const derived = 'private-v1:' + sha256Hex('pine-note-export-v1|' + key);
+    assert.equal(resolveUniqueNoteFilename(name, key, '---\r\n' + marker(derived) + '\r\n---\r\n'), name);
+    assert.notEqual(resolveUniqueNoteFilename(name, key, '---\n' + marker(other) + '\n' + marker(derived) + '\n---'), name);
+  });
+
   it('Markdown export omits private feed and audio URLs', () => {
     assert.equal(isPrivateNoteSource(privateNote), true);
     const md = generateNoteMarkdown(privateNote);
@@ -4502,6 +4533,52 @@ describe('1.0.1 runtime regression fixes (wallet key safety, .md sync, clip spen
     }
   });
 
+  it('replaces legacy private Markdown in place and keeps two same-title notes separate', async () => {
+    const h = createNotesRuntimeHarness();
+    try {
+      const first = makeSampleNote({ episodeKey: 'a'.repeat(64), isPrivateFeed: true, localMdFilename: 'Show/News.md' });
+      const second = makeSampleNote({ episodeKey: 'a'.repeat(63) + 'b', isPrivateFeed: true, localMdFilename: 'Show/News.md' });
+      const folder = path.join(h.docsDir, 'pine_notes', 'Show');
+      fs.mkdirSync(folder, { recursive: true });
+      const basePath = path.join(folder, 'News.md');
+      const old = '---\nepisode_key: "' + first.episodeKey + '"\n---\nOld copy';
+      fs.writeFileSync(basePath, old);
+      const write = h.notesStorage.writeNoteMarkdownFile;
+      const saved = await write({ ...first, notesMarkdown: old });
+      assert.equal(saved.filename, first.localMdFilename);
+      assert.ok(!saved.markdown.includes(first.episodeKey));
+      assert.equal(fs.readFileSync(basePath, 'utf8'), saved.markdown);
+      const other = await write(second);
+      assert.notEqual(other.filename, saved.filename);
+      assert.ok(!other.markdown.includes(second.episodeKey));
+      assert.notEqual(other.markdown, saved.markdown);
+      assert.equal((await write(first)).filename, saved.filename);
+      assert.equal((await write(second)).filename, other.filename);
+      assert.equal(fs.readFileSync(basePath, 'utf8'), saved.markdown);
+      assert.equal(fs.readFileSync(path.join(h.docsDir, 'pine_notes', other.filename), 'utf8'), other.markdown);
+      assert.equal(fs.readdirSync(folder).length, 2);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it('keeps a private Markdown file claimed by another episode during a write', async () => {
+    const h = createNotesRuntimeHarness();
+    try {
+      const note = makeSampleNote({ isPrivateFeed: true, localMdFilename: 'Show/News.md' });
+      const other = generateNoteMarkdown(makeSampleNote({ isPrivateFeed: true, episodeKey: 'b'.repeat(64) }));
+      const file = path.join(h.docsDir, 'pine_notes', 'Show', 'News.md');
+      h.setBeforeWriteHook(name => {
+        if (name.endsWith('.tmp')) fs.writeFileSync(file, other);
+      });
+      const saved = await h.notesStorage.writeNoteMarkdownFile(note);
+      assert.equal(fs.readFileSync(file, 'utf8'), other);
+      assert.notEqual(saved.filename, note.localMdFilename);
+    } finally {
+      h.cleanup();
+    }
+  });
+
   it('upsertNote preserves ## My Notes on disk without polluting episode_notes.notes_markdown, and handles concurrent/fallback .md writes', async () => {
     const h = createNotesRuntimeHarness();
     try {
@@ -4582,6 +4659,32 @@ describe('1.0.1 runtime regression fixes (wallet key safety, .md sync, clip spen
         fs.readdirSync(path.dirname(diskPath)).some((name) => name.endsWith('.tmp')),
         false
       );
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it('keeps a private personal key out of the shared digest and the combined file on disk', async () => {
+    const h = createNotesRuntimeHarness();
+    try {
+      const episodeKey = 'e'.repeat(64);
+      const note = makeSampleNote({ episodeKey });
+      const personal = {
+        episodeKey, markdown: 'Personal text', podcastTitle: note.podcastTitle, episodeTitle: note.episodeTitle,
+        publishedAt: 1, createdAt: 2, updatedAt: 3, isPrivateFeed: true,
+      };
+      h.notesService.usePineNotesStore.setState({
+        notes: [note], notesByKey: { [episodeKey]: note }, personalNotes: { [episodeKey]: personal },
+      });
+      await h.notesService.exportAllNotesMarkdown([note]);
+      const saved = h.notesService.usePineNotesStore.getState().notesByKey[episodeKey];
+      assert.ok(saved.localMdFilename);
+      const digest = fs.readFileSync(new URL(h.sharedFiles[0]), 'utf8');
+      const single = fs.readFileSync(path.join(h.docsDir, 'pine_notes', saved.localMdFilename), 'utf8');
+      for (const text of [digest, single]) {
+        assert.ok(text.includes(personal.markdown));
+        assert.ok(!text.includes(episodeKey));
+      }
     } finally {
       h.cleanup();
     }

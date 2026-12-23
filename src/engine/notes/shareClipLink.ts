@@ -74,6 +74,7 @@ export interface ShareClipEligibilityInput {
     | 'durationSec'
     | 'authenticatedFeed'
     | 'isPrivateFeed'
+    | 'privateSourceHash'
   >;
   clip: Pick<NoteAudioClip, 'startSec' | 'endSec'> &
     Partial<Pick<NoteAudioClip, 'quote' | 'title'>>;
@@ -202,7 +203,7 @@ function ownLibraryContext(input: ShareClipEligibilityInput): ShareClipEligibili
 
 function isArchiveOnlyNote(input: ShareClipEligibilityInput): boolean {
   const { note, episode, isArchivedCopy } = input;
-  if (isRestoredCopy({ guid: note.episodeGuid })) return true;
+  if (isRestoredCopy({ guid: note.episodeGuid.trim() })) return true;
   if (note.podcastId === ARCHIVE_PLAYBACK_PODCAST_ID) return true;
   if (note.episodeId?.startsWith(ARCHIVE_ID_PREFIX)) return true;
   if (episode && (isRestoredCopy(episode) || isArchivePlaybackEpisode(episode))) return true;

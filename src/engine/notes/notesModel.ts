@@ -1264,9 +1264,9 @@ export function isPrivateEpisodeForNotes(input: {
  * `classifyFeedPrivacy` rules.
  */
 export function isPrivateNoteSource(
-  note: Pick<EpisodeNote, 'feedUrl' | 'mediaUrl' | 'authenticatedFeed' | 'isPrivateFeed'>
+  note: Pick<EpisodeNote, 'feedUrl' | 'mediaUrl' | 'authenticatedFeed' | 'isPrivateFeed' | 'privateSourceHash'>
 ): boolean {
-  if (note.authenticatedFeed || note.isPrivateFeed) return true;
+  if (note.authenticatedFeed || note.isPrivateFeed || note.privateSourceHash) return true;
   return isPrivateEpisodeForNotes({ feedUrl: note.feedUrl, mediaUrl: note.mediaUrl });
 }
 
@@ -1597,6 +1597,21 @@ export function buildNoteFilename(
   return `${base}.md`;
 }
 
+// The tag distinguishes a private export from any episode's original 64-hex key.
+export function privateMarkdownKey(episodeKey: string): string {
+  return 'private-v1:' + sha256Hex('pine-note-export-v1|' + episodeKey);
+}
+
+/** Only the opening frontmatter identifies a file. Its body can quote other notes. */
+export function markdownBelongsToEpisode(markdown: string, episodeKey: string): boolean {
+  const header = /^\uFEFF?---(?=\r?\n)([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(markdown);
+  const keys = header?.[1].split(/\r?\n/).filter(line => line.startsWith('episode_key:'));
+  if (keys?.length !== 1) return false;
+  // Older private exports and all public exports use the original key.
+  return keys[0] === 'episode_key: ' + yamlEscapeScalar(episodeKey) ||
+    keys[0] === 'episode_key: ' + yamlEscapeScalar(privateMarkdownKey(episodeKey));
+}
+
 /**
  * Resolves a collision-free Markdown `.md` filename when another episode already
  * occupies `baseFilename` on disk. Returns `baseFilename` if unclaimed or owned
@@ -1608,16 +1623,14 @@ export function resolveUniqueNoteFilename(
   existingContentAtBase: string | null | undefined
 ): string {
   if (
-    !existingContentAtBase ||
-    existingContentAtBase.includes(`episode_key: "${episodeKey}"`)
+    existingContentAtBase == null ||
+    markdownBelongsToEpisode(existingContentAtBase, episodeKey)
   ) {
     return baseFilename;
   }
   const stem = baseFilename.replace(/\.md$/i, '');
   const suffix = ` (${episodeKey.slice(0, 6)})`;
-  if (stem.endsWith(suffix)) {
-    return `${stem}.md`;
-  }
+  if (stem.endsWith(suffix)) return `${stem} (2).md`;
   return `${stem}${suffix}.md`;
 }
 
@@ -1751,7 +1764,8 @@ export function generateNoteMarkdown(
   const baseTags = ['podcast', 'spruce-notes'];
   const extraTags = (note.tags ?? []).map(sanitizeTag).filter(Boolean);
   const allTags = Array.from(new Set([...baseTags, ...extraTags]));
-  const sourceUrlLines = isPrivateNoteSource(note)
+  const isPrivate = isPrivateNoteSource(note);
+  const sourceUrlLines = isPrivate
     ? []
     : [
         `audio_url: ${yamlEscapeScalar(note.mediaUrl || '')}`,
@@ -1764,7 +1778,7 @@ export function generateNoteMarkdown(
     `podcast: ${yamlEscapeScalar(note.podcastTitle || 'Unknown Podcast')}`,
     `published: ${yamlEscapeScalar(formatIsoDateOnly(note.publishedAt))}`,
     `listened_at: ${yamlEscapeScalar(formatIsoTimestamp(note.listenedAt || note.createdAt))}`,
-    `episode_key: ${yamlEscapeScalar(note.episodeKey)}`,
+    `episode_key: ${yamlEscapeScalar(isPrivate ? privateMarkdownKey(note.episodeKey) : note.episodeKey)}`,
     ...sourceUrlLines,
     'generator: "Spruce"',
     `tags: [${allTags.join(', ')}]`,

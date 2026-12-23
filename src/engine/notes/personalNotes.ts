@@ -3,7 +3,7 @@
  * privacy filtering, and full-length local search (zero React Native / Expo imports).
  */
 
-import { isPrivateEpisodeForNotes, EpisodeNote, PersonalNote } from './notesModel';
+import { isPrivateEpisodeForNotes, EpisodeNote, PersonalNote, privateMarkdownKey } from './notesModel';
 import { foldForSearch, searchTerms } from './archiveShows';
 
 function yamlEscape(raw: string): string {
@@ -25,7 +25,7 @@ export function isPrivatePersonalNote(
   authenticatedFeed = false
 ): boolean {
   if (authenticatedFeed || personal.isPrivateFeed) return true;
-  if (!personal.feedUrl?.trim()) return false;
+  // A note made during Archive playback can have no feed on this device.
   return isPrivateEpisodeForNotes({ feedUrl: personal.feedUrl, mediaUrl: '' });
 }
 
@@ -84,7 +84,7 @@ export function renderPersonalOnlyMarkdown(
     `title: ${yamlEscape(title)}`,
     `podcast: ${yamlEscape(podcast)}`,
     `published: ${yamlEscape(published)}`,
-    `episode_key: ${yamlEscape(personal.episodeKey)}`,
+    `episode_key: ${yamlEscape(isPrivate ? privateMarkdownKey(personal.episodeKey) : personal.episodeKey)}`,
     ...feedLine,
     'generator: "Spruce"',
     'tags: [podcast, spruce-notes]',
@@ -239,6 +239,7 @@ export function personalNoteAsSearchEpisodeNote(p: PersonalNote): EpisodeNote {
     episodeTitle: p.episodeTitle || 'Untitled Episode',
     artworkUrl: p.artworkUrl,
     feedUrl: p.feedUrl || '',
+    isPrivateFeed: p.isPrivateFeed,
     episodeGuid: '',
     mediaUrl: '',
     publishedAt: p.publishedAt || 0,

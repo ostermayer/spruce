@@ -13,7 +13,7 @@ import {
   NoteAudioClip,
   PersonalNote,
 } from './notesModel';
-import { withPersonalSection } from './personalNotes';
+import { isPrivatePersonalNote, withPersonalSection } from './personalNotes';
 
 /**
  * Markdown for export. Reuses the stored copy only when it is safe; notes with private
@@ -25,9 +25,13 @@ export function resolveExportMarkdown(
   bookmarks?: BookmarkLike[],
   personal?: PersonalNote | null
 ): string {
-  const stored = note.notesMarkdown?.trim() ? note.notesMarkdown : '';
-  const needsFresh = (bookmarks && bookmarks.length > 0) || !stored || isPrivateNoteSource(note);
-  const base = needsFresh ? generateNoteMarkdown(note, bookmarks) : stored;
+  // The personal note may be the only record of a login after an unsubscribe.
+  const source = personal && isPrivatePersonalNote({
+    isPrivateFeed: personal.isPrivateFeed, feedUrl: personal.feedUrl || note.feedUrl,
+  }) ? { ...note, isPrivateFeed: true } : note;
+  const stored = source.notesMarkdown?.trim() ? source.notesMarkdown : '';
+  const needsFresh = (bookmarks && bookmarks.length > 0) || !stored || isPrivateNoteSource(source);
+  const base = needsFresh ? generateNoteMarkdown(source, bookmarks) : stored;
   return withPersonalSection(base, personal);
 }
 

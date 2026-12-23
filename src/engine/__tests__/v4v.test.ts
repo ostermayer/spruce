@@ -561,6 +561,7 @@ describe('V4V: buildBoostagramPayload & formatBoostagramComment', () => {
     assert.equal(BOOSTAGRAM_TLV_KEY, 7629169);
 
     const payload = buildBoostagramPayload({
+      feedAccess: {},
       podcastTitle: 'Spruce Tech Weekly',
       feedUrl: 'https://sprucetech.example.com/feed.xml',
       episodeTitle: 'Ep 10: Value for Value',
@@ -585,9 +586,34 @@ describe('V4V: buildBoostagramPayload & formatBoostagramComment', () => {
     });
   });
 
+  it('omits a private feed URL from the boost and the copy or share text', () => {
+    const plain = 'https://feeds.example.com/show.xml';
+    for (const [feedUrl, feedAccess] of [
+      [plain, { hasPassword: true }],
+      [plain, { username: 'listener' }],
+      [plain, { isPrivateFeed: true }],
+      [plain, { isImportedMedia: true }],
+      ['https://reader:example@feeds.example.com/show.xml', {}],
+      [plain + '?token=example', {}],
+      ['https://feeds.example.com/show/abcdef1234567890/feed.xml', {}],
+    ] as const) {
+      const params = { feedUrl, feedAccess, podcastTitle: 'Show', episodeGuid: 'guid', totalSats: 500 };
+      const payload = buildBoostagramPayload(params);
+      assert.deepEqual(payload, {
+        action: 'boost', app_name: 'Spruce', podcast: 'Show', guid: 'guid', value_msat_total: 500_000,
+      });
+      const info = buildKeysendFallbackInfo(
+        { type: 'node', name: 'Host', address: VALID_PUBKEY_A, split: 100 }, 500, JSON.stringify(payload)
+      );
+      assert.ok(info.copyText.includes('Boostagram TLV (7629169): ' + JSON.stringify(payload)));
+      assert.ok(!info.copyText.includes(feedUrl));
+    }
+  });
+
   it('keeps an episode boost intact while omitting a restored copy GUID', () => {
     const episodeGuid = restoredEpisodeGuid('a'.repeat(64));
     const payload = buildBoostagramPayload({
+      feedAccess: {},
       podcastTitle: 'Show', feedUrl: 'https://example.com/feed.xml', episodeTitle: 'Episode',
       episodeGuid: ' ' + episodeGuid + ' ', positionSec: 42, totalSats: 700, senderName: 'Lee', message: 'Thanks!',
     });
@@ -599,6 +625,7 @@ describe('V4V: buildBoostagramPayload & formatBoostagramComment', () => {
 
   it('omits empty optional fields cleanly for Podcast Zap', () => {
     const payload = buildBoostagramPayload({
+      feedAccess: {},
       podcastTitle: 'Spruce Tech Weekly',
       feedUrl: 'https://sprucetech.example.com/feed.xml',
       totalSats: 1000,
@@ -740,6 +767,7 @@ describe('V4V: buildWalletDeepLink & buildKeysendFallbackInfo', () => {
   it('builds keysend deep link and copyable Boostagram TLV payload for node recipients', () => {
     const boostJson = JSON.stringify(
       buildBoostagramPayload({
+        feedAccess: {},
         podcastTitle: 'Spruce Show',
         feedUrl: 'https://spruce.example.com/feed.xml',
         totalSats: 500,
@@ -1195,7 +1223,7 @@ describe('V4V review fixes: one hostname rule and the Boostagram record', () => 
 
   it('keeps the Boostagram over a stored recipient record on its key in the keysend details', () => {
     const boostJson = JSON.stringify(
-      buildBoostagramPayload({ podcastTitle: 'Show', feedUrl: 'https://example.com/feed.xml', totalSats: 100 })
+      buildBoostagramPayload({ feedAccess: {}, podcastTitle: 'Show', feedUrl: 'https://example.com/feed.xml', totalSats: 100 })
     );
     const info = buildKeysendFallbackInfo(
       { name: 'Host', type: 'node', address: VALID_PUBKEY_A, customKey: '7629169', customValue: 'hijack', split: 100 },
@@ -1232,7 +1260,7 @@ describe('V4V round 2: every spelling of the Boostagram key, and stored blocks',
 
   it('reads a stored block\'s record through the same rule: one-tap, keysend details and the manual record', () => {
     const boostJson = JSON.stringify(
-      buildBoostagramPayload({ podcastTitle: 'Show', feedUrl: 'https://example.com/feed.xml', totalSats: 100 })
+      buildBoostagramPayload({ feedAccess: {}, podcastTitle: 'Show', feedUrl: 'https://example.com/feed.xml', totalSats: 100 })
     );
     for (const customKey of ['7629169', ...spellings]) {
       const stored = { ...plainNode, customKey, customValue: 'hijack' };

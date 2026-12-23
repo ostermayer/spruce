@@ -83,7 +83,6 @@ import {
   feedSubscriptionIdentity,
   formatTimestampSec,
   generateBulkMarkdownDigest,
-  generateNoteMarkdown,
   getArchiveDownloadUrlApi,
   getNotesApiUrl,
   getNotesWalletBalanceApi,
@@ -134,7 +133,7 @@ import {
   writeNoteMarkdownFile,
 } from './notesStorage';
 import { noteFileName, splitNotePath } from './noteFilePaths';
-import { renderPersonalOnlyMarkdown, withPersonalSection } from './personalNotes';
+import { renderPersonalOnlyMarkdown } from './personalNotes';
 import { ArchiveLinkResult, archiveLinkFailure } from './archiveLink';
 import { walletEpoch } from './walletEpoch';
 import { archiveWalletTag, itemsForWallet } from './walletTag';
@@ -1065,10 +1064,9 @@ export async function exportAllNotesMarkdown(notes: EpisodeNote[]): Promise<{
   }
   const spruceDigest =
     ready.length > 0
-      ? generateBulkMarkdownDigest(ready, bookmarksMap, (n, bms) => {
-          const base = generateNoteMarkdown(n, bms);
-          return withPersonalSection(base, personalMap[n.episodeKey] ?? null);
-        })
+      ? generateBulkMarkdownDigest(ready, bookmarksMap, (n, bms) =>
+          resolveExportMarkdown({ ...n, notesMarkdown: '' }, bms, personalMap[n.episodeKey])
+        )
       : '';
   const personalBlocks = standalonePersonal.map((p) =>
     renderPersonalOnlyMarkdown(p, { isPrivate: isPersonalFeedAuthenticated(p) })

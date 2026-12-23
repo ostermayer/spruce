@@ -144,6 +144,12 @@ describe('shareClipLink builder and privacy rules', () => {
     }
   });
 
+  it('refuses a restored GUID with surrounding whitespace before writing a clip link', () => {
+    const base = makePublicInput();
+    const note = { ...base.note, episodeGuid: ' ' + restoredEpisodeGuid('b'.repeat(64)) + ' ' };
+    assert.equal(buildShareClipUrl({ ...base, note }), null);
+  });
+
   it('hides Share Link for Archive copies whose feed no longer lists them, but allows live public library episodes', () => {
     const base = makePublicInput();
     assert.equal(canShareClipLink({ ...base, isArchivedCopy: true }), true);

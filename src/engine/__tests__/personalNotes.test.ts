@@ -12,7 +12,7 @@ import {
 import { StarterKit } from '@tiptap/starter-kit';
 import { Markdown, MarkdownManager } from '@tiptap/markdown';
 import { DEFAULT_PODCAST_SETTINGS, Podcast } from '../../models/types';
-import { EpisodeNote, PersonalNote } from '../notes/notesModel';
+import { EpisodeNote, PersonalNote, sha256Hex } from '../notes/notesModel';
 import { resolveExportMarkdown } from '../notes/noteSharing';
 import { detailMiniPlayerPlacement } from '../navigation/miniPlayerPlacement';
 import { buildNotesLibrary, searchLibraryDocuments } from '../notes/notesLibrary';
@@ -142,6 +142,35 @@ describe('personalNotes', () => {
       libHits.map((d) => d.episodeKey),
       ['ep_long']
     );
+  });
+
+  it('uses the same private Markdown key for standalone personal notes, including saved logins', () => {
+    const episodeKey = 'd'.repeat(64);
+    const expected = 'private-v1:' + sha256Hex('pine-note-export-v1|' + episodeKey);
+    for (const text of [
+      renderPersonalOnlyMarkdown(makePersonal({ episodeKey, isPrivateFeed: true })),
+      renderPersonalOnlyMarkdown(makePersonal({ episodeKey }), { isPrivate: true }),
+      renderPersonalOnlyMarkdown(makePersonal({ episodeKey, feedUrl: 'https://example.org/show?token=test' })),
+    ]) {
+      assert.ok(text.includes('episode_key: "' + expected + '"'));
+      assert.ok(!text.includes(episodeKey));
+    }
+    assert.ok(renderPersonalOnlyMarkdown(makePersonal({ episodeKey })).includes('episode_key: "' + episodeKey + '"'));
+  });
+
+  it('protects a personal Markdown key from an Archive stream without a feed', () => {
+    const episodeKey = 'e'.repeat(64);
+    const archived = makePersonal({ episodeKey, episodeId: 'archive:' + episodeKey, feedUrl: undefined });
+    assert.ok(!renderPersonalOnlyMarkdown(archived).includes(episodeKey));
+  });
+
+  it('honors a personal note marked private when combined with an older episode note', () => {
+    const episodeKey = 'c'.repeat(64);
+    const note = makeNote({ episodeKey, notesMarkdown: 'episode_key: "' + episodeKey + '"' });
+    const personal = makePersonal({ episodeKey, isPrivateFeed: true });
+    const combined = resolveExportMarkdown(note, undefined, personal);
+    assert.ok(combined.includes(personal.markdown));
+    assert.ok(!combined.includes(episodeKey));
   });
 
   it('a private personal note exports without feed or audio URLs', () => {

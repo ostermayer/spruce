@@ -16,6 +16,7 @@
  */
 
 import { isRestoredCopy } from '../notes/archiveIdentity';
+import { type CaptureAccess, isPrivateFeedCapture } from '../notes/captureKeys';
 import { isPublicHostname } from '../utils/publicHost';
 import lightningWalletsConfig from './lightningWallets.json';
 
@@ -47,6 +48,7 @@ export interface ValueSplitAllocation {
 export interface BoostagramParams {
   podcastTitle: string;
   feedUrl: string;
+  feedAccess: CaptureAccess;
   episodeTitle?: string;
   episodeGuid?: string;
   positionSec?: number;
@@ -59,7 +61,7 @@ export interface BoostagramPayload {
   action: 'boost';
   app_name: 'Spruce';
   podcast: string;
-  url: string;
+  url?: string;
   episode?: string;
   guid?: string;
   ts?: number;
@@ -734,6 +736,7 @@ export function buildBoostagramPayload(params: BoostagramParams): BoostagramPayl
     : 0;
   const podcast = params.podcastTitle.trim();
   const url = params.feedUrl.trim();
+  const shareUrl = params.feedAccess && !isPrivateFeedCapture({ ...params.feedAccess, feedUrl: url });
   const episode = params.episodeTitle?.trim();
   const guid = params.episodeGuid?.trim();
   const senderName = params.senderName?.trim().slice(0, 100);
@@ -747,7 +750,7 @@ export function buildBoostagramPayload(params: BoostagramParams): BoostagramPayl
     action: 'boost',
     app_name: 'Spruce',
     podcast,
-    url,
+    ...(shareUrl ? { url } : {}),
     ...(episode ? { episode } : {}),
     ...(guid && !isRestoredCopy({ guid }) ? { guid } : {}),
     ...(ts !== undefined ? { ts } : {}),
