@@ -1,3 +1,4 @@
+import { parsePodcastFeedXml } from '../parser/feedParser';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -584,6 +585,45 @@ describe('V4V: buildBoostagramPayload & formatBoostagramComment', () => {
       sender_name: 'Dan',
       message: 'Great episode!',
     });
+  });
+
+  it('omits credential-bearing GUIDs from parsed boosts and the Keysend copy', () => {
+    const feedUrl = 'https://example.org/feed';
+    const link = 'https://example.org/post?token=synthetic';
+    const xml = '<rss><channel><title>Test</title><item><title>One</title><link>' + link +
+      '</link><enclosure url="https://example.org/1.mp3" type="audio/mpeg"/></item></channel></rss>';
+    const guid = parsePodcastFeedXml(xml, feedUrl).episodes[0].guid;
+    assert.equal(guid, link);
+    for (const episodeGuid of [guid, 'episode#access_token=synthetic', 'https://u:synthetic@example.org/post',
+      'https://example.org/private/synthetic/episode', 'https://example.org/abcdef1234567890/post']) {
+      const payload = buildBoostagramPayload({
+        podcastTitle: 'Test', feedUrl, feedAccess: { hasPassword: true }, episodeGuid, totalSats: 5,
+      });
+      assert.equal(payload.guid, undefined);
+      const info = buildKeysendFallbackInfo(
+        { type: 'node', name: 'Host', address: VALID_PUBKEY_A, split: 100 }, 5, JSON.stringify(payload)
+      );
+      assert.ok(!info.copyText.includes(episodeGuid));
+    }
+  });
+
+  it('keeps a publisher GUID with only the Archive prefix', () => {
+    const episodeGuid = 'archived-copy:42';
+    const payload = buildBoostagramPayload({
+      podcastTitle: 'Show', feedUrl: 'https://example.org/rss', feedAccess: {}, episodeGuid, totalSats: 5,
+    });
+    assert.equal(payload.guid, episodeGuid);
+  });
+
+  it('preserves a harmless public feed query in byte-identical boost JSON', () => {
+    const url = 'https://feeds.example.com/show.xml?format=rss';
+    const params = { podcastTitle: 'Show', feedUrl: url, totalSats: 5 };
+    assert.equal(JSON.stringify(buildBoostagramPayload({ ...params, feedAccess: {} })), JSON.stringify({
+      action: 'boost', app_name: 'Spruce', podcast: 'Show', url, value_msat_total: 5000,
+    }));
+    for (const feedAccess of [{ hasPassword: true }, { isPrivateFeed: true }, { isImportedMedia: true }]) {
+      assert.equal(buildBoostagramPayload({ ...params, feedAccess }).url, undefined);
+    }
   });
 
   it('omits a private feed URL from the boost and the copy or share text', () => {

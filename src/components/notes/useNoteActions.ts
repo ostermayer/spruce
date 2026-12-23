@@ -343,10 +343,16 @@ export function useNoteActions(onNeedCredits: (suggestedUsd?: number) => void) {
   );
 
   const shareClipLink = useCallback(async (note: EpisodeNote, clip: NoteAudioClip) => {
-    const { episode, podcast } = findOwnLibraryEpisodeForNote(note);
-    const archivedEpisodes = usePineNotesStore.getState().archivedEpisodes;
-    const isArchivedCopy = archivedEpisodes.some((item) => item.episodeKey === note.episodeKey);
-    const message = buildShareClipMessage({ note, clip, podcast, episode, isArchivedCopy });
+    const state = usePineNotesStore.getState();
+    const live = state.notesByKey[note.episodeKey] ?? note;
+    const message = buildShareClipMessage({
+      note: live,
+      clip,
+      ...findOwnLibraryEpisodeForNote(live),
+      personal: state.personalNotes[live.episodeKey],
+      personalNotesLoadFailed: state.personalNotesLoadFailed,
+      isArchivedCopy: state.archivedEpisodes.some((item) => item.episodeKey === live.episodeKey),
+    });
     if (!message) {
       Alert.alert('Share Link Unavailable', 'This clip cannot be shared as a public web link.');
       return;

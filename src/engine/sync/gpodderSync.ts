@@ -12,7 +12,7 @@
  *  - Strict schema validation on backup restore before any mutation occurs
  */
 
-import { isRestoredCopy } from '../notes/archiveIdentity';
+import { isRestoredCopyGuid } from '../notes/archiveIdentity';
 import { backupSubscriptions, type DeferredSubscription, shareablePendingStates, shareablePlaylists, syncsAsSubscription } from '../library/hiddenShows';
 import {
   Episode,
@@ -192,7 +192,7 @@ const PERMANENT_ACTION_REJECTIONS = new Set([400, 422]);
 
 // Older phones can supply a local file URL even when the server drops the GUID.
 export function isLocalGPodderEpisode(guid: string | undefined, episodeUrl: string): boolean {
-  return (typeof guid === 'string' && isRestoredCopy({ guid: guid.trim() })) ||
+  return isRestoredCopyGuid(guid) ||
     (typeof episodeUrl === 'string' && /^file:\/\//i.test(episodeUrl.trim()));
 }
 

@@ -1602,14 +1602,26 @@ export function privateMarkdownKey(episodeKey: string): string {
   return 'private-v1:' + sha256Hex('pine-note-export-v1|' + episodeKey);
 }
 
-/** Only the opening frontmatter identifies a file. Its body can quote other notes. */
+/** Recognize only the flat YAML that Spruce writes. Unknown syntax cannot grant ownership. */
 export function markdownBelongsToEpisode(markdown: string, episodeKey: string): boolean {
-  const header = /^\uFEFF?---(?=\r?\n)([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(markdown);
-  const keys = header?.[1].split(/\r?\n/).filter(line => line.startsWith('episode_key:'));
-  if (keys?.length !== 1) return false;
-  // Older private exports and all public exports use the original key.
-  return keys[0] === 'episode_key: ' + yamlEscapeScalar(episodeKey) ||
-    keys[0] === 'episode_key: ' + yamlEscapeScalar(privateMarkdownKey(episodeKey));
+  const lines = markdown.matchAll(/([^\r\n]*)(?:\r?\n|$)/gy);
+  if (!/^\uFEFF?---[ \t]*$/.test(lines.next().value?.[1] ?? '')) return false;
+  const fields = new Set<string>();
+  let owner: string | undefined;
+  for (const [, line] of lines) {
+    if (/^(?:---|\.\.\.)[ \t]*$/.test(line)) {
+      return owner === yamlEscapeScalar(episodeKey) || owner === yamlEscapeScalar(privateMarkdownKey(episodeKey));
+    }
+    if (/^[ \t]*(?:#.*)?$/.test(line)) continue;
+    const field = /^([a-z][a-z0-9_]*): (.+)$/.exec(line);
+    if (!field || fields.has(field[1])) return false;
+    const [, name, value] = field;
+    fields.add(name);
+    if (name === 'tags' && /^\[[a-z0-9_/-]+(?:, [a-z0-9_/-]+)*\]$/.test(value)) continue;
+    if (!/^"(?:[^"\\]|\\["\\])*"$/.test(value)) return false;
+    if (name === 'episode_key') owner = value;
+  }
+  return false;
 }
 
 /**

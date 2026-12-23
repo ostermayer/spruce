@@ -15,8 +15,10 @@
  *  - Keysend node fallback URI + copyable Boostagram TLV payload
  */
 
-import { isRestoredCopy } from '../notes/archiveIdentity';
-import { type CaptureAccess, isPrivateFeedCapture } from '../notes/captureKeys';
+import { classifyFeedPrivacy, classifyFeedShape } from '../discovery/feedPrivacy';
+import { isRestoredCopyGuid } from '../notes/archiveIdentity';
+import type { CaptureAccess } from '../notes/captureKeys';
+import { identifierCarriesToken } from '../utils/mediaAccess';
 import { isPublicHostname } from '../utils/publicHost';
 import lightningWalletsConfig from './lightningWallets.json';
 
@@ -736,9 +738,14 @@ export function buildBoostagramPayload(params: BoostagramParams): BoostagramPayl
     : 0;
   const podcast = params.podcastTitle.trim();
   const url = params.feedUrl.trim();
-  const shareUrl = params.feedAccess && !isPrivateFeedCapture({ ...params.feedAccess, feedUrl: url });
+  const access = params.feedAccess;
+  const shareUrl = access && !access.isImportedMedia && !access.isPrivateFeed && !classifyFeedPrivacy(url, access);
   const episode = params.episodeTitle?.trim();
   const guid = params.episodeGuid?.trim();
+  // A private item's link may serve as its GUID, including an access token in the path.
+  const guidShape = guid && !shareUrl ? classifyFeedShape(guid) : null;
+  const shareGuid = guid && !isRestoredCopyGuid(guid) && !identifierCarriesToken(guid) &&
+    guidShape !== 'path-token' && guidShape !== 'private-path';
   const senderName = params.senderName?.trim().slice(0, 100);
   const message = params.message?.trim().slice(0, 500);
   const ts =
@@ -752,7 +759,7 @@ export function buildBoostagramPayload(params: BoostagramParams): BoostagramPayl
     podcast,
     ...(shareUrl ? { url } : {}),
     ...(episode ? { episode } : {}),
-    ...(guid && !isRestoredCopy({ guid }) ? { guid } : {}),
+    ...(shareGuid ? { guid } : {}),
     ...(ts !== undefined ? { ts } : {}),
     value_msat_total: cleanSats * 1000,
     ...(senderName ? { sender_name: senderName } : {}),

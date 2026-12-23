@@ -10,6 +10,8 @@ import { DatabaseSync } from 'node:sqlite';
 import ts from 'typescript';
 // The Archive suite runs with this file; package.json lists the suites npm test runs.
 import './archive.test';
+import { planNoteFileMoves } from '../notes/noteFilePaths';
+import { restoredEpisodeId } from '../notes/archiveRestore';
 
 import {
   applyServerNoteToLocal,
@@ -4006,7 +4008,11 @@ interface NotesRuntimeHarness {
     audioAlignReleases?: number;
   };
   notesStorage: {
+    moveLegacyNoteFiles: (notes: EpisodeNote[], save: (note: EpisodeNote, from: string) => Promise<boolean>) => Promise<number>;
     NotesStorage: {
+      deleteNote: (key: string) => Promise<void>;
+      updateNoteLocalFilename: (key: string, to: string, from: string) => Promise<boolean>;
+      getPersonalNoteByKey: (key: string) => Promise<unknown>;
       loadAllNotes: () => Promise<EpisodeNote[]>;
       loadPendingTopups: () => Promise<unknown[]>;
       loadTopups: () => Promise<{ id: string; amountMicros: number }[]>;
@@ -4049,13 +4055,18 @@ interface NotesRuntimeHarness {
     ) => Promise<{ count: number; directoryUri: string; updatedFilenames: Record<string, string> }>;
   };
   notesService: {
+    shareNoteFile: (note: EpisodeNote) => Promise<{ filename: string }>;
+    copyNoteMarkdown: (note: EpisodeNote) => Promise<boolean>;
+    findLibraryEpisodeForNote: (note: EpisodeNote) => { podcast?: { id: string } };
+    findOwnLibraryEpisodeForNote: (note: EpisodeNote) => { podcast?: { id: string } };
     usePineNotesStore: {
       getState: () => {
         initialized: boolean;
+        onEpisodeListened: (input: EpisodeNote) => Promise<EpisodeNote | null>;
         notes: EpisodeNote[];
         notesByKey: Record<string, EpisodeNote>;
         isPollingJobs: boolean;
-        personalNotes: Record<string, { episodeKey: string; markdown: string }>;
+        personalNotes: Record<string, { episodeKey: string; markdown: string; isPrivateFeed?: boolean }>;
         wallet: NotesWalletState;
         archivedEpisodes: { episodeKey: string }[];
         isRefreshingArchive: boolean;
@@ -4511,6 +4522,256 @@ function createNotesRuntimeHarness(): NotesRuntimeHarness {
     },
   };
 }
+
+describe('Markdown ownership and export privacy', () => {
+  const note = makeSampleNote({ localMdFilename: 'Show/Copy.md' });
+  const key = note.episodeKey;
+  const marker = 'episode_key: "' + key + '"';
+  const personal = {
+    episodeKey: key, episodeTitle: note.episodeTitle, podcastTitle: note.podcastTitle,
+    publishedAt: note.publishedAt, feedUrl: note.feedUrl, markdown: 'My text', isPrivateFeed: true,
+    createdAt: 1, updatedAt: 2,
+  };
+  const subscription = { id: note.podcastId, feedUrl: note.feedUrl, settings: { hasPassword: true } };
+  const location = (h: NotesRuntimeHarness, name = 'Show/Copy.md') => path.join(h.docsDir, 'pine_notes', name);
+  const readyStore = (h: NotesRuntimeHarness, ready = note) => {
+    const store = h.notesService.usePineNotesStore;
+    store.setState({ initialized: true, notes: [ready], notesByKey: { [key]: ready } });
+    return store;
+  };
+  const protectedText = (text: string) => {
+    assert.ok(text.includes('episode_key: "private-v1:'));
+    assert.ok(!text.includes(key));
+    assert.ok(!text.includes(note.feedUrl));
+  };
+
+  it('rejects quoted body keys after YAML terminators and ambiguous or malformed headers', () => {
+    const other = '"other"';
+    for (const header of [
+      'title: "Other"\n...', 'title: "Other"\n---  ', 'title: "Other"\n...  ',
+      '"episode_key": ' + other, "'episode_key': " + other, 'episode_key : ' + other,
+      'title: "unclosed', '  episode_key: ' + other, '<<: *alias',
+    ]) {
+      const text = '---\n' + header + '\n' + marker + '\n---\n';
+      assert.notEqual(resolveUniqueNoteFilename('Copy.md', key, text), 'Copy.md', header);
+    }
+    for (const end of ['---  ', '... ', '...']) {
+      const text = '\uFEFF---\r\n' + marker + '\r\n' + end + '\r\n' + marker;
+      assert.equal(resolveUniqueNoteFilename('Copy.md', key, text), 'Copy.md');
+    }
+  });
+
+  it('keeps a complete temporary copy when replacement and fallback both fail', async () => {
+    const h = createNotesRuntimeHarness();
+    try {
+      const first = await h.notesStorage.writeNoteMarkdownFile(note);
+      const updated = { ...note, summary: 'New text' };
+      const target = location(h);
+      h.setBeforeMoveHook(() => { throw new Error('move failed'); });
+      h.setBeforeWriteHook(file => { if (file === target) throw new Error('disk full'); });
+      await assert.rejects(h.notesStorage.writeNoteMarkdownFile(updated), /disk full|move failed/);
+      const folder = path.dirname(target);
+      const copies = fs.readdirSync(folder).filter(name => name.endsWith('.tmp'));
+      assert.equal(copies.length, 1);
+      assert.notEqual(first.markdown, generateNoteMarkdown(updated));
+      assert.equal(fs.readFileSync(path.join(folder, copies[0]), 'utf8'), generateNoteMarkdown(updated));
+      assert.equal(fs.existsSync(target), false);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  for (const foreign of [true, false]) {
+    it('keeps both migration copies when the source ' + (foreign ? 'belongs to another episode' : 'has different edits'), async () => {
+      const h = createNotesRuntimeHarness();
+      try {
+        const flat = { ...note, localMdFilename: 'Old.md', isPrivateFeed: true };
+        await h.notesStorage.NotesStorage.upsertNote(flat);
+        const move = planNoteFileMoves([flat])[0];
+        const src = location(h, move.from);
+        const dst = location(h, move.to);
+        const older = generateNoteMarkdown(foreign ? makeSampleNote({ episodeGuid: 'other' }) : note);
+        const newer = generateNoteMarkdown(flat);
+        fs.mkdirSync(path.dirname(dst), { recursive: true });
+        fs.writeFileSync(src, older);
+        fs.writeFileSync(dst, newer);
+        await h.notesStorage.moveLegacyNoteFiles([flat], async () => true);
+        assert.equal(fs.readFileSync(dst, 'utf8'), newer);
+        assert.equal(fs.readFileSync(src, 'utf8'), older);
+      } finally {
+        h.cleanup();
+      }
+    });
+  }
+
+  it('deleting a stale row preserves a foreign file after a failed filename update', async () => {
+    const h = createNotesRuntimeHarness();
+    try {
+      const db = h.notesStorage.NotesStorage;
+      const saved = await db.upsertNote(note);
+      const foreign = generateNoteMarkdown(makeSampleNote({ episodeGuid: 'another' }));
+      fs.writeFileSync(location(h), foreign);
+      h.setDbRunError(new Error('stale name'));
+      const shared = await h.notesService.shareNoteFile(saved);
+      assert.notEqual(shared.filename, note.localMdFilename);
+      assert.equal((await db.getNoteById(key))?.localMdFilename, note.localMdFilename);
+      h.setDbRunError(null);
+      await db.deleteNote(key);
+      assert.equal(fs.readFileSync(location(h), 'utf8'), foreign);
+      assert.equal(await db.getNoteById(key), null);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it('reuses a permanent file for cached headerless Markdown but leaves the listener’s copy alone', async () => {
+    const h = createNotesRuntimeHarness();
+    try {
+      const body = '# Stored copy\n';
+      const cached = { ...note, notesMarkdown: body };
+      fs.mkdirSync(path.dirname(location(h)), { recursive: true });
+      fs.writeFileSync(location(h), body);
+      const saved = await h.notesService.shareNoteFile(cached);
+      assert.notEqual(saved.filename, note.localMdFilename);
+      for (let repeat = 0; repeat < 2; repeat++) {
+        assert.deepEqual(await h.notesService.shareNoteFile({ ...cached, localMdFilename: saved.filename }), saved);
+      }
+      assert.equal(fs.readFileSync(location(h), 'utf8'), body);
+      assert.ok(fs.readFileSync(location(h, saved.filename), 'utf8').includes(marker));
+      assert.equal(fs.readdirSync(path.dirname(location(h))).length, 2);
+      assert.equal(fs.readFileSync(new URL(h.sharedFiles[0]), 'utf8'), body);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it('migrates an owned file once and deletes only the owned copy', async () => {
+    const h = createNotesRuntimeHarness();
+    try {
+      const db = h.notesStorage.NotesStorage;
+      const saved = await db.upsertNote({ ...note, isPrivateFeed: true, localMdFilename: 'Old.md' });
+      const target = planNoteFileMoves([saved])[0].to;
+      const text = fs.readFileSync(location(h, 'Old.md'), 'utf8');
+      const count = await h.notesStorage.moveLegacyNoteFiles([saved], (moved, from) =>
+        db.updateNoteLocalFilename(key, moved.localMdFilename!, from)
+      );
+      assert.equal(count, 1);
+      assert.equal(fs.readFileSync(location(h, target), 'utf8'), text);
+      assert.ok(!fs.existsSync(location(h, 'Old.md')));
+      await db.deleteNote(key);
+      assert.ok(!fs.existsSync(location(h, target)));
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it('remembers a restored personal note under a public subscription on save', async () => {
+    const h = createNotesRuntimeHarness();
+    try {
+      h.pineStoreState.podcasts = [{ ...subscription, settings: {} }];
+      const input = { ...personal, isPrivateFeed: undefined, episodeId: restoredEpisodeId(key) };
+      const store = h.notesService.usePineNotesStore;
+      await store.getState().savePersonalNote(input);
+      assert.equal(store.getState().personalNotes[key].isPrivateFeed, true);
+      await h.notesService.exportAllNotesMarkdown([]);
+      protectedText(fs.readFileSync(new URL(h.sharedFiles[0]), 'utf8'));
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it('persists private provenance when clearing the last personal record after unsubscribe', async () => {
+    const h = createNotesRuntimeHarness();
+    try {
+      const db = h.notesStorage.NotesStorage;
+      const saved = await db.upsertNote(note);
+      const store = readyStore(h, saved);
+      h.pineStoreState.podcasts = [subscription];
+      const input = { ...personal, isPrivateFeed: undefined };
+      await store.getState().savePersonalNote(input);
+      protectedText(fs.readFileSync(location(h), 'utf8'));
+      h.pineStoreState.podcasts = [];
+      h.setDbRunError(new Error('read only'));
+      await assert.rejects(store.getState().savePersonalNote({ ...input, markdown: '' }), /read only/);
+      assert.ok(store.getState().personalNotes[key].isPrivateFeed);
+      assert.ok(await db.getPersonalNoteByKey(key));
+      h.setDbRunError(null);
+      await store.getState().savePersonalNote({ ...input, markdown: '' });
+      protectedText(fs.readFileSync(location(h), 'utf8'));
+      assert.equal(store.getState().notesByKey[key].isPrivateFeed, true);
+      assert.equal((await h.relaunch().notesStorage.NotesStorage.getNoteById(key))?.isPrivateFeed, true);
+      await h.notesService.shareNoteFile(saved);
+      protectedText(fs.readFileSync(new URL(h.sharedFiles[0]), 'utf8'));
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  for (const action of ['shareNoteFile', 'copyNoteMarkdown'] as const) {
+    it('refuses ' + action + ' when personal notes failed to load', async () => {
+      const h = createNotesRuntimeHarness();
+      try {
+        const saved = await h.notesStorage.writeNoteMarkdownFile(note, undefined, [], personal);
+        readyStore(h).setState({ personalNotesLoadFailed: true, personalNotes: {} });
+        await assert.rejects(h.notesService[action](note), /Personal notes did not finish loading/);
+        assert.equal(fs.readFileSync(location(h), 'utf8'), saved.markdown);
+        assert.deepEqual(h.sharedFiles, []);
+      } finally {
+        h.cleanup();
+      }
+    });
+  }
+
+  it('skips automatic Markdown rewrites if a personal row cannot be read', async () => {
+    const h = createNotesRuntimeHarness();
+    try {
+      const saved = await h.notesStorage.writeNoteMarkdownFile(note, undefined, [], personal);
+      const db = h.notesStorage.NotesStorage;
+      db.getPersonalNoteByKey = async () => { throw new Error('read failed'); };
+      await db.upsertNote(note);
+      assert.equal(fs.readFileSync(location(h), 'utf8'), saved.markdown);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it('keeps an authenticated export private when listening refreshes an older ready note', async () => {
+    const h = createNotesRuntimeHarness();
+    try {
+      const saved = await h.notesStorage.NotesStorage.upsertNote(note);
+      const store = readyStore(h, saved);
+      h.pineStoreState.podcasts = [subscription];
+      await h.notesService.exportAllNotesMarkdown([saved]);
+      protectedText(fs.readFileSync(location(h), 'utf8'));
+      const listenedAt = note.listenedAt + 5000;
+      await store.getState().onEpisodeListened({ ...note, listenedAt });
+      protectedText(fs.readFileSync(location(h), 'utf8'));
+      const refreshed = await h.notesStorage.NotesStorage.getNoteById(key);
+      assert.equal(refreshed?.listenedAt, listenedAt);
+      assert.equal(refreshed?.isPrivateFeed, true);
+      assert.equal(refreshed?.episodeKey, key);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it('uses the note’s own subscription when a public show syndicates the same audio', async () => {
+    const h = createNotesRuntimeHarness();
+    try {
+      readyStore(h);
+      const publicShow = { id: 'other', feedUrl: 'https://public.example.org/show', settings: {} };
+      h.pineStoreState.podcasts = [publicShow, subscription];
+      h.pineStoreState.episodes = [{ id: 'other', guid: 'other', podcastId: 'other', mediaUrl: note.mediaUrl }];
+      assert.equal(h.notesService.findLibraryEpisodeForNote(note).podcast?.id, 'other');
+      assert.equal(h.notesService.findOwnLibraryEpisodeForNote(note).podcast?.id, note.podcastId);
+      await h.notesService.exportAllNotesMarkdown([note]);
+      protectedText(fs.readFileSync(new URL(h.sharedFiles[0]), 'utf8'));
+      protectedText(fs.readFileSync(location(h), 'utf8'));
+    } finally {
+      h.cleanup();
+    }
+  });
+});
 
 describe('1.0.1 runtime regression fixes (wallet key safety, .md sync, clip spend, search merge)', () => {
   const VALID_KEY = `pine_${'a'.repeat(64)}`;

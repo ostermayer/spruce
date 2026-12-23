@@ -14,7 +14,8 @@ import {
   isValidNodeAddress,
   resolveEffectiveValueBlock,
 } from '../v4v/value4value';
-import { isRestoredCopy } from './archiveIdentity';
+import { isRestoredCopyGuid } from './archiveIdentity';
+import { withNotePrivacy } from './notePrivacy';
 import { ARCHIVE_PLAYBACK_PODCAST_ID, isArchivePlaybackEpisode } from './archivePlayback';
 import {
   EpisodeNote,
@@ -22,6 +23,7 @@ import {
   isPrivateNoteSource,
   isSameFeedSubscription,
   NoteAudioClip,
+  PersonalNote,
   validateClipWindow,
 } from './notesModel';
 
@@ -76,6 +78,8 @@ export interface ShareClipEligibilityInput {
     | 'isPrivateFeed'
     | 'privateSourceHash'
   >;
+  personal?: Pick<PersonalNote, 'episodeKey' | 'episodeId' | 'podcastId' | 'isPrivateFeed' | 'feedUrl'>;
+  personalNotesLoadFailed?: boolean;
   clip: Pick<NoteAudioClip, 'startSec' | 'endSec'> &
     Partial<Pick<NoteAudioClip, 'quote' | 'title'>>;
   podcast?: Pick<Podcast, 'feedUrl' | 'isImportedMedia' | 'valueBlock'> &
@@ -203,10 +207,10 @@ function ownLibraryContext(input: ShareClipEligibilityInput): ShareClipEligibili
 
 function isArchiveOnlyNote(input: ShareClipEligibilityInput): boolean {
   const { note, episode, isArchivedCopy } = input;
-  if (isRestoredCopy({ guid: note.episodeGuid.trim() })) return true;
+  if (isRestoredCopyGuid(note.episodeGuid)) return true;
   if (note.podcastId === ARCHIVE_PLAYBACK_PODCAST_ID) return true;
   if (note.episodeId?.startsWith(ARCHIVE_ID_PREFIX)) return true;
-  if (episode && (isRestoredCopy(episode) || isArchivePlaybackEpisode(episode))) return true;
+  if (episode && (isRestoredCopyGuid(episode.guid) || isArchivePlaybackEpisode(episode))) return true;
   if (isArchivedCopy && !episode) return true;
   return false;
 }
@@ -228,7 +232,7 @@ function hasValidClipValueBlock(
 function resolveSharePayload(rawInput: ShareClipEligibilityInput): ShareClipPayload | null {
   const input = ownLibraryContext(rawInput);
   const { note, clip, podcast, episode } = input;
-  if (note.authenticatedFeed || note.isPrivateFeed || isPrivateNoteSource(note)) return null;
+  if (input.personalNotesLoadFailed || isPrivateNoteSource(withNotePrivacy(note, input.personal, input))) return null;
   // The raw match still counts here: a restored Archive copy is found by its archive key.
   if (podcast?.isImportedMedia || isArchiveOnlyNote(input) || isArchiveOnlyNote(rawInput)) return null;
   if (podcast && !isPublicHttpsFeedUrl(podcast.feedUrl, podcast.settings)) return null;

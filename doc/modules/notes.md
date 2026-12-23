@@ -181,6 +181,8 @@ Library rows show an Archived badge when the Archive holds a copy (`useIsArchive
 - `exchangeIapTopupApi` serves both StoreKit and Google Play purchases. Lightning has a separate invoice flow.
 - `stripMarkdownImageBeacons` removes remote images from exported Markdown.
 - Private Markdown uses a stable, one-way identifier in the YAML frontmatter. This applies to individual notes, My Notes, combined notes and Export All. Public notes keep their existing format.
+- Markdown and clips use the note’s own subscription, saved privacy settings, My Notes and Archive origin. Clearing My Notes retains the episode’s privacy setting. If My Notes cannot load, sharing and copying wait until a successful load.
+- Permanent Markdown files carry an ownership header. Migration keeps conflicting versions, and deletion checks the file’s owner first. If replacement and recovery both fail, the complete temporary copy remains on disk.
 - When exporting again, Spruce recognizes both the current identifier and the one in an older export of that episode. It updates the same file in place. A file with another identifier or no clear owner gets left alone, even if its title matches or its body quotes the note.
 - The server lists no feed, guid or artwork for a private feed, nor any details for copies archived before the server kept them (2026-12). Those copies group by title and, when no device recorded the date, an episode downloaded back whose feed no longer lists it gets its archive date. The list never carries a description.
 

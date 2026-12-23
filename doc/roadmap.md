@@ -181,6 +181,7 @@ Details are in [CHANGELOG.md](../CHANGELOG.md) and [decisions.md](decisions.md).
 
 | Id | Question |
 |---|---|
+| Sync | Should gPodder and Nextcloud include private subscriptions and their listening history by default, or let listeners choose which feeds to sync? |
 | E17 | Restore: an authoritative replace (current) or a newest-wins merge? Should restored states spread to Pear peers as the newest revision? |
 | E20 | Cloud backup with every category off: delete the existing snapshot (privacy, current) or keep it until the user deletes it (recovery)? |
 | E32 | Must a URL import obey Wi-Fi Only Downloads with a confirm, like Download Now? Today it skips the Wi-Fi check, the download slots and Cancel. |
@@ -200,6 +201,7 @@ Details are in [CHANGELOG.md](../CHANGELOG.md) and [decisions.md](decisions.md).
 
 | Area | Item |
 |---|---|
+| Notes | Coordinate Markdown replacement with other apps and sync providers so an edit made during export survives. |
 | Client / Backend | LLM Caching & Model-Cost Audit open items (deferred beyond Round 1 ADR-056; require paid eval or owner decision): (1) feed-move (`adoptMovedFeedUrl`) local note fallback by `episodeId`/`(podcastId, episodeGuid)` and cross-scheme `http://`/`https://` key lookup (audit #3 / #5); (2) persistent search caches, Super Search typing debounce tuning, and Add-tab directory expansion gating when direct results are abundant (audit #7 / #16); (3) Pear P2P sync and manual JSON backup support for `episode_notes`, `ad_timestamps_cache`, and `video_align_cache_v2` (audit #13); (4) moving `video_align_cache_v2`, `video_show_offsets_v1`, and `video_show_miss_v1` out of non-backed-up `pine_podcasts.db` into OS-backed-up `pine_notes.db` (audit #11 follow-up); (5) prompt-text and model-eval caching optimizations (audit #8 prompt parts, #15, #16). |
 | Client | Persisted ad-free finals, persisted ad-ask holds, and `ensureAdTimestampsForEpisode` early returns (removed from ADR-056 A3, needs its own design; review round 1: Astra F6, F7, F8, F9, F10, F11; DeepSeek F3): source-provenance isolation between private-note and public episode ad finals, consistent memory/SQLite clearing on empty finals, provisional vs authoritative ad-final revalidation, duration provenance on legacy migrated rows, honoring explicit server `retryAfterSec` on `too_long`, non-blocking concurrent hash + free lookup on cold downloaded playback, and rejecting unreadable `ad_segments_json` rows from ad-free verdicts. |
 | Client | Notes AI Search AbortSignal plumbing, local-day `nowIso`, and RAM `/search-expand` LRU (removed from ADR-056 A4, needs its own design; review round 1: Astra F3, F4, F12 Notes expand cache, F15; GLM F1; DeepSeek F2, F4): wallet-generation scoping and clearing across all key restore/adoption/disconnect paths so one key's cached result or 402 balance never leaks to another, decoupling UI cancellation from accepted paid request settlement and scheduler retry accounting, synchronous removal of aborted in-flight entries, and DST-safe midnight timezone offset calculation. |

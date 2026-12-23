@@ -3,7 +3,8 @@
  * privacy filtering, and full-length local search (zero React Native / Expo imports).
  */
 
-import { isPrivateEpisodeForNotes, EpisodeNote, PersonalNote, privateMarkdownKey } from './notesModel';
+import { EpisodeNote, PersonalNote, privateMarkdownKey } from './notesModel';
+import { isPrivatePersonalNote } from './notePrivacy';
 import { foldForSearch, searchTerms } from './archiveShows';
 
 function yamlEscape(raw: string): string {
@@ -20,14 +21,7 @@ function formatIsoDate(epochMs: number): string {
   return `${y}-${m}-${day}`;
 }
 
-export function isPrivatePersonalNote(
-  personal: Pick<PersonalNote, 'feedUrl' | 'isPrivateFeed'>,
-  authenticatedFeed = false
-): boolean {
-  if (authenticatedFeed || personal.isPrivateFeed) return true;
-  // A note made during Archive playback can have no feed on this device.
-  return isPrivateEpisodeForNotes({ feedUrl: personal.feedUrl, mediaUrl: '' });
-}
+export { isPrivatePersonalNote } from './notePrivacy';
 
 /**
  * Inserts `## My Notes\n\n<text>\n\n` before Spruce's sections (keeping YAML frontmatter

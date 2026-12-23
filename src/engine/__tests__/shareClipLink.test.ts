@@ -144,6 +144,16 @@ describe('shareClipLink builder and privacy rules', () => {
     }
   });
 
+  it('refuses eligibility and the final link when only My Notes remembers a login', () => {
+    const base = makePublicInput();
+    const input = { ...base, personal: { episodeKey: base.note.episodeKey, isPrivateFeed: true } };
+    assert.equal(canShareClipLink({ ...base, personalNotesLoadFailed: true }), false);
+    assert.equal(buildShareClipMessage({ ...base, personalNotesLoadFailed: true }), null);
+    assert.equal(canShareClipLink(input), false);
+    assert.equal(buildShareClipUrl(input), null);
+    assert.equal(buildShareClipMessage(input), null);
+  });
+
   it('refuses a restored GUID with surrounding whitespace before writing a clip link', () => {
     const base = makePublicInput();
     const note = { ...base.note, episodeGuid: ' ' + restoredEpisodeGuid('b'.repeat(64)) + ' ' };

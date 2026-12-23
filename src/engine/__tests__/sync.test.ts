@@ -783,6 +783,19 @@ describe('Restored copies in gPodder and Nextcloud', () => {
   const { episode, podcast } = restored(true);
   const legacy = { ...first, id: episode.id, podcastUrl: podcast.feedUrl, episodeUrl: episode.mediaUrl, guid: episode.guid };
 
+  it('keeps publisher GUIDs that share only the Archive prefix in both directions', () => {
+    for (const guid of ['archived-copy:42', 'archived-copy:' + 'a'.repeat(63), 'archived-copy:' + 'g'.repeat(64)]) {
+      const ep = makeEpisode({ guid });
+      const action = buildGPodderStateAction({ episode: ep, podcast: makePodcast(), action: 'play', id: 'a', nowMs: T0 });
+      assert.equal(action?.guid, guid);
+      assert.equal(toGPodderPayload({ ...first, guid }, 'd')?.guid, guid);
+      const pulled = remoteAction({ guid });
+      assert.deepEqual(applyRemoteActions([], [pulled], actionCtx).unmatched, [pulled]);
+      assert.deepEqual(pendingFromGPodderActions([pulled], [], T0).map(row => row.action), [pulled]);
+    }
+    assert.equal(toGPodderPayload({ ...first, guid: 'archived-copy:' + 'A'.repeat(64) }, 'd'), null);
+  });
+
   it('refuses to serialize a restored GUID or a local enclosure on its own', () => {
     assert.equal(toGPodderPayload({ ...first, guid: episode.guid }, 'd'), null);
     assert.equal(toGPodderPayload({ ...legacy, guid: undefined }, 'd'), null);

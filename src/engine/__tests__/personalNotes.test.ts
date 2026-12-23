@@ -1,3 +1,4 @@
+import { restoredEpisodeId } from '../notes/archiveRestore';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -142,6 +143,16 @@ describe('personalNotes', () => {
       libHits.map((d) => d.episodeKey),
       ['ep_long']
     );
+  });
+
+  it('protects an older personal note from Download Back under a public show', () => {
+    const episodeKey = 'c'.repeat(64);
+    const personal = makePersonal({ episodeKey, episodeId: restoredEpisodeId(episodeKey) });
+    const standalone = renderPersonalOnlyMarkdown(personal);
+    assert.ok(!standalone.includes(episodeKey));
+    assert.ok(!standalone.includes(personal.feedUrl!));
+    const combined = resolveExportMarkdown(makeNote({ episodeKey }), undefined, personal);
+    assert.ok(!combined.includes(episodeKey));
   });
 
   it('uses the same private Markdown key for standalone personal notes, including saved logins', () => {
