@@ -356,11 +356,22 @@ export interface PlayOrRedownloadResult {
     | 'downloaded'
     | 'already_downloaded'
     | 'opened_stream_url'
+    | 'private_link_refused'
     | 'needs_resubscribe'
     /** The listener started something else while this waited: nothing was played. */
     | 'superseded';
   episodeId?: string;
   message?: string;
+}
+
+export const PRIVATE_EXTERNAL_OPEN_REFUSED_MESSAGE =
+  "This episode isn't available in Spruce right now. Spruce won't open private audio links in an external browser so your subscriber link stays out of browser history. Re-subscribe to the private feed in Spruce (with your login if needed), or play or download an archived copy from More → Archive.";
+
+function privateExternalOpenRefusedMessage(subscribed: boolean): string {
+  if (subscribed) {
+    return "This episode is no longer in your private feed. Spruce won't open private audio links in an external browser so your subscriber link stays out of browser history. If you archived a copy, play or download it from More → Archive in Spruce.";
+  }
+  return PRIVATE_EXTERNAL_OPEN_REFUSED_MESSAGE;
 }
 
 interface NotePlayOptions {
@@ -416,7 +427,13 @@ async function findAndPlayNote(
   }
 
   // If unsubscribed and caller allowed re-subscribing, re-add the RSS feed to recover episode
-  if (!episode && !podcast && note.feedUrl && options.allowResubscribe) {
+  if (
+    !episode &&
+    !podcast &&
+    note.feedUrl &&
+    /^https?:\/\//i.test(note.feedUrl) &&
+    options.allowResubscribe
+  ) {
     try {
       await store.subscribeToFeed(note.feedUrl, undefined, {
         fallbackArtworkUrl: note.artworkUrl,
@@ -457,10 +474,19 @@ async function findAndPlayNote(
   }
 
   // Episode not in library (e.g., feed unsubscribed and allowResubscribe not yet confirmed)
-  if (!podcast && note.feedUrl && !options.allowResubscribe) {
+  if (
+    !podcast &&
+    note.feedUrl &&
+    /^https?:\/\//i.test(note.feedUrl) &&
+    !options.allowResubscribe
+  ) {
     return {
       action: 'needs_resubscribe',
-      message: `Re-subscribe to "${note.podcastTitle}" to redownload & play this episode in Spruce, or stream the original audio URL directly.`,
+      message: isPrivateSourceForSharing(note)
+        ? `Re-subscribe to "${note.podcastTitle}" to ${
+            options.mode === 'download' ? 'download' : 'play'
+          } this episode in Spruce. Private feed links are not opened outside Spruce.`
+        : `Re-subscribe to "${note.podcastTitle}" to redownload & play this episode in Spruce, or stream the original audio URL directly.`,
     };
   }
 
@@ -468,6 +494,12 @@ async function findAndPlayNote(
   if (note.mediaUrl && /^https?:\/\//i.test(note.mediaUrl)) {
     // Not over something the listener started while the feed refreshed.
     if (!isPlayIntentCurrent(intent)) return { action: 'superseded' };
+    if (isPrivateSourceForSharing(note)) {
+      return {
+        action: 'private_link_refused',
+        message: privateExternalOpenRefusedMessage(Boolean(podcast)),
+      };
+    }
     await Linking.openURL(note.mediaUrl);
     return {
       action: 'opened_stream_url',
@@ -651,7 +683,9 @@ async function shareClipQuoteFallback(
 function withLibraryPrivacy(note: EpisodeNote): EpisodeNote {
   if (isPrivateNoteSource(note)) return note;
   const { podcast } = findLibraryEpisodeForNote(note);
-  const authenticated = Boolean(podcast && isPrivateFeedUrl(podcast.feedUrl, podcast.settings));
+  const authenticated = Boolean(
+    podcast && (podcast.isImportedMedia || isPrivateFeedUrl(podcast.feedUrl, podcast.settings))
+  );
   return authenticated ? { ...note, authenticatedFeed: true } : note;
 }
 

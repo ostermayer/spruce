@@ -1264,9 +1264,12 @@ export function isPrivateEpisodeForNotes(input: {
  * `classifyFeedPrivacy` rules.
  */
 export function isPrivateNoteSource(
-  note: Pick<EpisodeNote, 'feedUrl' | 'mediaUrl' | 'authenticatedFeed' | 'isPrivateFeed'>
+  note: Pick<
+    EpisodeNote,
+    'feedUrl' | 'mediaUrl' | 'authenticatedFeed' | 'isPrivateFeed' | 'privateSourceHash'
+  >
 ): boolean {
-  if (note.authenticatedFeed || note.isPrivateFeed) return true;
+  if (note.authenticatedFeed || note.isPrivateFeed || note.privateSourceHash) return true;
   return isPrivateEpisodeForNotes({ feedUrl: note.feedUrl, mediaUrl: note.mediaUrl });
 }
 
