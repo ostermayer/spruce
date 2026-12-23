@@ -3060,7 +3060,9 @@ describe('audioController says which episode the listener waits to hear', () => 
     ap.isLoaded = true;
     let live: Record<string, unknown> = {};
     const status = () => ({ ...ap.currentStatus, ...live });
-    const waitsAfter = (over: Record<string, unknown>) => {
+    /** The player changes and says so; `isQueued`: an old status, the player itself is paused. */
+    const waitsAfter = (over: Record<string, unknown>, isQueued = false) => {
+      ap.playing = !isQueued && over.playing === true;
       ap.emit('playbackStatusUpdate', { ...ap.currentStatus, ...over });
       return waits.at(-1) ?? null;
     };
@@ -3075,7 +3077,7 @@ describe('audioController says which episode the listener waits to hear', () => 
       Object.defineProperty(ap, 'currentStatus', read);
       return waits.at(-1) ?? null;
     };
-    return { h, waits, statuses, load, waitsAfter, waitsOnReturn };
+    return { h, ap, waits, statuses, load, waitsAfter, waitsOnReturn };
   }
 
   const SOUND = { playing: true, isBuffering: false };
@@ -3148,6 +3150,48 @@ describe('audioController says which episode the listener waits to hear', () => 
     assert.equal(waitsAfter(paused), 'one', 'queued from before Play');
     assert.equal(waitsAfter({ ...REBUFFER, timeControlStatus: 'waitingToPlayAtSpecifiedRate' }), 'one');
     assert.equal(waitsAfter(paused), null);
+    h.controller.dispose();
+  });
+
+  it('a second tap during the start seek keeps the wait until the seek lands', async () => {
+    const { h, ap, waits, waitsAfter } = await startEpisode(600_000);
+    let land = () => {};
+    ap.seekTo = () => new Promise<void>((resolve) => { land = resolve; });
+    h.controller.play();
+    assert.equal(waitsAfter(SOUND), 'one', 'it says it plays before the seek begins');
+    assert.equal(waitsAfter(SOUND), 'one', 'and while the seek is under way');
+    land();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(waitsAfter(SOUND), null);
+    assert.equal(waits.at(-1), null);
+    h.controller.dispose();
+  });
+
+  it('a second Play in a stall still notices an outside pause', async () => {
+    const { h, waitsAfter } = await startEpisode();
+    waitsAfter(SOUND);
+    waitsAfter(REBUFFER);
+    h.controller.play();
+    assert.equal(waitsAfter(SILENT), null);
+    h.controller.dispose();
+  });
+
+  it('playing statuses queued before a pause are no resume', async () => {
+    const { h, waitsAfter } = await startEpisode();
+    waitsAfter(SOUND);
+    h.controller.pause();
+    waitsAfter(SOUND, true);
+    waitsAfter(SOUND, true);
+    assert.equal(waitsAfter(REBUFFER, true), null);
+    h.controller.dispose();
+  });
+
+  it('a native Play that throws ends the wait, and the error still reaches the caller', async () => {
+    const { h, ap, waits } = await startEpisode();
+    h.controller.pause();
+    ap.play = () => { throw new Error('native play failed'); };
+    assert.throws(() => h.controller.play(), /native play failed/);
+    assert.equal(waits.at(-1), null);
     h.controller.dispose();
   });
 

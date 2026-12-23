@@ -35,7 +35,7 @@ Status events carry `PlaybackStatusCallbackPayload` (`generation`, `episodeId`, 
 
 `SoundWait` follows the loads, Play, Pause and native audio statuses, and tells the store which episode the listener waits to hear (`setAwaitingSoundListener` -> `playback.awaitingSoundEpisodeId`, or null). It is for display only: only `PlaybackLoading.tsx` reads it (a test checks this). Every load, pause and stop goes through the controller, so no store action clears it by hand.
 
-- It waits from Play until the first sound, through a start seek and in a later rebuffer.
+- It waits from Play until the first sound, through a start seek and in a later rebuffer. A second Play during the start seek makes the player say it plays while it is silent, so that counts as sound only once the seek has landed.
 - It stops on a pause, a finish, an error, a stop or a new load. After an error it stays off until real sound or a new load, because Play on a failed item stays silent.
 - An outside pause (lock screen, headset, call) shows as a loaded item that is silent and not buffering after the player had acted on Play. With an empty buffer iOS still reports buffering; `timeControlStatus: 'paused'` tells it from a stall. Before the player acted on Play such a status can predate it (a start seek), so only the live status on return to the foreground counts then. Limit: Android reports a pause during a rebuffer as `playing`, like a stall, so the sign stays until data arrives.
 - Resuming an item that had data waits for nothing unless a status says it is out of data.

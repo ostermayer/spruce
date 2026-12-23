@@ -40,8 +40,14 @@ export class SoundWait {
   private soundsWhilePaused = 0;
   private published: string | null = null;
 
-  /** `publish` gets the waiting episode's id, or null, on each change. */
-  constructor(private readonly publish: (episodeId: string | null) => void) {}
+  /**
+   * `publish` gets the waiting episode's id, or null, on each change. `isSounding` reads the player
+   * now: statuses still queued when the app pauses are no outside resume.
+   */
+  constructor(
+    private readonly publish: (episodeId: string | null) => void,
+    private readonly isSounding: () => boolean
+  ) {}
 
   load(episodeId: string, wanted: boolean): void {
     this.episodeId = episodeId;
@@ -51,7 +57,8 @@ export class SoundWait {
   }
 
   play(): void {
-    this.playTaken = false;
+    // A second Play in one wait changes nothing: the player already acted on the first.
+    if (!this.wanted) this.playTaken = false;
     this.setWanted(true);
   }
 
@@ -77,6 +84,7 @@ export class SoundWait {
     } else if (status.playing && !status.isBuffering) {
       this.onSound();
     } else {
+      this.soundsWhilePaused = 0;
       if (status.isBuffering || !status.isLoaded) this.needsData = true;
       const isPaused = isPausedPlayer(status);
       const followsPlay = this.playTaken || (isLive && this.playSent);
@@ -89,7 +97,8 @@ export class SoundWait {
     this.soundsWhilePaused = this.wanted ? 0 : this.soundsWhilePaused + 1;
     this.playTaken = true;
     this.failed = this.needsData = false;
-    this.setWanted(this.wanted || this.soundsWhilePaused >= RESUME_STATUSES);
+    const isResumed = this.soundsWhilePaused >= RESUME_STATUSES && this.isSounding();
+    this.setWanted(this.wanted || isResumed);
   }
 
   private setWanted(wanted: boolean): void {

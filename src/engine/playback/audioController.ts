@@ -188,7 +188,12 @@ class PinePlaybackController {
   private onStatusCallback: ((status: PlaybackStatusCallbackPayload) => void) | null =
     null;
   private onAwaitingSound: ((episodeId: string | null) => void) | null = null;
-  private readonly soundWait = new SoundWait((episodeId) => this.onAwaitingSound?.(episodeId));
+  private readonly soundWait = new SoundWait(
+    (episodeId) => this.onAwaitingSound?.(episodeId),
+    () => this.isAudioPlaying()
+  );
+  /** The load whose start seek is under way. */
+  private startSeekGen: number | null = null;
   private onSmartSpeedCallback: ((savedDeltaMs: number, isTrimming: boolean) => void) | null =
     null;
 
@@ -367,7 +372,7 @@ class PinePlaybackController {
       ) {
         return;
       }
-      if (!this.loadingEpisodeId) this.soundWait.onStatus(status, true);
+      if (!this.loadingEpisodeId) this.updateSoundWait(status, true);
       this.onStatusCallback?.({
         generation: this.generation,
         episodeId: this.activeEpisodeId,
@@ -692,7 +697,7 @@ class PinePlaybackController {
             this.idleSessionDeactivator.schedule(PAUSE_IDLE_DEACTIVATE_MS);
           }
           this.lastAudioPlaying = isEffectivelyPlaying;
-          this.soundWait.onStatus(status);
+          this.updateSoundWait(status);
           this.syncSmartSpeedWithStatus(status, isEffectivelyPlaying);
 
           // Re-apply playback rate once per generation after native preparation completes
@@ -730,8 +735,10 @@ class PinePlaybackController {
             this.pendingSeekMs = null;
             this.pendingAutoPlay = false;
             this.seekCancelled = false;
+            this.startSeekGen = expectedGen;
             this.audioPlayer
               ?.seekTo(seekTarget / 1000)
+              .finally(() => this.endStartSeek(expectedGen))
               .then(() => {
                 if (this.generation !== expectedGen || this.seekCancelled) return;
                 if (shouldPlay) {
@@ -1043,8 +1050,24 @@ class PinePlaybackController {
   private startAudioPlayback(): void {
     if (!this.audioPlayer) return;
     if (this.pendingBaseRate) this.applyExpectedAudioRate();
-    this.audioPlayer.play();
+    try {
+      this.audioPlayer.play();
+    } catch (error) {
+      this.soundWait.pause();
+      throw error;
+    }
     this.soundWait.playStarted();
+  }
+
+  /** Until the start seek lands, a player that says it plays (a second tap) is still silent. */
+  private updateSoundWait(status: AudioStatus, isLive = false): void {
+    const seeks = this.pendingSeekMs !== null || this.startSeekGen === this.generation;
+    const isSilentPlay = seeks && status.playing;
+    this.soundWait.onStatus(isSilentPlay ? { ...status, isBuffering: true } : status, isLive);
+  }
+
+  private endStartSeek(gen: number): void {
+    if (this.startSeekGen === gen) this.startSeekGen = null;
   }
 
   /** Keep one native player, media session and Android service binding across item changes. */
@@ -1504,11 +1527,13 @@ class PinePlaybackController {
       if (this.pendingSeekMs !== null) {
         const target = this.startGuard.seekTarget(gen, this.pendingSeekMs, msOf(player.duration), this.pendingAutoPlay);
         this.pendingSeekMs = null;
+        this.startSeekGen = gen;
         try {
           await player.seekTo(target / 1000);
         } catch {
           // ignore
         }
+        this.endStartSeek(gen);
         if (this.generation !== gen) {
           return { generation: gen, effectiveRate: clampedRate, superseded: true, playingLocal: false };
         }
