@@ -4086,6 +4086,33 @@ interface NotesRuntimeHarness {
   cleanup: () => void;
 }
 
+// Cache only compiled code for this test file. Each harness has its own exports and
+// mocks. A relaunch rebuilds the exports against the same simulated device.
+const notesRuntimeScripts = new Map<string, vm.Script>();
+
+function notesRuntimeScript(resolved: string): vm.Script {
+  const cached = notesRuntimeScripts.get(resolved);
+  if (cached) return cached;
+
+  const source = fs.readFileSync(resolved, 'utf8');
+  const transpiled = ts.transpileModule(source, {
+    fileName: resolved,
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2022,
+      esModuleInterop: true,
+      jsx: ts.JsxEmit.React,
+    },
+  }).outputText;
+
+  const script = new vm.Script(
+    `(function (exports, require, module, __filename, __dirname) {\n${transpiled}\n})`,
+    { filename: resolved }
+  );
+  notesRuntimeScripts.set(resolved, script);
+  return script;
+}
+
 function createNotesRuntimeHarness(): NotesRuntimeHarness {
   const repoRoot = path.resolve(__dirname, '../../..');
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'spruce-notes-runtime-'));
@@ -4274,6 +4301,7 @@ function createNotesRuntimeHarness(): NotesRuntimeHarness {
     },
   };
 
+  const adTimesServices: import('../notes/adTimesService').AdTimesService[] = [];
   const nodeRequire = createRequire(__filename);
   const moduleCache = new Map<string, { exports: Record<string, unknown> }>();
 
@@ -4285,17 +4313,6 @@ function createNotesRuntimeHarness(): NotesRuntimeHarness {
         : `${absFilePath}.tsx`;
     const cached = moduleCache.get(resolved);
     if (cached) return cached.exports;
-
-    const source = fs.readFileSync(resolved, 'utf8');
-    const transpiled = ts.transpileModule(source, {
-      fileName: resolved,
-      compilerOptions: {
-        module: ts.ModuleKind.CommonJS,
-        target: ts.ScriptTarget.ES2022,
-        esModuleInterop: true,
-        jsx: ts.JsxEmit.React,
-      },
-    }).outputText;
 
     const mod: { exports: Record<string, unknown> } = { exports: {} };
     moduleCache.set(resolved, mod);
@@ -4377,10 +4394,7 @@ function createNotesRuntimeHarness(): NotesRuntimeHarness {
       return nodeRequire(spec);
     };
 
-    const fn = vm.runInThisContext(
-      `(function (exports, require, module, __filename, __dirname) {\n${transpiled}\n})`,
-      { filename: resolved }
-    ) as (
+    const fn = notesRuntimeScript(resolved).runInThisContext() as (
       exports: Record<string, unknown>,
       req: (spec: string) => unknown,
       moduleObj: { exports: Record<string, unknown> },
@@ -4388,6 +4402,17 @@ function createNotesRuntimeHarness(): NotesRuntimeHarness {
       dirname: string
     ) => void;
     fn(mod.exports, localRequire, mod, resolved, path.dirname(resolved));
+    if (resolved === path.join(repoRoot, 'src/engine/notes/adTimesService.ts')) {
+      // Keep the real service and its timers. Track each launch so teardown can
+      // cancel retries that would otherwise fire after the test's mocks are gone.
+      const api = mod.exports as typeof import('../notes/adTimesService');
+      const create = api.createAdTimesService;
+      api.createAdTimesService = (deps) => {
+        const service = create(deps);
+        adTimesServices.push(service);
+        return service;
+      };
+    }
     return mod.exports;
   }
 
@@ -4449,6 +4474,7 @@ function createNotesRuntimeHarness(): NotesRuntimeHarness {
     notesService,
     mergePersonalSearchHits: useNotesSearch.mergePersonalSearchHits,
     cleanup: () => {
+      for (const service of adTimesServices) service.stopAll();
       sqliteDb.close();
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     },
@@ -6794,6 +6820,7 @@ describe('1.0.2 review round 2: credits reach only the key in use, and a removed
     const origFetch = globalThis.fetch;
     globalThis.fetch = offline;
     try {
+      assert.equal(h.walletEpoch.current(), 0, 'a fresh harness must start with its own wallet epoch');
       await run(h);
     } finally {
       globalThis.fetch = origFetch;
