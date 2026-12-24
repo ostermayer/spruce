@@ -6629,10 +6629,11 @@ describe('the loading state of episode rows and the mini player', () => {
     assert.equal(ui.spinners(), 1);
   });
 
-  it('F8: the row spinner is as wide as the speaker it replaces', () => {
+  it('F8: the row spinner is as wide as the speaker or dot it replaces', () => {
     const row = fs.readFileSync(path.join(SRC, 'components/EpisodeRow.tsx'), 'utf8');
     assert.match(row, /const SPEAKER_ICON_SIZE = 15;/);
-    assert.match(row, /<PlaybackLoadingIndicator size=\{SPEAKER_ICON_SIZE\}/);
+    assert.match(row, /size=\{isPlaying \? SPEAKER_ICON_SIZE : STATUS_BOX_SIZE\}/);
+    assert.match(row, /const STATUS_BOX_SIZE = STATUS_DOT_SIZE \+ 4;/);
     assert.match(row, /name="volume-high" size=\{SPEAKER_ICON_SIZE\}/);
   });
 

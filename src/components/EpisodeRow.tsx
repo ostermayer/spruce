@@ -34,7 +34,8 @@ import { getBacklogIndex, isBacklogEpisode } from '../engine/library/backlog';
 import { useIsArchivedCopy } from './useArchivePlayback';
 
 const STATUS_DOT_SIZE = 12;
-/** The playing speaker; the loading sign takes the same width, so the glyphs after it stay put. */
+/** `PlayStatusDot` and its placeholder: the dot in a slightly larger box. */
+const STATUS_BOX_SIZE = STATUS_DOT_SIZE + 4;
 const SPEAKER_ICON_SIZE = 15;
 
 /** VoiceOver reads the row as one button, so the row label carries the Archived badge. */
@@ -488,7 +489,11 @@ export const EpisodeRow = React.memo(function EpisodeRow({
       <View style={styles.bottomRow}>
         <View style={styles.leftGlyphs}>
           {isLoading ? (
-            <PlaybackLoadingIndicator size={SPEAKER_ICON_SIZE} color={theme.colors.accent} />
+            // As wide as the speaker or dot it replaces, so the glyphs after it stay put.
+            <PlaybackLoadingIndicator
+              size={isPlaying ? SPEAKER_ICON_SIZE : STATUS_BOX_SIZE}
+              color={theme.colors.accent}
+            />
           ) : isCurrentEpisode && isPlaying ? (
             <Ionicons name="volume-high" size={SPEAKER_ICON_SIZE} color={theme.colors.accent} />
           ) : isBacklog ? (
