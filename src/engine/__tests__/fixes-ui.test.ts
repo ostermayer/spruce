@@ -2039,7 +2039,7 @@ describe('MiniPlayerBar redesign, TabsLayout WeakMap cache, and RichNotesEditor 
     assert.equal(src.includes('fontFamily'), false);
     assert.ok(src.includes('width: 48'));
     assert.ok(src.includes('height: 48'));
-    assert.ok(src.includes('size={28}'));
+    assert.ok(src.includes('PLAY_ICON_SIZE = 28'));
     assert.ok(src.includes('marginLeft: 2'));
 
     // Carbon #3 active freeze prop on MiniPlayerBar + tick children
