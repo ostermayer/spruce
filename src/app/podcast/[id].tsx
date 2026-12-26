@@ -839,7 +839,7 @@ function SubscribedPodcast({ podcastId }: { podcastId: string }) {
           onClose={() => setZapModalVisible(false)}
           valueBlock={effectiveShowValueBlock}
           podcastTitle={podcast.title}
-          feedUrl={podcast.feedUrl}
+          podcast={podcast}
           zapTarget="podcast"
           theme={theme}
         />

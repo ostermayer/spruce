@@ -30,7 +30,6 @@ import {
   PlayIntentMark,
   usePineStore,
 } from '../../store/usePineStore';
-import { isPrivateFeedUrl } from '../discovery/directoryService';
 import { findEpisodeById, findPodcastById } from '../library/lookupIndex';
 import { currentEpisodeTap } from '../playback/pendingPlays';
 import { keptQueueFor } from '../playback/queueSelection';
@@ -83,7 +82,6 @@ import {
   feedSubscriptionIdentity,
   formatTimestampSec,
   generateBulkMarkdownDigest,
-  generateNoteMarkdown,
   getArchiveDownloadUrlApi,
   getNotesApiUrl,
   getNotesWalletBalanceApi,
@@ -134,7 +132,9 @@ import {
   writeNoteMarkdownFile,
 } from './notesStorage';
 import { noteFileName, splitNotePath } from './noteFilePaths';
-import { renderPersonalOnlyMarkdown, withPersonalSection } from './personalNotes';
+import { fromArchive, isPrivatePersonalNote, withNotePrivacy } from './notePrivacy';
+import { renderPersonalOnlyMarkdown } from './personalNotes';
+import { isPublicWebMediaUrl } from '../utils/mediaAccess';
 import { ArchiveLinkResult, archiveLinkFailure } from './archiveLink';
 import { walletEpoch } from './walletEpoch';
 import { archiveWalletTag, itemsForWallet } from './walletTag';
@@ -356,11 +356,22 @@ export interface PlayOrRedownloadResult {
     | 'downloaded'
     | 'already_downloaded'
     | 'opened_stream_url'
+    | 'private_link_refused'
     | 'needs_resubscribe'
     /** The listener started something else while this waited: nothing was played. */
     | 'superseded';
   episodeId?: string;
   message?: string;
+}
+
+export const PRIVATE_EXTERNAL_OPEN_REFUSED_MESSAGE =
+  "This episode isn't available in Spruce right now. Spruce won't open private audio links in an external browser so your subscriber link stays out of browser history. Re-subscribe to the private feed in Spruce (with your login if needed), or play or download an archived copy from More → Archive.";
+
+function privateExternalOpenRefusedMessage(subscribed: boolean): string {
+  if (subscribed) {
+    return "This episode is no longer in your private feed. Spruce won't open private audio links in an external browser so your subscriber link stays out of browser history. If you archived a copy, play or download it from More → Archive in Spruce.";
+  }
+  return PRIVATE_EXTERNAL_OPEN_REFUSED_MESSAGE;
 }
 
 interface NotePlayOptions {
@@ -416,7 +427,13 @@ async function findAndPlayNote(
   }
 
   // If unsubscribed and caller allowed re-subscribing, re-add the RSS feed to recover episode
-  if (!episode && !podcast && note.feedUrl && options.allowResubscribe) {
+  if (
+    !episode &&
+    !podcast &&
+    note.feedUrl &&
+    /^https?:\/\//i.test(note.feedUrl) &&
+    options.allowResubscribe
+  ) {
     try {
       await store.subscribeToFeed(note.feedUrl, undefined, {
         fallbackArtworkUrl: note.artworkUrl,
@@ -457,10 +474,19 @@ async function findAndPlayNote(
   }
 
   // Episode not in library (e.g., feed unsubscribed and allowResubscribe not yet confirmed)
-  if (!podcast && note.feedUrl && !options.allowResubscribe) {
+  if (
+    !podcast &&
+    note.feedUrl &&
+    /^https?:\/\//i.test(note.feedUrl) &&
+    !options.allowResubscribe
+  ) {
     return {
       action: 'needs_resubscribe',
-      message: `Re-subscribe to "${note.podcastTitle}" to redownload & play this episode in Spruce, or stream the original audio URL directly.`,
+      message: !mayOpenOutside(note)
+        ? `Re-subscribe to "${note.podcastTitle}" to ${
+            options.mode === 'download' ? 'download' : 'play'
+          } this episode in Spruce. Private feed links are not opened outside Spruce.`
+        : `Re-subscribe to "${note.podcastTitle}" to redownload & play this episode in Spruce, or stream the original audio URL directly.`,
     };
   }
 
@@ -468,6 +494,12 @@ async function findAndPlayNote(
   if (note.mediaUrl && /^https?:\/\//i.test(note.mediaUrl)) {
     // Not over something the listener started while the feed refreshed.
     if (!isPlayIntentCurrent(intent)) return { action: 'superseded' };
+    if (!mayOpenOutside(note)) {
+      return {
+        action: 'private_link_refused',
+        message: privateExternalOpenRefusedMessage(Boolean(podcast)),
+      };
+    }
     await Linking.openURL(note.mediaUrl);
     return {
       action: 'opened_stream_url',
@@ -644,19 +676,33 @@ async function shareClipQuoteFallback(
   return { method: 'quote_fallback', reason };
 }
 
-/**
- * The note as exports and shares must see it: a show subscribed with a username or
- * password is private even though its feed URL looks public on its own.
- */
+function exportState() {
+  const state = usePineNotesStore.getState();
+  if (state.personalNotesLoadFailed) {
+    throw new Error('Personal notes did not finish loading. Restart Spruce before exporting.');
+  }
+  return state;
+}
+
 function withLibraryPrivacy(note: EpisodeNote): EpisodeNote {
-  if (isPrivateNoteSource(note)) return note;
-  const { podcast } = findLibraryEpisodeForNote(note);
-  const authenticated = Boolean(podcast && isPrivateFeedUrl(podcast.feedUrl, podcast.settings));
-  return authenticated ? { ...note, authenticatedFeed: true } : note;
+  const state = usePineNotesStore.getState();
+  return withNotePrivacy(
+    note, state.personalNotes[note.episodeKey], findOwnLibraryEpisodeForNote(note), state.notesByKey[note.episodeKey]
+  );
 }
 
 function isPrivateSourceForSharing(note: EpisodeNote): boolean {
   return isPrivateNoteSource(withLibraryPrivacy(note));
+}
+
+/** The audio link may open outside Spruce: a public note, and by the rule clip links use, no access in it. */
+function mayOpenOutside(note: EpisodeNote): boolean {
+  return !isPrivateSourceForSharing(note) && isPublicWebMediaUrl(note.mediaUrl);
+}
+
+function persistNote(note: EpisodeNote): Promise<EpisodeNote> {
+  const source = note.status === 'ready' ? withLibraryPrivacy(note) : note;
+  return NotesStorage.upsertNote(source, undefined, usePineNotesStore.getState().personalNotesLoadFailed);
 }
 
 /**
@@ -702,7 +748,7 @@ export async function exportAudioClipMp3(
   }
 
   // Privacy guard: NEVER send private/authenticated/local URLs to server
-  if (isPrivateSourceForSharing(note)) {
+  if (usePineNotesStore.getState().personalNotesLoadFailed || isPrivateSourceForSharing(note)) {
     return shareClipQuoteFallback(note, clip, PRIVATE_FEED_REASON);
   }
 
@@ -938,9 +984,9 @@ export async function shareNoteFile(
   sourceNote: EpisodeNote,
   bookmarks?: BookmarkLike[]
 ): Promise<{ filename: string }> {
+  const state = exportState();
   const note = withLibraryPrivacy(sourceNote);
   const resolvedBookmarks = bookmarks ?? getBookmarksForNote(note);
-  const state = usePineNotesStore.getState();
   const personal = state.personalNotes[sourceNote.episodeKey] ?? null;
   const saved = await ensureNoteMarkdownFile(note, resolvedBookmarks, state.notes, personal);
   if (saved.filename && saved.filename !== sourceNote.localMdFilename) {
@@ -965,21 +1011,23 @@ export async function shareNoteFile(
 
 export const shareNoteMarkdownFile = shareNoteFile;
 
-function isPersonalFeedAuthenticated(personal: PersonalNote): boolean {
-  const { podcasts } = usePineStore.getState();
-  const pod = podcasts.find(
-    (p) =>
-      (personal.podcastId && p.id === personal.podcastId) ||
-      (personal.feedUrl && p.feedUrl === personal.feedUrl)
-  );
-  return Boolean(pod?.settings.username || pod?.settings.hasPassword);
+function personalSourceIsPrivate(personal: Pick<PersonalNote, 'episodeKey' | 'episodeId' | 'podcastId' | 'feedUrl' | 'isPrivateFeed'>): boolean {
+  const state = exportState();
+  const stored = state.notesByKey[personal.episodeKey];
+  if (stored && isPrivateSourceForSharing(stored)) return true;
+  const previous = state.personalNotes[personal.episodeKey];
+  if (previous && isPrivatePersonalNote({ ...previous, feedUrl: previous.feedUrl || stored?.feedUrl })) return true;
+  const feedUrl = personal.feedUrl || stored?.feedUrl || '';
+  const source = { ...personal, feedUrl, episodeGuid: '', mediaUrl: '' };
+  const own = currentLibraryResolver().ownSubscription(source);
+  return isPrivateNoteSource(withNotePrivacy(source, null, own));
 }
 
 export async function sharePersonalNoteMarkdownFile(
   personal: PersonalNote
 ): Promise<{ filename: string }> {
   const markdown = renderPersonalOnlyMarkdown(personal, {
-    isPrivate: isPersonalFeedAuthenticated(personal),
+    isPrivate: personalSourceIsPrivate(personal),
   });
   const filename = noteFileName(personal);
   await shareMarkdownFileNative(filename, markdown, `Share "${personal.episodeTitle}" (.md)`);
@@ -988,7 +1036,7 @@ export async function sharePersonalNoteMarkdownFile(
 
 export async function copyPersonalNoteMarkdown(personal: PersonalNote): Promise<boolean> {
   const markdown = renderPersonalOnlyMarkdown(personal, {
-    isPrivate: isPersonalFeedAuthenticated(personal),
+    isPrivate: personalSourceIsPrivate(personal),
   });
   try {
     if (Clipboard && typeof Clipboard.setString === 'function') {
@@ -1006,7 +1054,7 @@ export async function copyNoteMarkdown(
   note: EpisodeNote,
   bookmarks?: BookmarkLike[]
 ): Promise<boolean> {
-  const personal = usePineNotesStore.getState().personalNotes[note.episodeKey] ?? null;
+  const personal = exportState().personalNotes[note.episodeKey] ?? null;
   const markdown = resolveExportMarkdown(
     withLibraryPrivacy(note),
     bookmarks ?? getBookmarksForNote(note),
@@ -1036,10 +1084,7 @@ export async function exportAllNotesMarkdown(notes: EpisodeNote[]): Promise<{
   directoryUri: string;
 }> {
   // A show saved with a login keeps its feed and audio URLs out of the shared file too.
-  const storeState = usePineNotesStore.getState();
-  if (storeState.personalNotesLoadFailed) {
-    throw new Error('Personal notes did not finish loading. Restart Spruce before exporting.');
-  }
+  const storeState = exportState();
   const personalMap = storeState.personalNotes;
   const ready = notes.filter((n) => n.status === 'ready').map(withLibraryPrivacy);
   const readyKeys = new Set(ready.map((n) => n.episodeKey));
@@ -1065,13 +1110,12 @@ export async function exportAllNotesMarkdown(notes: EpisodeNote[]): Promise<{
   }
   const spruceDigest =
     ready.length > 0
-      ? generateBulkMarkdownDigest(ready, bookmarksMap, (n, bms) => {
-          const base = generateNoteMarkdown(n, bms);
-          return withPersonalSection(base, personalMap[n.episodeKey] ?? null);
-        })
+      ? generateBulkMarkdownDigest(ready, bookmarksMap, (n, bms) =>
+          resolveExportMarkdown({ ...n, notesMarkdown: '' }, bms, personalMap[n.episodeKey])
+        )
       : '';
   const personalBlocks = standalonePersonal.map((p) =>
-    renderPersonalOnlyMarkdown(p, { isPrivate: isPersonalFeedAuthenticated(p) })
+    renderPersonalOnlyMarkdown(p, { isPrivate: personalSourceIsPrivate(p) })
   );
   const digest = [spruceDigest, ...personalBlocks].filter(Boolean).join('\n\n---\n\n');
   const totalCount = ready.length + standalonePersonal.length;
@@ -1623,6 +1667,18 @@ export const selectArchiveGraceDays = (s: PineNotesStoreState): number =>
   s.archiveGraceDays ?? s.wallet.pricing.archiveGraceDays;
 
 export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
+  const syncPersonalMarkdown = async (note: EpisodeNote, personal: PersonalNote | null) => {
+    const safeNote = withLibraryPrivacy(note);
+    const written = await writeNoteMarkdownFile(
+      safeNote, getBookmarksForNote(safeNote), get().notes, personal
+    ).catch(() => null);
+    if (!written || written.filename === note.localMdFilename) return;
+    await NotesStorage.updateNoteLocalFilename(note.episodeKey, written.filename).catch(() => {});
+    set((s) => notesSlice(s.notes.map((item) =>
+      item.episodeKey === note.episodeKey ? { ...item, localMdFilename: written.filename } : item
+    )));
+  };
+
   /**
    * Saves a note unless the user deleted it after `startDeleteGen` was read. A delete
    * that lands during the write is replayed, so a deleted note never comes back.
@@ -1633,7 +1689,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
   ): Promise<EpisodeNote | null> => {
     const wasDeleted = () => (noteDeleteGenByKey.get(note.episodeKey) ?? 0) !== startDeleteGen;
     if (wasDeleted()) return null;
-    const saved = await NotesStorage.upsertNote(note);
+    const saved = await persistNote(note);
     if (wasDeleted()) {
       await NotesStorage.deleteNote(note.episodeKey).catch(() => {});
       return null;
@@ -1813,7 +1869,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
 
   /** Saves a note the server answered ready, with its episode-level ad timestamps. */
   const saveServerReadyNote = async (note: EpisodeNote, server: ServerNoteContent): Promise<EpisodeNote> => {
-    const saved = await NotesStorage.upsertNote(applyServerNoteToLocal(note, server));
+    const saved = await persistNote(applyServerNoteToLocal(note, server));
     set((s) => ({ ...notesSlice(upsertInList(s.notes, saved)), lastError: null }));
     // A note's ad times are episode-level only (never an exact audio match), with the length
     // the server measured on their cut: never the feed's.
@@ -1826,7 +1882,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     note: EpisodeNote,
     job: Pick<EpisodeNote, 'jobId' | 'provider' | 'etaSeconds'> & { status: 'queued' | 'processing' }
   ): Promise<EpisodeNote> => {
-    const saved = await NotesStorage.upsertNote({
+    const saved = await persistNote({
       ...note,
       status: job.status,
       jobId: job.jobId,
@@ -2976,10 +3032,11 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           const refreshed: EpisodeNote = {
             ...existing,
             listenedAt: Math.max(existing.listenedAt, input.listenedAt),
-            episodeId: input.episodeId ?? existing.episodeId,
+            // An Archive copy played is not where this note came from.
+            episodeId: fromArchive({ ...input, episodeKey }) ? existing.episodeId : input.episodeId ?? existing.episodeId,
             updatedAt: Date.now(),
           };
-          const saved = await NotesStorage.upsertNote(refreshed);
+          const saved = await persistNote(refreshed);
           set((s) => notesSlice(upsertInList(s.notes, saved)));
           return saved;
         }
@@ -3237,7 +3294,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           if (isEffectiveAuto()) {
             set({ lastDepletedAt: Date.now() });
           } else {
-            const savedStub = await NotesStorage.upsertNote({
+            const savedStub = await persistNote({
               ...baseNote,
               status: 'pending_backfill',
             });
@@ -3467,7 +3524,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
                 continue;
               }
               const merged = applyServerNoteToLocal(item, poll.note);
-              const saved = await NotesStorage.upsertNote(merged);
+              const saved = await persistNote(merged);
               if (!isPolledItemStillLive(item.episodeKey, expectedJobId, startDeleteGen)) {
                 await NotesStorage.deleteNote(item.episodeKey).catch(() => {});
                 continue;
@@ -3487,7 +3544,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
                 jobId: undefined,
                 updatedAt: Date.now(),
               };
-              const saved = await NotesStorage.upsertNote(failedNote);
+              const saved = await persistNote(failedNote);
               if (!isPolledItemStillLive(item.episodeKey, expectedJobId, startDeleteGen)) {
                 await NotesStorage.deleteNote(item.episodeKey).catch(() => {});
                 continue;
@@ -3510,7 +3567,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
                 etaSeconds: poll.etaSeconds,
                 updatedAt: Date.now(),
               };
-              const saved = await NotesStorage.upsertNote(updated);
+              const saved = await persistNote(updated);
               if (!isPolledItemStillLive(item.episodeKey, expectedJobId, startDeleteGen)) {
                 await NotesStorage.deleteNote(item.episodeKey).catch(() => {});
                 continue;
@@ -3531,7 +3588,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
                 errorMessage: undefined,
                 updatedAt: Date.now(),
               };
-              const saved = await NotesStorage.upsertNote(pausedForCredits);
+              const saved = await persistNote(pausedForCredits);
               if (!isPolledItemStillLive(item.episodeKey, expectedJobId, startDeleteGen)) {
                 await NotesStorage.deleteNote(item.episodeKey).catch(() => {});
                 continue;
@@ -3552,7 +3609,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
                 errorMessage: 'Job expired on server. Tap Retry to fetch or re-run.',
                 updatedAt: Date.now(),
               };
-              const saved = await NotesStorage.upsertNote(reset);
+              const saved = await persistNote(reset);
               if (!isPolledItemStillLive(item.episodeKey, expectedJobId, startDeleteGen)) {
                 await NotesStorage.deleteNote(item.episodeKey).catch(() => {});
                 continue;
@@ -3608,51 +3665,27 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       }
       const trimmed = input.markdown.trim();
       const existingSpruce = get().notesByKey[input.episodeKey];
+      const isPrivateFeed = personalSourceIsPrivate(input);
       if (!trimmed) {
-        // Persist deletion to SQLite BEFORE updating store so UI never lies on disk failure.
-        await NotesStorage.deletePersonalNote(input.episodeKey);
+        // Keep the last privacy fact on the episode before removing the personal row.
+        const rememberPrivate = existingSpruce
+          ? withNotePrivacy(withLibraryPrivacy(existingSpruce), { ...input, isPrivateFeed }).isPrivateFeed === true
+          : isPrivateFeed;
+        await NotesStorage.deletePersonalNote(input.episodeKey, rememberPrivate);
         set((s) => {
-          if (!s.personalNotes[input.episodeKey]) return s;
           const next = { ...s.personalNotes };
           delete next[input.episodeKey];
-          return { personalNotes: next };
+          const updated = rememberPrivate && existingSpruce
+            ? notesSlice(s.notes.map((n) => n.episodeKey === input.episodeKey ? { ...n, isPrivateFeed: true } : n))
+            : {};
+          return { ...updated, personalNotes: next };
         });
-        if (existingSpruce?.status === 'ready') {
-          const safeNote = withLibraryPrivacy(existingSpruce);
-          const written = await writeNoteMarkdownFile(
-            safeNote,
-            getBookmarksForNote(safeNote),
-            get().notes,
-            null
-          ).catch(() => null);
-          if (written && written.filename !== existingSpruce.localMdFilename) {
-            await NotesStorage.updateNoteLocalFilename(
-              existingSpruce.episodeKey,
-              written.filename
-            ).catch(() => {});
-            set((s) =>
-              notesSlice(
-                s.notes.map((item) =>
-                  item.episodeKey === existingSpruce.episodeKey
-                    ? { ...item, localMdFilename: written.filename }
-                    : item
-                )
-              )
-            );
-          }
-        }
+        if (existingSpruce?.status === 'ready') await syncPersonalMarkdown(existingSpruce, null);
         return null;
       }
       const now = Date.now();
       const existing = get().personalNotes[input.episodeKey];
       const updatedAt = existing ? Math.max(now, existing.updatedAt) : now;
-      const isPrivateFeed = Boolean(
-        existing?.isPrivateFeed ||
-          input.isPrivateFeed ||
-          existingSpruce?.isPrivateFeed ||
-          isPersonalFeedAuthenticated({ ...input, createdAt: now, updatedAt }) ||
-          (input.feedUrl && isPrivateEpisodeForNotes({ feedUrl: input.feedUrl, mediaUrl: '' }))
-      );
       const record: PersonalNote = {
         ...input,
         isPrivateFeed: isPrivateFeed || undefined,
@@ -3664,30 +3697,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       set((s) => ({
         personalNotes: { ...s.personalNotes, [record.episodeKey]: record },
       }));
-      if (existingSpruce?.status === 'ready') {
-        const safeNote = withLibraryPrivacy(existingSpruce);
-        const written = await writeNoteMarkdownFile(
-          safeNote,
-          getBookmarksForNote(safeNote),
-          get().notes,
-          record
-        ).catch(() => null);
-        if (written && written.filename !== existingSpruce.localMdFilename) {
-          await NotesStorage.updateNoteLocalFilename(
-            existingSpruce.episodeKey,
-            written.filename
-          ).catch(() => {});
-          set((s) =>
-            notesSlice(
-              s.notes.map((item) =>
-                item.episodeKey === existingSpruce.episodeKey
-                  ? { ...item, localMdFilename: written.filename }
-                  : item
-              )
-            )
-          );
-        }
-      }
+      if (existingSpruce?.status === 'ready') await syncPersonalMarkdown(existingSpruce, record);
       return record;
     },
 

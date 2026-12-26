@@ -40,6 +40,12 @@ export function isRestoredCopy(episode: Pick<Episode, 'guid'>): boolean {
   return episode.guid.startsWith(RESTORED_GUID_PREFIX);
 }
 
+/** A publisher may use the same prefix. Only a complete Archive GUID is local for sharing and sync. */
+export function isRestoredCopyGuid(guid: string | undefined): boolean {
+  const key = typeof guid === 'string' ? restoredGuidKey(guid.trim()) : null;
+  return key !== null && /^[0-9a-f]{64}$/i.test(key);
+}
+
 function restoredGuidKey(guid: string | undefined): string | null {
   return guid?.startsWith(RESTORED_GUID_PREFIX) ? guid.slice(RESTORED_GUID_PREFIX.length) : null;
 }

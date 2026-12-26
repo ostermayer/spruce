@@ -10,6 +10,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { expoSqliteOver } from './sqliteFixture';
+import { fakeReactNative, mountForTest } from './hostFixture';
 import { createHash, webcrypto } from 'node:crypto';
 import type { Chapter, Episode, Podcast } from '../../models/types';
 import { buildBacklogIndex, countsAsUnplayed, isBacklogEpisode } from '../library/backlog';
@@ -2044,6 +2045,155 @@ describe('Merge review fixes in the running store (M1 to M6)', () => {
     assert.deepEqual(r.calls, ['play']);
   });
 
+  /** The real store on the real controller; only expo-audio's native player is a fake. */
+  async function slowStart(positionMs = 0, os: 'ios' | 'android' = 'ios') {
+    const native: string[] = [];
+    let send: (status: Record<string, unknown>) => void = () => {};
+    const idle = { isLoaded: false, playing: false, isBuffering: true, currentTime: positionMs / 1000, duration: 3600,
+      didJustFinish: false, playbackRate: 1, error: null };
+    const nativePlayer = {
+      currentStatus: { ...idle } as Record<string, unknown>,
+      get isLoaded() { return nativePlayer.currentStatus.isLoaded; },
+      get playing() { return nativePlayer.currentStatus.playing; },
+      duration: 3600, currentTime: 0, volume: 1, playbackRate: 1,
+      addListener: (event: string, listener: typeof send) => {
+        if (event === 'playbackStatusUpdate') send = listener;
+        return { remove() {} };
+      },
+      play: () => native.push('play'),
+      pause: () => native.push('pause'),
+      replace: () => native.push('replace'),
+      seekTo: async () => {},
+      setPlaybackRate() {}, setAudioSamplingEnabled() {}, setActiveForLockScreen() {}, clearLockScreenControls() {},
+    };
+    const r = playbackRuntime({
+      'expo-audio': { createAudioPlayer: () => nativePlayer, setAudioModeAsync: async () => {} },
+      'react-native': {
+        Platform: { OS: os, select: (options: Record<string, unknown>) => options[os] },
+        AppState: { currentState: 'active', addEventListener: () => ({ remove() {} }) },
+        NativeModules: {}, Alert: { alert() {} }, Linking: {}, Share: {},
+        PermissionsAndroid: { PERMISSIONS: {}, RESULTS: {}, check: async () => true },
+      },
+    });
+    for (const recorded of ['play', 'pause', 'seekToMs', 'stopAndClear']) delete r.player[recorded];
+    r.database.loadArchivePlaybackProgress = async () => ({ wallet: null, entries: {} });
+    r.database.saveArchivePlaybackProgress = async () => {};
+    r.store.setState({ episodes: [episodeFixture('audio', { positionMs })] });
+    const call = (name: string, ...args: unknown[]) =>
+      (r.store.getState()[name] as (...args: unknown[]) => Promise<void>)(...args);
+    /** The native player changes to this state and says so. */
+    const status = (over: Record<string, unknown>) => {
+      nativePlayer.currentStatus = { ...idle, ...over };
+      send(nativePlayer.currentStatus);
+    };
+    await call('playEpisode', 'audio');
+    return { ...r, native, status, call, tap: () => call('togglePlayPause'),
+      playback: () => r.store.getState().playback as Record<string, unknown> };
+  }
+
+  for (const [where, positionMs, nativeFlag] of [['the start', 0, true], ['a saved position', 600_000, false]] as const) {
+    it(`a second tap on a slow start from ${where} loads once and keeps waiting for sound`, async () => {
+      const { native, status, tap, playback } = await slowStart(positionMs);
+      assert.equal(playback().awaitingSoundEpisodeId, 'audio');
+      status({ isLoaded: true, isBuffering: nativeFlag }); // starts the seek to a saved position
+      await settle();
+      status({ isLoaded: true, isBuffering: nativeFlag });
+      assert.deepEqual([playback().isPlaying, playback().isBuffering], [false, nativeFlag], 'as the player says');
+      assert.equal(playback().awaitingSoundEpisodeId, 'audio');
+      native.length = 0;
+      await tap();
+      assert.deepEqual(native, ['play'], 'no pause and no second replace');
+      assert.equal(playback().awaitingSoundEpisodeId, 'audio');
+    });
+  }
+
+  it('the sleep timer that pauses a silent wait ends it, and leaves the native flag alone', async () => {
+    const { status, call, playback } = await slowStart();
+    status({ isLoaded: true });
+    call('setSleepTimer', { type: 'duration', endsAtMs: Date.now() - 1, durationMinutes: 5 });
+    status({ isLoaded: true });
+    assert.deepEqual(
+      [playback().sleepTimer, playback().awaitingSoundEpisodeId, playback().isBuffering],
+      [{ type: 'off' }, null, true]
+    );
+  });
+
+  it('a clip end or a chapter timer that pauses a rebuffer ends the wait with no later status', async () => {
+    const sound = { isLoaded: true, playing: true, isBuffering: false };
+    const rebuffer = (r: Awaited<ReturnType<typeof slowStart>>, currentTime: number) => {
+      r.native.length = 0;
+      // Loaded, so the store takes its position: a rebuffer that is not keeps the last one.
+      r.status({ isLoaded: true, playing: true, currentTime });
+    };
+    const clip = await slowStart(0, 'android');
+    clip.status(sound);
+    await clip.call('playEpisodeClip', 'audio', 30_000, 60_000);
+    clip.status({ ...sound, currentTime: 59 });
+    rebuffer(clip, 59.5);
+    assert.equal(clip.playback().awaitingSoundEpisodeId, 'audio');
+    rebuffer(clip, 60);
+    assert.deepEqual(clip.native, ['pause']);
+    assert.equal(clip.playback().awaitingSoundEpisodeId, null, 'clip end');
+
+    const timed = await slowStart(0, 'android');
+    const chapters = [0, 60_000].map((startMs) => ({ id: `chapter-${startMs}`, title: String(startMs), startMs }));
+    timed.store.setState({ episodes: [episodeFixture('audio', { chapters })] });
+    timed.call('setSleepTimer', { type: 'end_of_chapter' });
+    timed.status({ ...sound, currentTime: 59 });
+    timed.status({ ...sound, currentTime: 59.5 });
+    rebuffer(timed, 60);
+    assert.deepEqual(timed.native, ['pause']);
+    assert.equal(timed.playback().awaitingSoundEpisodeId, null, 'chapter timer');
+  });
+
+  it('F2: an outside pause during a rebuffer is recorded, so the outside resume is too', async () => {
+    const r = await slowStart();
+    const sound = { isLoaded: true, playing: true, isBuffering: false };
+    r.status(sound);
+    r.status({ isLoaded: true });
+    r.status({ isLoaded: true, isBuffering: false });
+    const mark = r.intentMark();
+    const shownAfterPause = r.playback().awaitingSoundEpisodeId;
+    r.status(sound);
+    assert.equal(r.noActionSince(mark), false, 'the lock-screen Play is the listener\'s');
+    assert.equal(shownAfterPause, null);
+  });
+
+  it('F1: Android foreground snapshots of a paused rebuffer add no listening toward Automatic Notes', async (t) => {
+    const r = await slowStart(0, 'android');
+    let captures = 0;
+    r.notes.setState({ onEpisodeListened: async () => { captures += 1; } });
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    for (let tick = 0; tick <= 239; tick += 1) { // 119.5 s of sound
+      if (tick) t.mock.timers.tick(500);
+      r.status({ isLoaded: true, playing: true, isBuffering: false, currentTime: tick / 2 });
+    }
+    r.status({ playing: true, currentTime: 119.5 }); // ExoPlayer still says playing
+    await r.tap();
+    const setBackground = r.player.setAppInBackground as (inBackground: boolean) => void;
+    for (let visit = 0; visit < 2; visit += 1) {
+      t.mock.timers.tick(2_000);
+      setBackground.call(r.player, true);
+      setBackground.call(r.player, false);
+    }
+    assert.equal(captures, 0, 'no paid capture');
+    assert.equal(r.playback().isBuffering, true, 'the native flag');
+    assert.equal(r.playback().awaitingSoundEpisodeId, null);
+  });
+
+  it('F5: the tap after the sleep timer stops a stalled feed video still pauses, as before', async () => {
+    const r = await feedVideoRuntime();
+    const stalled = () => r.player.onStatusCallback?.(statusOf('dual', 91_000, {
+      generation: 2, mediaType: 'video', isPlaying: false, isBuffering: true,
+    }));
+    stalled();
+    r.action<[Record<string, unknown>]>('setSleepTimer')({ type: 'duration', endsAtMs: Date.now() - 1, durationMinutes: 5 });
+    stalled();
+    r.calls.length = 0;
+    await r.action<[]>('togglePlayPause')();
+    assert.deepEqual(r.calls, ['pause']);
+  });
+
   it('feed video Archive recovery takes the final position and pause from the replacement', async () => {
     const r = await feedVideoRuntime();
     r.linkIs('https://store.example.com/archive');
@@ -2330,8 +2480,10 @@ describe('Merge review fixes in the running store (M1 to M6)', () => {
     assert.equal(state().episodes, before);
   });
 
-  it("keeps a manual played mark's gPodder report through a refused replay (M6)", async () => {
-    const { store, notes, player, epoch, state, action, playEpisode, linkIs } = recordingRuntime();
+  it("keeps a restored copy's played mark local through a refused replay and switch (gPodder, M6)", async () => {
+    const { store, notes, player, epoch, state, action, playEpisode, linkIs, saved, database } = recordingRuntime();
+    const writes: unknown[] = [];
+    database.enqueueSyncAction = async (row: unknown) => { writes.push(row); };
     const settings = state().settings as { gpodder: object };
     store.setState({
       settings: { ...settings, gpodder: { ...settings.gpodder, enabled: true } },
@@ -2343,15 +2495,38 @@ describe('Merge review fixes in the running store (M1 to M6)', () => {
     player.loadAndPlay = async () => loadedAt(++generation);
     await playEpisode('restored');
     player.onStatusCallback?.(statusOf('restored', 600_000));
-    // Marked played by hand at 10:00, then paused: gPodder hears the end, not 10:00.
+    // The listener marks it played at 10:00, then pauses there.
     await action<[string, boolean]>('setEpisodePlayed')('restored', true);
     (state().pausePlayback as () => void)();
     // Play again is refused for payment, then another episode plays.
     notes.setState({ getArchivedMediaUrl: async () => ({ kind: 'payment_due', epoch: epoch() }) });
     await assert.rejects(playEpisode('restored'), { name: 'ArchivePaymentDueError' });
     await playEpisode('next');
+    assert.deepEqual([saved('restored')?.isPlayed, saved('restored')?.positionMs], [true, 600_000]);
+    assert.deepEqual(state().syncActions, []);
+    assert.deepEqual(writes, []);
+  });
+
+  it("keeps a feed episode's manual gPodder report through a refused replay (M6)", async () => {
+    const { store, state, player, downloads, playEpisode, action } = recordingRuntime();
+    const settings = state().settings as { gpodder: object };
+    store.setState({
+      settings: { ...settings, gpodder: { ...settings.gpodder, enabled: true } },
+      podcasts: [podcastFixture('show')],
+      episodes: [episodeFixture('feed'), episodeFixture('next')],
+    });
+    let generation = 0;
+    player.loadAndPlay = async () => loadedAt(++generation);
+    await playEpisode('feed');
+    player.onStatusCallback?.(statusOf('feed', 600_000));
+    await action<[string, boolean]>('setEpisodePlayed')('feed', true);
+    (state().pausePlayback as () => void)();
+    downloads.canStreamOnCurrentNetwork = async () => ({ allowed: false, reason: 'Wi-Fi only' });
+    await assert.rejects(playEpisode('feed'), /Wi-Fi only/);
+    downloads.canStreamOnCurrentNetwork = async () => ({ allowed: true });
+    await playEpisode('next');
     const actions = state().syncActions as Record<string, unknown>[];
-    const report = actions.find((a) => a.id === 'sync_play_restored');
+    const report = actions.find((a) => a.id === 'sync_play_feed');
     assert.deepEqual([report?.position, report?.total], [3_600, 3_600]);
   });
 });
@@ -6326,5 +6501,148 @@ describe('Preview actions', () => {
     assert.equal((await download(missing)).action, 'needs_resubscribe');
     assert.equal((await download(missing, true)).action, 'downloaded');
     assert.deepEqual(calls, ['one', 'add', 'other']);
+  });
+});
+
+describe('the loading state of episode rows and the mini player', () => {
+  const React = requireFromRoot('react') as Parameters<typeof fakeReactNative>[0] & {
+    Profiler: unknown;
+    Fragment: unknown;
+  };
+
+  async function mountPlaybackUi() {
+    const reactNative = fakeReactNative(React, stub);
+    const icons = { __esModule: true, Ionicons: reactNative.Icon };
+    const safeArea = { __esModule: true, useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) };
+    const svg = { __esModule: true, default: reactNative.View, Circle: reactNative.View, Path: reactNative.View };
+    const [, storeModule, rows, bar, swipe, artwork, themes] = loadInOrder([
+      NOTES,
+      STORE,
+      'components/EpisodeRow.tsx',
+      'components/MiniPlayerBar.tsx',
+      'components/SwipeToDeleteRow.tsx',
+      'components/PodcastArtwork.tsx',
+      'theme/themeModel.ts',
+    ], {
+      'react/jsx-runtime': requireFromRoot('react/jsx-runtime'),
+      'react/jsx-dev-runtime': requireFromRoot('react/jsx-dev-runtime'),
+      'react-native': reactNative,
+      '@expo/vector-icons': icons,
+      'react-native-safe-area-context': safeArea,
+      'react-native-svg': svg,
+    });
+    swipe.SwipeToDeleteRow = reactNative.View;
+    artwork.PodcastArtwork = reactNative.View;
+    const store = storeModule.usePineStore as StoreLike;
+    const setPlayback = (over: Record<string, unknown>) =>
+      React.act(() =>
+        store.setState({ playback: { ...(store.getState().playback as object), ...over } })
+      );
+    const episodes = ['one', 'two'].map((id) => episodeFixture(id));
+    store.setState({ episodes });
+    await setPlayback({ currentEpisodeId: 'one', isPlaying: false, isBuffering: false });
+
+    const renders: Record<string, number> = { one: 0, two: 0, mini: 0 };
+    const counted = (id: string, element: unknown) =>
+      React.createElement(React.Profiler, { id, key: id, onRender: () => { renders[id] += 1; } }, element);
+    const theme = (themes.resolveTheme as (...args: string[]) => unknown)('light', 'light', 'pine');
+    const row = (episode: Record<string, unknown>) =>
+      React.createElement(rows.EpisodeRow, {
+        episode, theme, isCurrentEpisode: episode.id === 'one', isPlaying: false,
+        onPressPlay() {}, onPressDetails() {}, onPressDownloadAction() {}, onOpenMenu() {},
+      });
+    const { root, done } = await mountForTest(React, () => requireFromRoot('react-dom/client'),
+      React.createElement(React.Fragment, null,
+        ...episodes.map((episode) => counted(episode.id as string, row(episode))),
+        counted('mini', React.createElement(bar.MiniPlayerBar))));
+    const labelled = (text: RegExp) =>
+      root.findAll((node) => text.test(node.attributes.get('data-label') ?? ''));
+    return {
+      setPlayback, done, renders,
+      spinners: () => root.findAll((node) => node.attributes.get('data-host') === 'ActivityIndicator').length,
+      icons: () => root.findAll((node) => node.attributes.get('data-size') === '28').map((n) => n.attributes.get('data-name')),
+      loadingLabels: () => labelled(/loading/).map((n) => n.attributes.get('data-label')),
+      busy: () => root.findAll((node) => node.attributes.get('data-busy') === 'true').length,
+    };
+  }
+
+  const WAITING = { awaitingSoundEpisodeId: 'one' };
+  const HEARD = { awaitingSoundEpisodeId: null };
+
+  it('shows only for the current episode, after a short delay, and not on position ticks', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const ui = await mountPlaybackUi();
+    t.after(ui.done);
+    const pass = (ms: number) => React.act(() => t.mock.timers.tick(ms));
+    assert.deepEqual(ui.icons(), ['play']);
+
+    await ui.setPlayback(WAITING);
+    await pass(200);
+    assert.equal(ui.spinners(), 0, 'a fast start never flashes');
+    await ui.setPlayback(HEARD);
+    await pass(1_000);
+    assert.equal(ui.spinners(), 0);
+
+    await ui.setPlayback(WAITING);
+    await pass(400);
+    assert.equal(ui.spinners(), 2, 'the row of the current episode and the mini player');
+    assert.deepEqual(ui.icons(), [], 'in place of the mini player icon');
+    assert.deepEqual(ui.loadingLabels(), ['one, loading', 'Play, loading']);
+    assert.equal(ui.busy(), 2);
+
+    const before = { ...ui.renders };
+    await ui.setPlayback({ positionMs: 0.25 });
+    assert.deepEqual([ui.renders.one, ui.renders.two], [before.one, before.two], 'no row renders on a tick');
+
+    await ui.setPlayback({ ...HEARD, isPlaying: true });
+    assert.equal(ui.spinners(), 0);
+    assert.deepEqual(ui.icons(), ['pause']);
+    assert.deepEqual(ui.loadingLabels(), []);
+    assert.equal(ui.renders.two, before.two, 'the other row never renders again');
+  });
+
+  it('F7: the delay starts again for another episode or medium, and buffering video shows no spinner', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const ui = await mountPlaybackUi();
+    t.after(ui.done);
+    const pass = (ms: number) => React.act(() => t.mock.timers.tick(ms));
+    await ui.setPlayback({ ...WAITING, isBuffering: true });
+    await pass(320);
+    assert.equal(ui.spinners(), 2);
+
+    await ui.setPlayback({ currentEpisodeId: 'two', awaitingSoundEpisodeId: 'two' });
+    assert.equal(ui.spinners(), 0, 'no spinner carried over');
+    await pass(90);
+    await ui.setPlayback(HEARD);
+    await pass(1_000);
+    assert.equal(ui.spinners(), 0);
+
+    await ui.setPlayback({ awaitingSoundEpisodeId: 'two' });
+    await pass(320);
+    assert.equal(ui.spinners(), 1, 'the mini player; the fixture marks row one as current');
+    await ui.setPlayback({ activeMediaType: 'video' });
+    await pass(1_000);
+    assert.equal(ui.spinners(), 0, 'video keeps its icon');
+    await ui.setPlayback({ activeMediaType: 'audio' });
+    assert.equal(ui.spinners(), 0);
+    await pass(320);
+    assert.equal(ui.spinners(), 1);
+  });
+
+  it('F8: the row spinner is as wide as the speaker or dot it replaces', () => {
+    const row = fs.readFileSync(path.join(SRC, 'components/EpisodeRow.tsx'), 'utf8');
+    assert.match(row, /const SPEAKER_ICON_SIZE = 15;/);
+    assert.match(row, /size=\{isPlaying \? SPEAKER_ICON_SIZE : STATUS_BOX_SIZE\}/);
+    assert.match(row, /const STATUS_BOX_SIZE = STATUS_DOT_SIZE \+ 4;/);
+    assert.match(row, /name="volume-high" size=\{SPEAKER_ICON_SIZE\}/);
+  });
+
+  it('only the loading sign reads awaitingSoundEpisodeId', () => {
+    const files = (fs.readdirSync(SRC, { recursive: true }) as string[])
+      .filter((file) => /\.tsx?$/.test(file) && !file.includes('__tests__'))
+      .filter((file) => fs.readFileSync(path.join(SRC, file), 'utf8').includes('awaitingSoundEpisodeId'));
+    assert.deepEqual(files.sort(), ['components/PlaybackLoading.tsx', 'store/usePineStore.ts']);
+    const store = fs.readFileSync(path.join(SRC, 'store/usePineStore.ts'), 'utf8');
+    assert.doesNotMatch(store, /\.awaitingSoundEpisodeId/, 'the store only writes it');
   });
 });

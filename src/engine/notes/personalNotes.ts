@@ -3,7 +3,8 @@
  * privacy filtering, and full-length local search (zero React Native / Expo imports).
  */
 
-import { isPrivateEpisodeForNotes, EpisodeNote, PersonalNote } from './notesModel';
+import { EpisodeNote, PersonalNote, privateMarkdownKey } from './notesModel';
+import { isPrivatePersonalNote } from './notePrivacy';
 import { foldForSearch, searchTerms } from './archiveShows';
 
 function yamlEscape(raw: string): string {
@@ -20,14 +21,7 @@ function formatIsoDate(epochMs: number): string {
   return `${y}-${m}-${day}`;
 }
 
-export function isPrivatePersonalNote(
-  personal: Pick<PersonalNote, 'feedUrl' | 'isPrivateFeed'>,
-  authenticatedFeed = false
-): boolean {
-  if (authenticatedFeed || personal.isPrivateFeed) return true;
-  if (!personal.feedUrl?.trim()) return false;
-  return isPrivateEpisodeForNotes({ feedUrl: personal.feedUrl, mediaUrl: '' });
-}
+export { isPrivatePersonalNote } from './notePrivacy';
 
 /**
  * Inserts `## My Notes\n\n<text>\n\n` before Spruce's sections (keeping YAML frontmatter
@@ -84,7 +78,7 @@ export function renderPersonalOnlyMarkdown(
     `title: ${yamlEscape(title)}`,
     `podcast: ${yamlEscape(podcast)}`,
     `published: ${yamlEscape(published)}`,
-    `episode_key: ${yamlEscape(personal.episodeKey)}`,
+    `episode_key: ${yamlEscape(isPrivate ? privateMarkdownKey(personal.episodeKey) : personal.episodeKey)}`,
     ...feedLine,
     'generator: "Spruce"',
     'tags: [podcast, spruce-notes]',
@@ -239,6 +233,7 @@ export function personalNoteAsSearchEpisodeNote(p: PersonalNote): EpisodeNote {
     episodeTitle: p.episodeTitle || 'Untitled Episode',
     artworkUrl: p.artworkUrl,
     feedUrl: p.feedUrl || '',
+    isPrivateFeed: p.isPrivateFeed,
     episodeGuid: '',
     mediaUrl: '',
     publishedAt: p.publishedAt || 0,

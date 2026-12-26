@@ -29,6 +29,20 @@ Re-exports from `chapterNavigation.ts`: `findActiveChapterIndex` (also as `getAc
 
 Status events carry `PlaybackStatusCallbackPayload` (`generation`, `episodeId`, `positionMs`, `durationMs`, `isPlaying`, `didJustFinish`, `effectivePlaybackRate`, `error`, ...). Each `loadAndPlay` increments `generation`. The store ignores events whose generation is not current. The controller also drops events from the previous item before the new one is in place (`playbackGuards.ts`).
 
+`isBuffering` is the native flag, for accounting, taps and the full player. It does not say whether the listener waits: for audio it is false after a start seek and true after a pause with an empty buffer.
+
+### Loading sign (`soundWait.ts`, pure; `components/PlaybackLoading.tsx`)
+
+`SoundWait` follows the loads, Play, Pause and native audio statuses, and tells the store which episode the listener waits to hear (`setAwaitingSoundListener` -> `playback.awaitingSoundEpisodeId`, or null). It is for display only: only `PlaybackLoading.tsx` reads it (a test checks this). Every load, pause and stop goes through the controller, so no store action clears it by hand.
+
+- It waits from Play until the first sound, through a start seek and in a later rebuffer. A second Play during the start seek makes the player say it plays while it is silent, so that counts as sound only once the seek has landed.
+- It stops on a pause, a finish, an error, a stop or a new load. After an error it stays off until real sound or a new load, because Play on a failed item stays silent.
+- An outside pause (lock screen, headset, call) shows as a loaded item that is silent and not buffering after the player had acted on Play. With an empty buffer iOS still reports buffering; `timeControlStatus: 'paused'`, which expo-audio's iOS status carries (`currentStatus()` in its `AudioPlayer.swift`), tells it from a stall. Before the player acted on Play such a status can predate it (a start seek), so only the live status on return to the foreground counts then. Limit: Android reports a pause during a rebuffer as `playing`, like a stall, so the sign stays until data arrives.
+- Resuming an item that had data waits for nothing unless a status says it is out of data.
+- Video has no loading sign in the lists.
+
+`usePlaybackLoading` shows the spinner in the current episode's row and the mini player after 300 ms (`LOADING_INDICATOR_DELAY_MS`), counted per episode. A tap does what it did before: `wantsPlayback` does not count audio buffering.
+
 ## Next episode (`queueSelection.ts`, `queueEdits.ts`, `playlistQueue.ts`, `showContinuation.ts`, `showQueue.ts`, pure)
 
 Product rule (ADR-014, ADR-041, ADR-042): an explicit Play Next or the user's queue order always wins. Every queue advances by position. A smart playlist with Priority Play keeps its upcoming part in priority order: higher-priority shows first, and within a level the list's own order, so with every show at the same level, Priority Play follows the list. Its history and current episode never move, so Next never returns to an entry it passed. A manual playlist keeps the listener's order; an entry the listener took out of it leaves the history too, so Loop Lists never wraps to it. Automatic advance (completion and Next) passes over entries archived since they were queued, and played ones, except Play Next and Add to Queue placements, manual playlists, and smart playlists whose rules a played entry still matches in full (`episodeMatchesSmartRules`: the play-status rule takes played episodes, 'any' such as Starred or 'played', and every other rule still holds), which play them in order as base did (`playsAppPickedEntry` in `advanceTarget.ts`, rounds 21 and 22; selection, `advanceStillWanted` and the store's `advanceWantedNow` share it, each with its own time for the age rule). A played entry kept only as a Loop Lists leaver (unstarred, its download deleted) is passed over. Show queues and the Unplayed fallback's entries pass played ones over. An episode the user removed from the queue never comes back as the next one.

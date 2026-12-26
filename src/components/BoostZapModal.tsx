@@ -26,6 +26,7 @@ import { Text, TextInput } from './ScaledText';
 import { Ionicons } from '@expo/vector-icons';
 import { NotificationFeedbackType, ImpactFeedbackStyle } from 'expo-haptics';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import type { Podcast } from '../models/types';
 import { PineTheme } from '../theme/theme';
 import { useChromeRaise, useContentAppFactor } from '../theme/textSizeContext';
 import { usePineStore } from '../store/usePineStore';
@@ -36,6 +37,7 @@ import {
   hapticSelection,
 } from '../engine/utils/haptics';
 import {
+  type BoostagramParams,
   buildBoostagramPayload,
   buildKeysendFallbackInfo,
   buildWalletDeepLink,
@@ -86,7 +88,7 @@ export interface BoostZapModalProps {
   onClose: () => void;
   valueBlock: ValueBlock;
   podcastTitle: string;
-  feedUrl: string;
+  podcast: Pick<Podcast, 'feedUrl' | 'settings' | 'isImportedMedia'> | undefined;
   episodeTitle?: string;
   episodeGuid?: string;
   positionMs?: number;
@@ -110,6 +112,7 @@ interface ZapTargetSnapshot {
   valueBlock: ValueBlock;
   podcastTitle: string;
   feedUrl: string;
+  feedAccess: BoostagramParams['feedAccess'];
   episodeTitle?: string;
   episodeGuid?: string;
   positionMs?: number;
@@ -304,7 +307,12 @@ function BoostZapModalContent(props: BoostZapModalProps) {
       target: {
         valueBlock: props.valueBlock,
         podcastTitle: props.podcastTitle,
-        feedUrl: props.feedUrl,
+        feedUrl: props.podcast?.feedUrl ?? '',
+        feedAccess: {
+          username: props.podcast?.settings.username,
+          hasPassword: props.podcast?.settings.hasPassword,
+          isImportedMedia: props.podcast?.isImportedMedia,
+        },
         episodeTitle: props.episodeTitle,
         episodeGuid: props.episodeGuid,
         positionMs: resolvedPositionMs,
@@ -312,7 +320,7 @@ function BoostZapModalContent(props: BoostZapModalProps) {
       },
     };
   });
-  const { valueBlock, podcastTitle, feedUrl, episodeTitle, episodeGuid, positionMs } = target;
+  const { valueBlock, podcastTitle, feedUrl, feedAccess, episodeTitle, episodeGuid, positionMs } = target;
   const resolvedTarget = target.zapTarget;
   const targetTitle = resolvedTarget === 'episode' ? 'Episode Zap' : 'Podcast Zap';
 
@@ -400,6 +408,7 @@ function BoostZapModalContent(props: BoostZapModalProps) {
       buildBoostagramPayload({
         podcastTitle,
         feedUrl,
+        feedAccess,
         episodeTitle: resolvedTarget === 'episode' ? episodeTitle : undefined,
         episodeGuid: resolvedTarget === 'episode' ? episodeGuid : undefined,
         positionSec: resolvedTarget === 'episode' ? positionSec : undefined,
@@ -410,6 +419,7 @@ function BoostZapModalContent(props: BoostZapModalProps) {
     [
       podcastTitle,
       feedUrl,
+      feedAccess,
       resolvedTarget,
       episodeTitle,
       episodeGuid,

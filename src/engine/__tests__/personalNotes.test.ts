@@ -1,3 +1,6 @@
+import { restoredEpisodeId } from '../notes/archiveRestore';
+import { queueNoteKeys } from '../notes/captureKeys';
+import { withNotePrivacy } from '../notes/notePrivacy';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -12,7 +15,7 @@ import {
 import { StarterKit } from '@tiptap/starter-kit';
 import { Markdown, MarkdownManager } from '@tiptap/markdown';
 import { DEFAULT_PODCAST_SETTINGS, Podcast } from '../../models/types';
-import { EpisodeNote, PersonalNote } from '../notes/notesModel';
+import { EpisodeNote, isPrivateNoteSource, PersonalNote, sha256Hex } from '../notes/notesModel';
 import { resolveExportMarkdown } from '../notes/noteSharing';
 import { detailMiniPlayerPlacement } from '../navigation/miniPlayerPlacement';
 import { buildNotesLibrary, searchLibraryDocuments } from '../notes/notesLibrary';
@@ -142,6 +145,45 @@ describe('personalNotes', () => {
       libHits.map((d) => d.episodeKey),
       ['ep_long']
     );
+  });
+
+  it('protects an older personal note from Download Back under a public show', () => {
+    const episodeKey = 'c'.repeat(64);
+    const personal = makePersonal({ episodeKey, episodeId: restoredEpisodeId(episodeKey) });
+    const standalone = renderPersonalOnlyMarkdown(personal);
+    assert.ok(!standalone.includes(episodeKey));
+    assert.ok(!standalone.includes(personal.feedUrl!));
+    const combined = resolveExportMarkdown(makeNote({ episodeKey }), undefined, personal);
+    assert.ok(!combined.includes(episodeKey));
+  });
+
+  it('uses the same private Markdown key for standalone personal notes, including saved logins', () => {
+    const episodeKey = 'd'.repeat(64);
+    const expected = 'private-v1:' + sha256Hex('pine-note-export-v1|' + episodeKey);
+    for (const text of [
+      renderPersonalOnlyMarkdown(makePersonal({ episodeKey, isPrivateFeed: true })),
+      renderPersonalOnlyMarkdown(makePersonal({ episodeKey }), { isPrivate: true }),
+      renderPersonalOnlyMarkdown(makePersonal({ episodeKey, feedUrl: 'https://example.org/show?token=test' })),
+    ]) {
+      assert.ok(text.includes('episode_key: "' + expected + '"'));
+      assert.ok(!text.includes(episodeKey));
+    }
+    assert.ok(renderPersonalOnlyMarkdown(makePersonal({ episodeKey })).includes('episode_key: "' + episodeKey + '"'));
+  });
+
+  it('protects a personal Markdown key from an Archive stream without a feed', () => {
+    const episodeKey = 'e'.repeat(64);
+    const archived = makePersonal({ episodeKey, episodeId: 'archive:' + episodeKey, feedUrl: undefined });
+    assert.ok(!renderPersonalOnlyMarkdown(archived).includes(episodeKey));
+  });
+
+  it('honors a personal note marked private when combined with an older episode note', () => {
+    const episodeKey = 'c'.repeat(64);
+    const note = makeNote({ episodeKey, notesMarkdown: 'episode_key: "' + episodeKey + '"' });
+    const personal = makePersonal({ episodeKey, isPrivateFeed: true });
+    const combined = resolveExportMarkdown(note, undefined, personal);
+    assert.ok(combined.includes(personal.markdown));
+    assert.ok(!combined.includes(episodeKey));
   });
 
   it('a private personal note exports without feed or audio URLs', () => {
@@ -378,5 +420,58 @@ describe('personalNotes', () => {
     // _layout.tsx: the root Stack's screenLayout decides the bar; the note/[id]/edit modal gets none
     assert.ok(rootLayoutSrc.includes('screenLayout={renderDetailScreenLayout}'));
     assert.equal(detailMiniPlayerPlacement('note/[id]/edit'), 'none');
+  });
+});
+
+describe('a note recorded public keeps its server key (ADR-047)', () => {
+  const feedUrl = 'https://feeds.example.com/xmsftuzjjykcmqwolaqn6mdn';
+  const note = {
+    episodeKey: 'a'.repeat(64), episodeId: 'e1', podcastId: 'p1', feedUrl, episodeGuid: 'g1',
+    mediaUrl: 'https://cdn.example.com/e1.mp3', isPrivateFeed: false,
+  };
+  const key = (n: typeof note) => queueNoteKeys(n, {}).serverEpisodeKey;
+  const personal = makePersonal({ episodeKey: note.episodeKey, episodeId: 'e1', podcastId: 'p1', feedUrl });
+
+  it('a listing that went away hides the address in exports but never re-keys the note', () => {
+    for (const [name, checked] of Object.entries({
+      'its own subscription': withNotePrivacy(note, null, { podcast: { feedUrl } }),
+      'its My Notes': withNotePrivacy(note, personal),
+      'My Notes saved after the listing went': withNotePrivacy(note, { ...personal, isPrivateFeed: true }),
+      'a save over the stored row': withNotePrivacy({ ...note, isPrivateFeed: undefined as unknown as boolean }, personal, undefined, note),
+    })) {
+      assert.equal(key({ ...note, isPrivateFeed: checked.isPrivateFeed }), key(note), name);
+      assert.notEqual(checked.isPrivateFeed, true, name);
+      assert.equal(isPrivateNoteSource(checked as unknown as EpisodeNote), true, name);
+    }
+  });
+
+  it('a signed audio link the note once had never re-keys it at a later save', () => {
+    const plain = { ...note, feedUrl: 'https://feeds.example.com/show.xml' };
+    const signed = { ...plain, mediaUrl: 'https://cdn.example.com/e1.mp3?token=0123456789abcdef0123456789abcdef' };
+    const saved = withNotePrivacy(plain, null, undefined, signed);
+    assert.equal(isPrivateNoteSource(saved as unknown as EpisodeNote), true);
+    for (const again of [withNotePrivacy(saved), withNotePrivacy(plain, null, undefined, saved)]) {
+      assert.equal(again.isPrivateFeed, false);
+      assert.equal(isPrivateNoteSource(again as unknown as EpisodeNote), true);
+    }
+  });
+
+  it('My Notes written on an Archive copy hides the public note in exports but never re-keys it', () => {
+    const plain = { ...note, feedUrl: 'https://feeds.example.com/show.xml' };
+    const onCopy = { ...personal, feedUrl: plain.feedUrl, episodeId: restoredEpisodeId(note.episodeKey), isPrivateFeed: true };
+    const saved = withNotePrivacy(plain, onCopy, { podcast: { feedUrl: plain.feedUrl } });
+    assert.equal(saved.isPrivateFeed, false);
+    assert.equal(isPrivateNoteSource(saved as unknown as EpisodeNote), true);
+    const withLogin = { podcast: { feedUrl: plain.feedUrl, settings: { username: 'me' } } };
+    assert.equal(withNotePrivacy(plain, onCopy, withLogin).isPrivateFeed, true);
+  });
+
+  it('a login, a private address or an Archive copy still turns the record private', () => {
+    const own = { podcast: { feedUrl, settings: { username: 'me' } } };
+    assert.equal(withNotePrivacy(note, null, own).isPrivateFeed, true);
+    assert.equal(withNotePrivacy(note, null, { podcast: { feedUrl, isImportedMedia: true } }).isPrivateFeed, true);
+    assert.equal(withNotePrivacy({ ...note, episodeId: restoredEpisodeId(note.episodeKey) }).isPrivateFeed, true);
+    const plain = { ...note, feedUrl: 'https://feeds.example.com/show.xml' };
+    assert.equal(withNotePrivacy(plain, { ...personal, feedUrl: plain.feedUrl, isPrivateFeed: true }).isPrivateFeed, true);
   });
 });
