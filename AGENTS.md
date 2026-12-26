@@ -56,7 +56,8 @@ The main disk fills up fast. Put every worktree and all large scratch work on th
 - Git worktrees: `/Volumes/WT/worktrees/spruce/<branch>`.
 - Scratch work: `/Volumes/WT/scratch/spruce/<task>`. This covers `xcodebuild -derivedDataPath`, `expo export` and archive output, simulator data, repo snapshots for diffs, review outputs and downloads.
 - A tool's own temp folder in `/private/tmp` is on the main disk. Use it only for small files.
-- If `/Volumes/WT` is not mounted, ask before you put large work on the main disk.
+- If `/Volumes/WT` is busy, slow or full, use `/Volumes/WT2` with the same folder layout (`/Volumes/WT2/worktrees/spruce/<branch>`, `/Volumes/WT2/scratch/spruce/<task>`). Do not move work that is already running.
+- If neither volume is mounted, ask before you put large work on the main disk.
 - Remove worktrees, branches and scratch folders when the task ends.
 
 ## Adversarial Multi-Model Review Pipeline
