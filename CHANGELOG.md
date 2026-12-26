@@ -7,8 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.6] - 2026-12-26
+
 ### Added
 
+- **App icons**: in Settings > Appearance > App Icon, choose one of five pictures (Classic, Night Sky, Winter, Pixel, Retro) in one of six colors, see it in a live preview, and tap Use This Icon. iPhone shows a short notice when the icon changes. Today's icon stays the default.
 - **Show previews** let you see the episodes in a search result or chart, then play or download one without subscribing. Tap Add later to keep up with the show. Your saved downloads and progress carry over.
 - **Text Size**: in Settings > Appearance > Text Size you can make text bigger or smaller, from 80% to 200%. Set it for all text at once, or on its own for menus and lists, chapters, notes and transcripts. For example, keep menus as they are and read transcripts larger. Sample lines below the controls show each size as you change it. Reading text grows to twice its size at most, and buttons and small labels only a little, so words and controls keep fitting the screen. Your phone's own text size still applies. Your backups keep it, but it is not synced to your other devices.
 - **Chapter marks on the progress bar**: a thin line marks where each chapter starts, and dragging the scrubber shows the chapter title.
@@ -18,6 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Automatic Notes only for episodes you play**: Automatic Notes now starts while you listen, never just because an episode downloaded, so credits go only to episodes you play. If you listen offline, Notes are made the next time you play the episode online.
+- **A smaller timeline knob**: on iPhone the player's timeline knob is a small round dot instead of a large oval.
+- **Faster with big libraries**: screens, lists, playlists, refreshes and startup do less work, so a large library opens, scrolls and refreshes faster.
+- **Fewer repeated requests**: Spruce asks the server less often for ad times, video matches and search help it already has.
 - **No volume slider in the player**: the phone's own volume buttons set the volume, so the player's slider and its two speaker icons are gone. The notes, chapters and queue above get the room.
 - **The player follows your theme**: in light mode the player is light, like every other screen.
 - **Easier-to-read chapter names**: chapter names in the player's and the episode page's chapter lists are larger.
@@ -26,7 +33,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Chapters stay where they belong**: restoring an episode from the Archive keeps its chapters, chapters a feed removes now disappear while chapters inside the file or the show's chapters file stay, marking many episodes played no longer brings back older chapters, and pictures of chapters you no longer have are deleted.
 - **Slow streams show that they are loading**: the episode list and the mini player show a spinner while a stream opens, instead of a Play button that looks as if your tap did nothing.
+- **Private feeds stay private**: the private address of a members-only feed is now left out of exported notes, My Notes files, clip links and Zaps, also for episodes restored from the Archive. Spruce no longer opens an audio link that carries your access details in a browser, and restored Archive copies stay out of gPodder / Nextcloud sync.
 - **Playing an older episode counts in Unplayed right away**: starting playback on an older back-catalogue episode now marks it touched immediately (instead of waiting until you pause or seek), so it appears in Unplayed, smart playlists, and the app badge as soon as it starts playing.
 - **Scrolling and text sizing at large Text Size**: action sheets, the Zap sheet, show previews, and the queued-notes prompt now scroll reliably when text is enlarged; iOS navigation titles stay enlarged across phone text sizes; and episode duration metadata, bookmark buttons, Zap action buttons, and Smart Skip buttons fit cleanly on screen.
 - **Free space and sizes match your phone**: More and Storage showed much less free space than an iPhone has, for example 11 GB when Settings showed 59 GB. They now count the space iOS frees by itself when needed, as Settings does, and update when you open them, come back to Spruce, or a download finishes or stops. All sizes in Spruce (free space, downloads, backups) now use the phone's units (1 GB is 1,000 MB).

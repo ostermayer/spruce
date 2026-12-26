@@ -1,8 +1,49 @@
-# App Store submission checklist (iOS 1.0.4, build 2; 1.0.2–1.0.0 history)
+# App Store submission checklist (iOS 1.0.6, build 13; 1.0.4–1.0.0 history)
 
-The App Store Connect steps are done by hand. This list covers Spruce 1.0.4 (2) on `release/1.0.4-build2` and preserves the 1.0.2 (build 1), 1.0.1 (build 2), and 1.0.0 (build 4) checklist history below. Background: [decisions.md](decisions.md) ADR-028 (Bare Kit on V8), ADR-029 (In-App Purchase credits), ADR-030 (France and encryption), ADR-047 (public feed listing).
+The App Store Connect steps are done by hand. This list covers Spruce 1.0.6 (13) on `release/1.0.6` and preserves the 1.0.4 (build 2), 1.0.2 (build 1), 1.0.1 (build 2), and 1.0.0 (build 4) checklist history below. Background: [decisions.md](decisions.md) ADR-028 (Bare Kit on V8), ADR-029 (In-App Purchase credits), ADR-030 (France and encryption), ADR-047 (public feed listing).
 
-## 0. Release 1.0.4 (build 2)
+## 0. Release 1.0.6 (build 13)
+
+| App Store Connect field | Value |
+|---|---|
+| Version | `1.0.6` (`app.json` `expo.version`). There is no 1.0.5. |
+| Build number | `13` (`app.json` `expo.ios.buildNumber`), the same as the Android `versionCode` |
+| Bundle ID | `com.spruceapp.player` |
+| Status | For TestFlight first. The release gates and device checks in [roadmap.md](roadmap.md) must pass before it goes to App Review. |
+| Native build required | **Yes**: `expo-alternate-app-icons` and changed native modules. Run `npx expo prebuild --clean` before archiving. |
+
+### TestFlight: What to Test (1.0.6)
+
+```text
+Please try these in Spruce 1.0.6:
+
+• Smart Skip: download a new episode and start it right away. Are the ads skipped, and does the show itself stay whole?
+• Slow streams: tap Play on an episode you have not downloaded. A loading sign should show until you hear sound.
+• Show previews: open a show from Search or Top Podcasts, and play or download an episode without adding the show.
+• Text Size: Settings > Appearance > Text Size. Try 200% for all text, and for one area.
+• App icons: Settings > Appearance > App Icon. Pick one, then go back to the default.
+• Chapters: play a downloaded episode with chapters. Look for the lines on the progress bar, and the chapter title while you drag.
+• Background playback, long downloads and battery use on a normal day.
+
+Settings shows the version at the bottom: 1.0.6 (13).
+```
+
+### What's New (1.0.6)
+
+```text
+What's New in Spruce 1.0.6:
+
+• App Icons: Choose from five pictures in six colors in Settings > Appearance > App Icon.
+• Show Previews: See a show's episodes from Search or Top Podcasts, and play or download one without adding the show.
+• Text Size: Make text bigger or smaller, from 80% to 200%, for the whole app or just for menus, chapters, notes or transcripts.
+• Better Chapters: Thin lines on the progress bar mark each chapter, and dragging shows its title. Spruce also reads the chapters and pictures inside downloaded and imported MP3 files.
+• Smarter Smart Skip: For shows that put different sponsor segments into each download, Spruce now matches the show's own audio in your copy. When a match is not certain, you get a Skip Ad button instead.
+• A Clearer Player: The player follows your theme, has more room and a smaller timeline knob, and shows a loading sign while a stream starts.
+• Automatic Notes only for episodes you play, so your credits go further.
+• Faster screens with large libraries, private feed addresses kept out of exports and shared links, and many other fixes.
+```
+
+## 0a. Previous release: 1.0.4 (build 2)
 
 | App Store Connect field | Value |
 |---|---|
@@ -155,13 +196,13 @@ Direct requests from the phone to podcast hosts, Apple's iTunes Search API and c
 - The search feature is called **Super Search**.
 - Keep currency symbols and amounts out of purchase names and descriptions (section 3).
 
-## 8. App Review notes (draft for 1.0.4 build 2)
+## 8. App Review notes (1.0.6 build 13)
 
 > Spruce is a free podcast player. No account, login, demo credentials, or special hardware are needed. Core podcast playback, offline downloads, smart playlists, OPML import/export, Super Search, free Smart Skip ad finding for downloaded public episodes, clip sharing, and Watch Video work immediately with no purchase required.
 >
 > To try Watch Video and the in-app YouTube player:
 > 1. Open the Add tab, tap "Search for Podcasts", search for "David Senra", and tap "+ Add" on David Senra (Scicomm Media). Then open David Senra on the Podcasts tab and play the episode "Why Ambition & High Pain Tolerance Are Critical | Karim Atiyeh, Ramp" (it has a YouTube video).
-> 2. Open the full player. On the first open, Spruce checks for a video while the player shows the Notes tab; about a second later a Video tab and a "Watch Video" button at the top of Notes appear. Later opens start on the Video tab. Full artwork is always one tap away on the artwork thumbnail at the top right. Watch Video is also in the player's share and options menu.
+> 2. Open the full player. Spruce checks for the video when playback starts, so the player usually opens on the Video tab. If you open the player before the check is done, it shows the Notes tab, and a Video tab and a "Watch Video" button at the top of Notes appear a moment later. Full artwork is always one tap away on the artwork thumbnail at the top right. Watch Video is also in the player's share and options menu.
 > 3. Tap "Watch Video" at the top of Notes, or open the Video tab and tap "Watch video" on the poster, or choose "Watch Video" in the share and options menu.
 > 4. Before the first YouTube video loads, Spruce shows the "Videos Play Through YouTube" notice with links to YouTube's Terms of Service, Google's Privacy Policy, Spruce's Privacy Policy, and Spruce's Terms. Nothing loads from YouTube until the listener taps "Agree and Watch". Tapping "Not Now" stays on podcast audio, and tapping "Watch on YouTube Instead" opens the video directly in YouTube without loading anything inside Spruce.
 > 5. After tapping "Agree and Watch", the episode's video plays inline at the current podcast timestamp using YouTube's official IFrame Player API (youtube-nocookie.com) inside an incognito web view. YouTube's player, controls, branding, and ads are shown completely unmodified, with nothing overlaid on the player (in-app toasts appear below it).
@@ -197,7 +238,7 @@ On 2026-12-12 Apple's automated scan stopped review of 1.0.0 (build 4) because i
 
 ## 9. Build and upload
 
-1. Current release version: **1.0.4, build 2** (`app.json`: `version` `"1.0.4"`, `ios.buildNumber` `"2"`, Android `versionCode` 12; `react-native-webview` `14.0.1` added for inline YouTube; `LSApplicationQueriesSchemes` generated by `plugins/withCloudBackup.js` from `src/engine/v4v/lightningWallets.json`). History: **1.0.4, build 1** (in TestFlight), **1.0.2, build 1** (`release/1.0.2`), **1.0.1, build 2** (`b172abd`), and **1.0.0, build 4** (`release/1.0.0-app-store`, live on the App Store), which replaced the generic auto-injected `NSFaceIDUsageDescription` with `"Spruce does not access Face ID."` (`expo-secure-store` plugin `"faceIDPermission"` in `app.json`) because `ExpoSecureStore` statically links `LocalAuthentication`/`LAContext` (avoiding ITMS-90683), and cleaned up user-visible third-party app/trademark names, `"Android"` labels on iOS, and legacy `"Pine Notes Credits"` copy across `src/` — all carried forward into `1.0.1`–`1.0.4`. Build 2 of 1.0.0 was refused on 2026-12-09 with ITMS-90683: no `NSPhotoLibraryUsageDescription`. Spruce never asks for the photo library, but ExpoFileSystem (`ph://` asset links) and ExpoVideo reference Photos APIs, and Apple requires a purpose string for any reference. `app.json` sets one that says Spruce does not access the library. Before each upload, list the purpose strings the binaries need: `nm -u` and `strings` on `Spruce.app/Spruce` and each `Frameworks/*` binary, looking for `PHPhotoLibrary`, `LAContext`, `CLLocationManager`, `AVCaptureDevice`, `CNContactStore`, `EKEventStore`, `CBCentralManager` and `ATTrackingManager` (including after adding `react-native-webview` in 1.0.4 build 2).
+1. Current release version: **1.0.6, build 13** (`app.json`: `version` `"1.0.6"`, `ios.buildNumber` `"13"`, Android `versionCode` 13). History: **1.0.4, build 2** (Android `versionCode` 12; `react-native-webview` `14.0.1` added for inline YouTube; `LSApplicationQueriesSchemes` generated by `plugins/withCloudBackup.js` from `src/engine/v4v/lightningWallets.json`), **1.0.4, build 1** (in TestFlight), **1.0.2, build 1** (`release/1.0.2`), **1.0.1, build 2** (`b172abd`), and **1.0.0, build 4** (`release/1.0.0-app-store`, live on the App Store), which replaced the generic auto-injected `NSFaceIDUsageDescription` with `"Spruce does not access Face ID."` (`expo-secure-store` plugin `"faceIDPermission"` in `app.json`) because `ExpoSecureStore` statically links `LocalAuthentication`/`LAContext` (avoiding ITMS-90683), and cleaned up user-visible third-party app/trademark names, `"Android"` labels on iOS, and legacy `"Pine Notes Credits"` copy across `src/` — all carried forward into `1.0.1`–`1.0.4`. Build 2 of 1.0.0 was refused on 2026-12-09 with ITMS-90683: no `NSPhotoLibraryUsageDescription`. Spruce never asks for the photo library, but ExpoFileSystem (`ph://` asset links) and ExpoVideo reference Photos APIs, and Apple requires a purpose string for any reference. `app.json` sets one that says Spruce does not access the library. Before each upload, list the purpose strings the binaries need: `nm -u` and `strings` on `Spruce.app/Spruce` and each `Frameworks/*` binary, looking for `PHPhotoLibrary`, `LAContext`, `CLLocationManager`, `AVCaptureDevice`, `CNContactStore`, `EKEventStore`, `CBCentralManager` and `ATTrackingManager` (including after adding `react-native-webview` in 1.0.4 build 2).
 2. The Bare Kit engine changed to V8 (ADR-028), so regenerate the native project: `npx expo prebuild --clean`.
 3. Open `ios/Spruce.xcworkspace` in Xcode. Use automatic signing: it registers the Extended Virtual Addressing capability that V8 needs.
 4. Select **Any iOS Device**, then **Product → Archive**.

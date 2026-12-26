@@ -12,7 +12,7 @@
 
 ## Release 1.0.6
 
-One release on iOS, the Android APK (GitHub) and Zapstore, on the same day. `release/1.0.6` holds one commit on top of `main` at 01e2ec5: the version, the build numbers and the changelog. It is not merged. The changelog lists every user-facing change.
+One release on iOS, the Android APK (GitHub) and Zapstore, on the same day. `release/1.0.6` holds the version, the build numbers, the changelog and the store texts on top of `main` at 2ba441b. It is not merged. Build 13 goes to TestFlight for the device checks first. The changelog lists every user-facing change.
 
 ### Merged on `main`
 
@@ -60,10 +60,10 @@ The standing device checks are under "Open platform threads".
 1. [ ] Point the Zapstore 1.0.4 release at build 11, or let 1.0.6 replace it. Pushes and server deploys need no separate approval once the multi-model review and all tests pass (owner, 2026-12-22).
 2. [ ] Run or approve the device checks above.
 3. [x] **Published prices checked (2026-12-22).** `DEFAULT_NOTES_PRICING` matches `/health` for Notes, transcripts and Archive, and `NOMINAL_CREDIT_USD` matches the packs in ADR-045. `searchUsd` differs on purpose: `/health` publishes the most a search can hold at the admission limits, the listener pays the metered cost, and no screen shows the number.
-4. [ ] Finish the release branch: take in later `main` changes, set `package.json` to 1.0.6 (it still says 1.0.4), date the `[1.0.6]` changelog entry, and merge.
-5. [ ] Update the store texts for 1.0.6: `zapstore.yaml` (it still says "a dark player"), [app-store-submission.md](app-store-submission.md) (What's New, build number, and App Review notes for the new first player open, GLM F4) and [google-play-submission.md](google-play-submission.md) if Google Play is used.
+4. [x] Release branch finished and merged (2026-12-26).
+5. [x] Store texts updated for 1.0.6 (2026-12-26): `zapstore.yaml`, [app-store-submission.md](app-store-submission.md) (What's New, build number, and App Review notes for the new first player open, GLM F4) and [google-play-submission.md](google-play-submission.md) if Google Play is used.
 6. [ ] Build and sign both platforms from the same commit. Check the Bare Kit symbols before the iOS upload ([app-store-submission.md](app-store-submission.md), section 9).
-7. [ ] Submit iOS. When Apple approves it, publish the GitHub release `v1.0.6` with the arm64 APK, then publish to Zapstore, on the same day.
+7. [ ] iOS 1.0.6 (13) is in TestFlight (2026-12-26). Submit it to App Review after the device checks. Android 1.0.6 (13) goes to GitHub and Zapstore first, on 2026-12-26 (owner decision, before the checks on physical phones).
 8. [ ] **Google Play (unverified).** The console checklist still shows the closed test as open, and nothing in the repo shows an upload. The signed 1.0.1 `.aab` is out of date; any upload needs a new build. This does not hold back 1.0.6.
 9. [ ] Clean up after the release: old release worktrees and build artifacts, and the unmerged `feat/dai-alignment` branch that ADR-049 replaced. Keep `feat/battery` (it holds the battery plan) and `fix/shownotes-glued-times` (see "Deferred findings") until that work is done.
 
