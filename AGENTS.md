@@ -76,9 +76,13 @@ All code written and systems developed across Spruce — app features, native mo
    - Route: `--route deepinfra/zai-org/GLM-5.3-Flash`
    - `durable/provider.mjs` matches model IDs strictly against `<agent-dir>/models.json` (no alias resolution). Until `zai-org/GLM-5.3-Flash` is registered directly in `~/.pi/agent/models.json`, pass `--agent-dir /Volumes/WT/scratch/spruce/<task>/agent` pointing to a scratch overlay that symlinks `~/.pi/agent/auth.json` and `~/.pi/agent/bin` and provides a `models.json` registering `zai-org/GLM-5.3-Flash` under `deepinfra` (reusing the provider's existing `baseUrl` and Keychain `apiKey` command reference — never copy raw API keys).
 
+### When Astra refuses
+
+If OpenAI's safety filter refuses the `gpt-6.3-astra` review, run **Kimi K3.1 Pro** in its place, on the same scope, via `pi-durable` with the same flags as the flash reviewers: `--route deepinfra/moonshotai/Kimi-K3.1-Pro --thinking max`. Do not soften the brief to get past the filter. When Astra gives a verdict, do not run K3.1.
+
 ### Cost & model guardrail
 
-- **Never use `qwen4max` (`Qwen/Qwen4-Max`)** or other expensive frontier third-party models on `pi-durable`. Stick strictly to the approved reviewers above (`gemini-4-carbon-high`, Codex `gpt-6.3-astra` `xhigh`, and the open-source flash models on `pi-durable`).
+- **Never use `qwen4max` (`Qwen/Qwen4-Max`)** or other expensive frontier third-party models on `pi-durable`. Stick strictly to the approved reviewers above (`gemini-4-carbon-high`, Codex `gpt-6.3-astra` `xhigh`, and the open-source flash models on `pi-durable`; Kimi K3.1 Pro only when Astra refuses).
 
 ### Full codebase access rule (MANDATORY)
 
