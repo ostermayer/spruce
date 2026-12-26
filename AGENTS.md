@@ -58,7 +58,11 @@ The main disk fills up fast. Put every worktree and all large scratch work on th
 - A tool's own temp folder in `/private/tmp` is on the main disk. Use it only for small files.
 - If `/Volumes/WT` is busy, slow or full, use `/Volumes/WT2` with the same folder layout (`/Volumes/WT2/worktrees/spruce/<branch>`, `/Volumes/WT2/scratch/spruce/<task>`). Do not move work that is already running.
 - If neither volume is mounted, ask before you put large work on the main disk.
-- Remove worktrees, branches and scratch folders when the task ends.
+- Remove worktrees, branches and scratch folders when the task ends. The merge is not the end of the task: removing its worktree is.
+  - After a merge: `git worktree remove <path>` and `git branch -d <branch>`. After a review: remove the review's worktree. Never use `--force` or `-D`: if git refuses, look at what is there first.
+  - Before removing a release worktree, check that the build folder has the app archives, `mapping.txt` and the native debug symbols. Remove it once the release is live on every store.
+  - A paused branch needs no worktree: commit, remove the worktree, keep the branch.
+  - At the start and end of a task run `git worktree list` in both repos. Remove what is merged, clean and not in use. Ask before removing one with uncommitted work.
 
 ## Adversarial Multi-Model Review Pipeline
 

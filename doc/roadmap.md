@@ -65,7 +65,7 @@ The standing device checks are under "Open platform threads".
 6. [ ] Build and sign both platforms from the same commit. Check the Bare Kit symbols before the iOS upload ([app-store-submission.md](app-store-submission.md), section 9).
 7. [ ] iOS 1.0.6 (13) is in TestFlight (2026-12-26). Submit it to App Review after the device checks. Android 1.0.6 (13) goes to GitHub and Zapstore first, on 2026-12-26 (owner decision, before the checks on physical phones).
 8. [ ] **Google Play (unverified).** The console checklist still shows the closed test as open, and nothing in the repo shows an upload. The signed 1.0.1 `.aab` is out of date; any upload needs a new build. This does not hold back 1.0.6.
-9. [ ] Clean up after the release: old release worktrees and build artifacts, and the unmerged `feat/dai-alignment` branch that ADR-049 replaced. Keep `feat/battery` (it holds the battery plan) and `fix/shownotes-glued-times` (see "Deferred findings") until that work is done.
+9. [ ] Clean up after the release: the `release/1.0.6` worktree and old build artifacts (the older worktrees went on 2026-12-26), and the unmerged `feat/dai-alignment` branch that ADR-049 replaced. Keep `feat/battery` (it holds the battery plan) and `fix/shownotes-glued-times` (see "Deferred findings") until that work is done.
 
 ## Next (proposed order)
 
