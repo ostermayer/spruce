@@ -205,6 +205,7 @@ describe('DAI full-track: lookup opt-in flags and descriptors', () => {
       }),
       resolve: () => null,
       holdsFinal: () => false,
+      isRenewal: () => false,
       apply: (u) => applied.push(u),
       isAudience: () => false,
     });
@@ -1052,6 +1053,87 @@ describe('DAI full-track: daiTrackService worker', () => {
 
     assert.equal(h.applied.length, 1, 'obsolete edition 1 must NOT be applied after save');
     assert.equal(h.applied[0].trackSha256, encoded2.descriptor.sha256, 'only newer edition 2 is applied');
+  });
+
+  it('ADR-061 round 1: a forgotten edition is neither applied nor saved: mid-run, as its kept row is read, or later', async () => {
+    const stored = new Map<string, DaiTrackAlignmentRecord>();
+    const first = makeTrackHarness(listenerCut, stored);
+    const service = createDaiTrackService(first.deps);
+    const decode = first.deps.decode;
+    first.deps.decode = async (...args) => {
+      service.forget(EP_KEY);
+      return decode(...args);
+    };
+    service.noteFile(FILE);
+    service.noteEdition(makeEdition());
+    await service.idle();
+    service.noteFile(FILE);
+    await service.idle();
+    assert.deepEqual([first.applied, first.saved], [[], []]);
+
+    first.deps.decode = decode;
+    service.noteEdition(makeEdition());
+    await service.idle();
+    assert.equal(first.applied.length, 1, 'the same edition noted again runs');
+
+    const second = makeTrackHarness(listenerCut, stored);
+    const load = second.deps.load;
+    const again = createDaiTrackService(second.deps);
+    second.deps.load = async (...args) => {
+      const row = await load(...args);
+      again.forget(EP_KEY);
+      return row;
+    };
+    again.noteFile(FILE);
+    again.noteEdition(makeEdition());
+    await again.idle();
+    assert.deepEqual(second.applied, []);
+  });
+
+  it('ADR-061 round 2: the same edition noted again after it was forgotten runs, though the first run was still going', async () => {
+    const h = makeTrackHarness();
+    const service = createDaiTrackService(h.deps);
+    const loadTrack = h.deps.loadTrack;
+    let first = true;
+    h.deps.loadTrack = async (params) => {
+      if (!first) return loadTrack(params);
+      first = false;
+      service.forget(EP_KEY);
+      assert.equal(params.shouldStop?.(), true);
+      service.noteEdition(makeEdition());
+      return { status: 'cancelled' };
+    };
+    service.noteFile(FILE);
+    service.noteEdition(makeEdition());
+    await service.idle();
+    assert.equal(h.applied.length, 1);
+  });
+
+  it('ADR-061 round 2: a failed run over a result for other ad times keeps it and lets v1 try the new anchors', async () => {
+    const stored = new Map<string, DaiTrackAlignmentRecord>();
+    const first = makeTrackHarness(listenerCut, stored);
+    const service = createDaiTrackService(first.deps);
+    service.noteFile(FILE);
+    service.noteEdition(makeEdition());
+    await service.idle();
+    const row = { ...stored.get(`${EP_KEY}|${HASH}`)!, trackSha256: '1'.repeat(64) };
+    for (const [timelineDigest, fallbacks] of [['2'.repeat(64), [EP_KEY]], [row.timelineDigest, []]] as const) {
+      const older = { ...row, timelineDigest };
+      const h = makeTrackHarness(listenerCut, new Map([[`${EP_KEY}|${HASH}`, older]]));
+      h.state.decodeClockStepMs = 300;
+      h.deps.maxDecodeMsPerAudioSec = 18;
+      h.deps.minRateSampleSec = 16;
+      const again = createDaiTrackService(h.deps);
+      again.noteFile(FILE);
+      again.noteEdition(makeEdition());
+      await again.idle();
+      assert.deepEqual(h.applied, [older], 'the older times stay in use');
+      assert.deepEqual(h.fallbacks, fallbacks);
+      again.forget(EP_KEY);
+      again.noteEdition(makeEdition());
+      await again.idle();
+      assert.deepEqual(h.fallbacks, [...fallbacks, ...fallbacks], 'v1 forgot its anchors too: it gets them again');
+    }
   });
 
   it('Round 2 Astra F18: failed Tier A re-run over a preserved disabled Tier B disk row keeps disk row AND falls back to v1', async () => {

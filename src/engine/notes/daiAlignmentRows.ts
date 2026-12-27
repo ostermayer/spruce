@@ -272,6 +272,29 @@ export async function selectDaiTrackAlignmentRow(
   return row ? toTrackRecord(row) : null;
 }
 
+/** Removes the aligned ad times of an episode's files; a file found to be another cut stays one. */
+export async function deleteAlignedDaiRows(db: NotesDatabase, episodeKey: string): Promise<void> {
+  for (const table of ['dai_alignments', 'dai_track_alignments']) {
+    await db.runAsync(`DELETE FROM ${table} WHERE episode_key = ? AND status = 'aligned'`, [episodeKey]);
+  }
+}
+
+/**
+ * Keeps an anchor result, then removes the file's full-track one when it is for other ad times
+ * than `timelineDigest`: in this order, so the file has one of them whenever the app stops.
+ * Whether no full-track verdict is left over it, also when the row was gone before.
+ */
+export async function saveOverOtherTrackRow(db: NotesDatabase, record: DaiAlignmentRecord, timelineDigest: string): Promise<boolean> {
+  await upsertDaiAlignmentRow(db, record);
+  await db.runAsync('DELETE FROM dai_track_alignments WHERE episode_key = ? AND content_hash = ? AND timeline_digest <> ?', [
+    record.episodeKey,
+    record.contentHash,
+    timelineDigest,
+  ]);
+  const left = await selectDaiTrackAlignmentRow(db, record.episodeKey, record.contentHash);
+  return !left || left.status === 'failed';
+}
+
 /**
  * Every settled v1 verdict (`aligned`, `divergent`) for launch.
  */
@@ -338,6 +361,26 @@ export interface AlignedAdTimes {
   alignedShowRunsByFile?: Record<string, DaiShowRunSpan[]>;
   /** Highest settled alignment version applied for each file key (1 or 2). */
   alignedVersionByFile?: Record<string, number>;
+}
+
+/** The maps without the aligned ad times of an episode's files (`deleteAlignedDaiRows`). */
+export function withoutAlignedFiles(maps: AlignedAdTimes, episodeKey: string): Partial<AlignedAdTimes> {
+  const isAligned = (key: string) => key.startsWith(`${episodeKey}|`) && !maps.divergentFiles[key];
+  const keep = <T>(map: Record<string, T> = {}): Record<string, T> =>
+    Object.fromEntries(Object.entries(map).filter(([key]) => !isAligned(key)));
+  return {
+    alignedAdSegmentsByFile: keep(maps.alignedAdSegmentsByFile),
+    alignedPossibleAdSegmentsByFile: keep(maps.alignedPossibleAdSegmentsByFile),
+    alignedShowRunsByFile: keep(maps.alignedShowRunsByFile),
+    alignedVersionByFile: keep(maps.alignedVersionByFile),
+  };
+}
+
+/** The maps with a v1 result in charge of its file, once the full-track result over it is gone. */
+export function withV1InCharge(maps: AlignedAdTimes, record: DaiAlignmentRecord): AlignedAdTimes {
+  const versions = { ...maps.alignedVersionByFile };
+  delete versions[alignedFileKey(record.episodeKey, record.contentHash)];
+  return withAlignedRecords({ ...maps, alignedVersionByFile: versions }, [record]);
 }
 
 function isSupportedVersion(r: AnyDaiAlignmentRecord): boolean {

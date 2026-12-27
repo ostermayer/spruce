@@ -464,6 +464,12 @@ export interface QueueNoteRequestPayload {
   transcriptUrl?: string;
 }
 
+/**
+ * With whole older ad times that are good to use: the server may look for better ones when asked
+ * (`available`), or looks now (`pending`). Absent: the times are final for good (ADR-061).
+ */
+export type AdTimesRedo = 'available' | 'pending';
+
 export interface AdTimestampsLookupResult {
   hit: boolean;
   matchType?: 'audioHash' | 'episodeKey';
@@ -479,8 +485,10 @@ export interface AdTimestampsLookupResult {
   /** The server runs no ad job for this episode now (`status: 'unavailable'`), so polling stops. */
   unavailable?: boolean;
   unavailableReason?: AdTimesUnavailableReason;
-  /** The server's wait: before the next poll while pending, before the next ask when unavailable. */
+  /** The server's wait: before the next poll while pending, before the next ask otherwise. */
   retryAfterSec?: number;
+  /** Only with an episode's final. */
+  redo?: AdTimesRedo;
   /**
    * The anchors of the server's cut (ADR-049), asked for with `includeAnchors`: only with an
    * episode's final, never with a partial or an exact (audio-hash) match.
@@ -492,8 +500,8 @@ export interface AdTimestampsLookupResult {
    */
   daiTrack?: DaiTrackDescriptor;
   /**
-   * Exact server ad spans (un-merged, preserving any 1–2 s gaps) carried with `daiTrack` so
-   * `canonicalTimelineDigest` verification and full-track alignment match the server's timeline
+   * Exact server ad spans (un-merged, preserving any 1–2 s gaps) carried with `daiTrack` or
+   * `daiAnchors` so `canonicalTimelineDigest` verification and full-track alignment match the server's timeline
    * verbatim instead of `normalizeAdSegments`'s 2 s display merge.
    */
   rawServerAdSegments?: NoteAdSegment[];
@@ -527,8 +535,8 @@ export interface AdTimesFound {
 
 /** What `/ad-timestamps/request` answered. Errors (400, 429, offline) throw `NotesApiError`. */
 export type AdTimesRequestAnswer =
-  | ({ status: 'ready' } & AdTimesFound)
-  | ({ status: 'pending'; partial: boolean; retryAfterSec?: number } & AdTimesFound)
+  | ({ status: 'ready'; redo?: AdTimesRedo; retryAfterSec?: number } & AdTimesFound)
+  | ({ status: 'pending'; partial: boolean; redo?: AdTimesRedo; retryAfterSec?: number } & AdTimesFound)
   | { status: 'unavailable'; reason: AdTimesUnavailableReason; retryAfterSec?: number };
 
 export interface ServerNoteContent {
@@ -4460,7 +4468,7 @@ export async function lookupAdTimestampsApi(params: {
       body: JSON.stringify({
         ...(validAudioHash ? { audioHash: validAudioHash } : {}),
         // This build keeps a free job's first minutes in memory only, so it takes them.
-        ...(validEpisodeKey ? { episodeKey: validEpisodeKey, acceptsPartial: true } : {}),
+        ...(validEpisodeKey ? { episodeKey: validEpisodeKey, acceptsPartial: true, acceptsRedo: true } : {}),
         ...(validEpisodeKey && params.includeAnchors ? { includeAnchors: true } : {}),
         ...(validEpisodeKey && params.includeTrack ? { includeTrack: true } : {}),
         ...(validEpisodeKey && params.includeAdLibrary ? { includeAdLibrary: true } : {}),
@@ -4482,6 +4490,8 @@ export async function lookupAdTimestampsApi(params: {
   }
 
   const j = res.json;
+  // Every server sends the list with a hit, an empty one too: without it nothing says "no ads".
+  if (j.hit && !hasAdSegmentList(j)) throw malformedAdTimes(res.status, 'Could not look up ad timestamps.');
   // The length the server measured on the cut these times came from bounds them; the feed's
   // length may be shorter, and the playing file's own bound applies at playback.
   const durationSec = positiveSecondsOrUndefined(j.durationSec ?? j.duration_sec);
@@ -4507,10 +4517,11 @@ export async function lookupAdTimestampsApi(params: {
   const daiAnchors = params.includeAnchors && isEpisodeFinal ? parseDaiAnchors(j.daiAnchors) : null;
   const daiTrack = params.includeTrack && isEpisodeFinal ? parseDaiTrackDescriptor(j.daiTrack) : null;
   const adLibrary = params.includeAdLibrary && isEpisodeFinal ? parseDaiAdLibraryDescriptor(j.adLibrary) : null;
-  const rawServerAdSegments = daiTrack
+  const isAlignable = Boolean(daiTrack || daiAnchors);
+  const rawServerAdSegments = isAlignable
     ? parseRawServerAdSegments(j.adSegments ?? j.ad_segments, durationSec)
     : undefined;
-  const rawServerPossibleAdSegments = daiTrack
+  const rawServerPossibleAdSegments = isAlignable
     ? parseRawServerAdSegments(rawPossibleAdSegments, durationSec)
     : undefined;
 
@@ -4523,11 +4534,17 @@ export async function lookupAdTimestampsApi(params: {
     updatedAt,
     ...(j.partial === true ? { partial: true } : {}),
     ...adJobStatus(j, res.retryAfterSec),
+    ...(isEpisodeFinal ? adTimesRedo(j, res.retryAfterSec) : {}),
     ...(daiAnchors ? { daiAnchors } : {}),
-    ...(daiTrack ? { daiTrack, rawServerAdSegments, rawServerPossibleAdSegments } : {}),
+    ...(daiTrack ? { daiTrack } : {}),
+    ...(isAlignable ? { rawServerAdSegments, rawServerPossibleAdSegments } : {}),
     ...(adLibrary ? { adLibrary } : {}),
   };
 }
+
+const hasAdSegmentList = (j: Record<string, unknown>): boolean => Array.isArray(j.adSegments ?? j.ad_segments);
+
+const malformedAdTimes = (statusCode: number, message: string) => new NotesApiError('SERVER_ERROR', message, { statusCode });
 
 const AD_TIMES_UNAVAILABLE_REASONS: ReadonlySet<string> = new Set(['capped', 'failed', 'too_long', 'unverified']);
 
@@ -4545,6 +4562,13 @@ function adJobStatus(
   if (j.status === 'unavailable') return { unavailable: true, unavailableReason: unavailableReason(j.reason), ...wait };
   if (j.status === 'pending') return { pending: true, ...wait };
   return {};
+}
+
+/** Whether the server may still find better times than the whole ones it answers, and its wait. */
+function adTimesRedo(j: Record<string, unknown>, retryAfterHeaderSec?: number): { redo?: AdTimesRedo; retryAfterSec?: number } {
+  if (j.redo !== 'available' && j.redo !== 'pending') return {};
+  const retryAfterSec = positiveSecondsOrUndefined(j.retryAfterSec) ?? retryAfterHeaderSec;
+  return { redo: j.redo, ...(retryAfterSec !== undefined ? { retryAfterSec } : {}) };
 }
 
 /** Ad times in a request answer, bounded by the length the server measured, as a lookup's are. */
@@ -4569,11 +4593,14 @@ export function parseAdTimesRequestAnswer(
   if (!j) return null;
   const retryAfterSec = positiveSecondsOrUndefined(j.retryAfterSec) ?? retryAfterHeaderSec;
   const wait = retryAfterSec !== undefined ? { retryAfterSec } : {};
-  if (j.status === 'ready') return { status: 'ready', ...adTimesFound(j) };
+  // Null, an error to the caller: a ready answer without its list never means "no ads".
+  if (j.status === 'ready' && !hasAdSegmentList(j)) return null;
+  if (j.status === 'ready') return { status: 'ready', ...adTimesFound(j), ...adTimesRedo(j, retryAfterHeaderSec) };
   // Before the 202 and any ads it carries: no job will run now, whatever else came with it.
   if (j.status === 'unavailable') return { status: 'unavailable', reason: unavailableReason(j.reason), ...wait };
   if (j.status === 'pending' || httpStatus === 202) {
-    return { status: 'pending', partial: j.partial === true, ...adTimesFound(j), ...wait };
+    const redo = hasAdSegmentList(j) ? adTimesRedo(j) : {};
+    return { status: 'pending', partial: j.partial === true, ...adTimesFound(j), ...redo, ...wait };
   }
   return null;
 }
@@ -4590,7 +4617,7 @@ export async function requestAdTimestampsApi(params: {
   const base = getNotesApiUrl(params.apiBaseUrl);
   const res = await fetchNotesJson(
     `${base}/ad-timestamps/request`,
-    { method: 'POST', body: JSON.stringify(params.payload) },
+    { method: 'POST', body: JSON.stringify({ ...params.payload, acceptsRedo: true }) },
     params.fetchImpl
   );
   const answer = res.ok ? parseAdTimesRequestAnswer(res.status, res.json, res.retryAfterSec) : null;

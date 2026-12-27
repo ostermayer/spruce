@@ -1760,7 +1760,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
 
   // DAI alignment (ADR-049): an episode final's anchors meet the downloaded file a lookup hashed.
   const daiAlign = createDaiAlignStore(get, (patch) => set(patch));
-  const adTimes = createAdTimesStore(get, (patch) => set(patch), adTimesEpisodeFor, daiAlign.onEpisodeFinal);
+  const adTimes = createAdTimesStore(get, (patch) => set(patch), adTimesEpisodeFor, daiAlign);
   let daiAlignmentsRetryInFlight: Promise<void> | null = null;
   let daiAlignmentsRetryAfterMs = 0;
 
@@ -1810,7 +1810,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     const reading = classifyLookup(ctx.episodeKey, res, ctx.audioHash);
     const { update } = reading;
     if (reading.job === 'pending') {
-      const adSegments = update ? await adTimes.put(update) : [];
+      const adSegments = update ? await adTimes.put(update, res.updatedAt) : [];
       if (ctx.episodeId) adTimes.service.watch(ctx.episodeKey, ctx.episodeId, reading.retryAfterSec);
       return { hit: true, adSegments };
     }
@@ -1830,6 +1830,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     if (!update) return { hit: false, adSegments: [] };
     // An ad-free final keeps nothing, yet it is final: no ask follows.
     const adSegments = await adTimes.put(update, res.updatedAt);
+    if (reading.job === 'redoable') adTimes.service.rest(ctx.episodeKey, reading.retryAfterSec);
     return { hit: update.adSegments.length > 0 || update.possibleAdSegments.length > 0, adSegments };
   };
 
@@ -2173,6 +2174,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
               possibleByEpisodeKey: {} as Record<string, NoteAdSegment[]>,
               possibleByAudioHash: {} as Record<string, NoteAdSegment[]>,
               durationSecByEpisodeKey: {} as Record<string, number>,
+              renewEpisodeKeys: [] as string[],
             })),
             // Kept alignments of downloaded files, before the store counts as ready (no
             // alignment runs at launch): a play right after launch finds them. Track load
@@ -2203,6 +2205,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
             await NotesStorage.savePreferences(preferences).catch(() => {});
           }
           walletMutationSeq += 1;
+          adTimes.renew(cachedSplit.renewEpisodeKeys);
           set({
             initialized: true,
             ...notesSlice(sorted),
@@ -2841,19 +2844,20 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
         return state.exactAdSegmentsByAudioHash[resolvedAudioHash];
       }
 
-      const localFallback =
-        state.adSegmentsByKey[episodeKey] ??
-        state.notesByKey[episodeKey]?.adSegments ??
+      // Read at each return: the lookup may clear what was there before it.
+      const localFallback = () =>
+        get().adSegmentsByKey[episodeKey] ??
+        get().notesByKey[episodeKey]?.adSegments ??
         [];
 
       // Respect privacy: never query public ad-timestamps DB for private/authenticated/local feeds
       if (isPrivate) {
-        return localFallback;
+        return localFallback();
       }
 
       const attemptKey = `${episodeKey}|${resolvedAudioHash ?? ''}`;
       if (adLookupInFlight.has(attemptKey) || hasFreshAdLookupMiss(attemptKey)) {
-        return localFallback;
+        return localFallback();
       }
       adLookupInFlight.add(attemptKey);
 
@@ -2879,7 +2883,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
         adLookupInFlight.delete(attemptKey);
       }
 
-      return localFallback;
+      return localFallback();
     },
 
     async askForAdTimes(input) {

@@ -136,6 +136,8 @@ export interface DaiTrackServiceDeps {
 export interface DaiTrackService {
   noteFile(file: DaiLocalFile): void;
   noteEdition(edition: DaiTrackEdition): void;
+  /** Drops the episode's edition and what it settled; a run for it keeps nothing. Its file stays known. */
+  forget(episodeKey: string): void;
   idle(): Promise<void>;
 }
 
@@ -262,6 +264,12 @@ function recordOf(params: {
   };
 }
 
+/** The same track, ad times and library: a final noted at each play is one edition. */
+function isSameEdition(a: DaiTrackEdition | undefined, b: DaiTrackEdition): a is DaiTrackEdition {
+  if (!a || editionIdentity(a, '') !== editionIdentity(b, '')) return false;
+  return (a.adLibrary && adLibKeyFor(a.adLibrary)) === (b.adLibrary && adLibKeyFor(b.adLibrary));
+}
+
 function adLibKeyFor(adLibrary: DaiAdLibraryDescriptor): string {
   return `${adLibrary.bucketId}|${adLibrary.sha256}`;
 }
@@ -295,10 +303,16 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
     return edition.adLibrary.sha256;
   };
 
+  /**
+   * No newer final replaced the edition, and it was not forgotten. By identity: one forgotten and
+   * noted again is another, so the run that stopped for the first is followed by one for it.
+   */
+  const isCurrentEdition = (edition: DaiTrackEdition): boolean => editions.get(edition.episodeKey) === edition;
+
   const exclusive = <T>(fn: () => Promise<T>): Promise<T> =>
     deps.runExclusive ? deps.runExclusive(fn) : fn();
 
-  const runJob = async (episodeKey: string): Promise<string | null> => {
+  const runJob = async (episodeKey: string): Promise<{ edition: DaiTrackEdition; fullKey: string } | null> => {
     const file = files.get(episodeKey);
     const edition = editions.get(episodeKey);
     if (!file || !edition) return null;
@@ -314,7 +328,7 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
     const fullTargetKey = `${fileKey}|${targetIdentity}`;
 
     await executeRunJob(episodeKey, file, edition, fileKey, expectedAdLibSha, targetIdentity, tierAIdentity, fullTargetKey);
-    return fullTargetKey;
+    return { edition, fullKey: fullTargetKey };
   };
 
   const executeRunJob = async (
@@ -340,6 +354,7 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
       deps.onFallbackToV1?.(episodeKey);
       return;
     }
+    if (!isCurrentEdition(edition)) return;
     if (stored && isTrackSettled(stored, edition, expectedAdLibSha)) {
       activeIdentityByFile.set(fileKey, targetIdentity);
       if (stored.status !== 'failed') deps.apply(stored);
@@ -362,7 +377,8 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
       return;
     }
 
-    const mayGoOn = () => deps.mayRun() && deps.isStillLocal(file) && deps.isEligible(file);
+    const mayGoOn = () =>
+      deps.mayRun() && deps.isStillLocal(file) && deps.isEligible(file) && isCurrentEdition(edition);
     if (!mayGoOn()) return;
 
     // Verify the lookup descriptor's timelineDigest matches the edition's actual server timeline.
@@ -558,15 +574,7 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
     // an older in-flight job can never overwrite or activate a stale edition (Round 2, Astra F9).
     const isRunStillCurrent = (): boolean => {
       if (!deps.isStillLocal(file)) return false;
-      const latestFile = files.get(episodeKey);
-      const latestEdition = editions.get(episodeKey);
-      if (!latestFile || latestFile.contentHash !== file.contentHash) return false;
-      if (latestEdition) {
-        const latestExpectedId = editionIdentity(latestEdition, expectedAdLibShaFor(latestEdition));
-        const runExpectedId = editionIdentity(edition, expectedAdLibShaFor(edition));
-        if (latestExpectedId !== runExpectedId) return false;
-      }
-      return true;
+      return files.get(episodeKey)?.contentHash === file.contentHash && isCurrentEdition(edition);
     };
 
     if (!isRunStillCurrent()) return;
@@ -600,11 +608,10 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
       const attempts = (prevSession?.attempts ?? 0) + 1;
       const permanent = record.reason !== 'timeout' || attempts >= DAI_MAX_ATTEMPTS;
       failedSessionById.set(fullTargetKey, { attempts, permanent });
-      if (previousEligible) {
-        deps.apply(settledPrevious);
-      } else {
-        deps.onFallbackToV1?.(episodeKey);
-      }
+      if (previousEligible) deps.apply(settledPrevious);
+      // A result for other ad times stays in use only until v1 aligns the new anchors (ADR-061).
+      const isForTheseTimes = settledPrevious.timelineDigest === edition.daiTrack.timelineDigest;
+      if (!previousEligible || !isForTheseTimes) deps.onFallbackToV1?.(episodeKey);
       return;
     }
 
@@ -668,18 +675,19 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
     chain = chain
       .then(() => runJob(episodeKey))
       .catch(() => null)
-      .then((executedFullKey) => {
+      .then((executed) => {
         queued.delete(queueKey);
         // Re-check against the identity `runJob` actually executed (handles ABA edition races
-        // where E1 -> E2 -> E1 happens while queued/running; final check, Carbon F3).
+        // where E1 -> E2 -> E1 happens while queued/running; final check, Carbon F3), and against
+        // the edition itself: one forgotten and noted again did not run yet.
         const latestFile = files.get(episodeKey);
         const latestEdition = editions.get(episodeKey);
-        if (latestFile && latestEdition && executedFullKey !== null) {
+        if (latestFile && latestEdition && executed !== null) {
           const latestFileKey = `${episodeKey}|${latestFile.contentHash}`;
           const latestTargetId = editionIdentity(latestEdition, expectedAdLibShaFor(latestEdition));
           const latestFullKey = `${latestFileKey}|${latestTargetId}`;
           if (
-            latestFullKey !== executedFullKey &&
+            (latestFullKey !== executed.fullKey || latestEdition !== executed.edition) &&
             activeIdentityByFile.get(latestFileKey) !== latestTargetId &&
             !failedSessionById.get(latestFullKey)?.permanent
           ) {
@@ -695,8 +703,16 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
       consider(file.episodeKey);
     },
     noteEdition(edition) {
-      remember(editions, edition.episodeKey, edition);
+      const noted = editions.get(edition.episodeKey);
+      remember(editions, edition.episodeKey, isSameEdition(noted, edition) ? noted : edition);
       consider(edition.episodeKey);
+    },
+    forget(episodeKey) {
+      editions.delete(episodeKey);
+      // A failure kept here would also keep v1 from the anchors when the edition is noted again.
+      for (const settled of [activeIdentityByFile, failedSessionById]) {
+        for (const key of [...settled.keys()]) if (key.startsWith(`${episodeKey}|`)) settled.delete(key);
+      }
     },
     idle: async () => {
       let seen: Promise<void> | null = null;

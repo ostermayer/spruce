@@ -31,6 +31,7 @@ import { findEpisodeById, findPodcastById } from '../library/lookupIndex';
 import { createInsertionAdVerifier } from '../playback/daiAdLibrary';
 import { encodeFrames, encodeQuietMask } from '../playback/daiFingerprint';
 import { DAI_SEARCH_PHASES, decodedWindowFrom } from '../playback/daiSearch';
+import { canonicalTimelineDigest } from '../playback/daiTrackFormat';
 import { DownloadContentHash } from '../playback/smartSkip';
 import { AdTimesUpdate } from './adTimesMaps';
 import { isArchivePlaybackEpisode } from './archivePlayback';
@@ -40,7 +41,10 @@ import { createDaiAlignService, DaiAlignService, DaiEdition, DaiLocalFile } from
 import {
   AlignedAdTimes,
   AnyDaiAlignmentRecord,
+  DaiAlignmentRecord,
   withAlignedRecords,
+  withoutAlignedFiles,
+  withV1InCharge,
 } from './daiAlignmentRows';
 import { DAI_TIER_B_ENABLED, DAI_TRACK_V2_ENABLED } from './daiFlags';
 import { createExpoDaiTrackCache } from './daiTrackCache';
@@ -64,6 +68,10 @@ export interface DaiAlignStore {
   noteLocalFile(input: { episodeKey: string; episodeId?: string; localFilePath?: string }): Promise<void>;
   /** An episode final went into the maps: its anchors and/or full-track descriptor. */
   onEpisodeFinal(update: AdTimesUpdate): void;
+  /** A final for good replaces older times: no alignment runs for those again; what they gave stays. */
+  forgetEditions(episodeKey: string): void;
+  /** The episode's ads are gone: its downloads no longer skip the times aligned from them. */
+  forgetAligned(episodeKey: string): void;
 }
 
 const CONTENT_HASH_RE = /^[0-9a-f]{64}$/;
@@ -71,6 +79,18 @@ const MAX_V1_FALLBACK_EDITIONS = 64;
 const ANDROID_MAX_DECODE_MS_PER_AUDIO_SEC = 18;
 const ANDROID_V2_WALL_MS = 90_000;
 const IOS_V2_WALL_MS = 120_000;
+
+/** The un-merged server spans when present: digest and alignment keep 1–2 s gaps between ad slots. */
+const serverSpansOf = (update: AdTimesUpdate) => ({
+  adSegments: update.rawServerAdSegments ?? update.adSegments,
+  possibleAdSegments: update.rawServerPossibleAdSegments ?? update.possibleAdSegments,
+});
+
+function timelineDigestOf(update: AdTimesUpdate): string | undefined {
+  if (update.daiTrack) return update.daiTrack.timelineDigest;
+  if (!update.durationSec || !(update.durationSec > 0)) return undefined;
+  return canonicalTimelineDigest({ measuredDurationSec: update.durationSec, ...serverSpansOf(update) });
+}
 
 const downloadOf = (episodeId: string) =>
   findEpisodeById(usePineStore.getState().episodes, episodeId);
@@ -131,6 +151,19 @@ export function createDaiAlignStore(get: () => DaiAlignState, set: (patch: Parti
   const adLibraryCache = DAI_TIER_B_ENABLED ? createExpoDaiAdLibraryCache() : null;
   const v1FallbackEditions = new Map<string, DaiEdition>();
 
+  /**
+   * A full-track result normally wins over an anchor one. When it was found for other ad times
+   * than the final's, the anchor result of that final takes its place, for good (ADR-061). The
+   * row is looked for on the disk: the maps may lack it (a failed read at launch).
+   */
+  const applyV1 = async (record: DaiAlignmentRecord): Promise<void> => {
+    apply(record);
+    const digest = v1FallbackEditions.get(record.episodeKey)?.timelineDigest;
+    if (record.status !== 'aligned' || !digest) return;
+    if (!(await NotesStorage.saveOverOtherTrackRow(record, digest))) return;
+    if (v1FallbackEditions.get(record.episodeKey)?.timelineDigest === digest) set(withV1InCharge(get(), record));
+  };
+
   // Serial execution lock shared by v1 and v2 so native decode calls never contend.
   let nativeLock: Promise<unknown> = Promise.resolve();
   const runExclusive = <T>(fn: () => Promise<T>): Promise<T> => {
@@ -158,7 +191,7 @@ export function createDaiAlignStore(get: () => DaiAlignState, set: (patch: Parti
     contentHash: contentHashOf,
     load: (episodeKey, contentHash) => NotesStorage.loadDaiAlignment(episodeKey, contentHash),
     save: (record) => NotesStorage.saveDaiAlignment(record),
-    apply,
+    apply: (record) => void applyV1(record).catch(() => {}),
     isStillLocal,
     mayRun,
     releaseDecoder,
@@ -293,9 +326,16 @@ export function createDaiAlignStore(get: () => DaiAlignState, set: (patch: Parti
     });
   };
 
+  const forgetEditions = (episodeKey: string) => {
+    v1FallbackEditions.delete(episodeKey);
+    service.forget(episodeKey);
+    trackService.forget(episodeKey);
+  };
+
   return {
     service,
     trackService,
+    forgetEditions,
     async noteLocalFile(input) {
       const { episodeKey, episodeId, localFilePath } = input;
       if (!episodeId || !localFilePath || !isValidEpisodeKey(episodeKey)) return;
@@ -313,6 +353,11 @@ export function createDaiAlignStore(get: () => DaiAlignState, set: (patch: Parti
       trackService.noteFile(file);
       service.noteFile(file);
     },
+    forgetAligned(episodeKey) {
+      forgetEditions(episodeKey);
+      set(withoutAlignedFiles(get(), episodeKey));
+      void NotesStorage.deleteAlignedDaiRows(episodeKey).catch(() => {});
+    },
     onEpisodeFinal(update) {
       if (update.partial || update.audioHash) return;
       const serverAds = { adSegments: update.adSegments, possibleAdSegments: update.possibleAdSegments };
@@ -323,6 +368,7 @@ export function createDaiAlignStore(get: () => DaiAlignState, set: (patch: Parti
           anchors: update.daiAnchors,
           serverAds,
           ...(update.durationSec !== undefined ? { serverDurationSec: update.durationSec } : {}),
+          timelineDigest: timelineDigestOf(update),
         };
         rememberV1Fallback(v1Edition);
       }
@@ -333,17 +379,11 @@ export function createDaiAlignStore(get: () => DaiAlignState, set: (patch: Parti
         Number.isFinite(update.durationSec) &&
         update.durationSec > 0
       ) {
-        // Use raw un-merged server spans when present so `canonicalTimelineDigest` and alignment
-        // preserve any 1–2 s gaps between server ad slots (Round 1: Astra F7, Neon F1, DeepSeek F1).
-        const trackServerAds = {
-          adSegments: update.rawServerAdSegments ?? update.adSegments,
-          possibleAdSegments: update.rawServerPossibleAdSegments ?? update.possibleAdSegments,
-        };
         trackService.noteEdition({
           episodeKey: update.episodeKey,
           daiTrack: update.daiTrack,
           ...(DAI_TIER_B_ENABLED && update.adLibrary ? { adLibrary: update.adLibrary } : {}),
-          serverAds: trackServerAds,
+          serverAds: serverSpansOf(update),
           serverDurationSec: update.durationSec,
         });
         return;

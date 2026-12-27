@@ -87,6 +87,8 @@ import {
   validateClipWindow,
 } from '../notes/notesModel';
 import { alignedFileKey, resolveAlignedContentHash, resolveFallbackEpisodeAdSegments } from '../playback/smartSkip';
+import { DAI_TRACK_ALIGN_VERSION } from '../notes/daiAlignmentRows';
+import { DAI_ALIGN_VERSION } from '../playback/daiAlignment';
 import {
   archiveEpisodeApi,
   daysUntil,
@@ -1733,7 +1735,7 @@ describe('Smart Skip Ad Segments, DAI Audio Fingerprint & Ad-Free Transcripts (#
       fetchImpl: mockFetch,
     });
     assert.equal(sawLookupAuthHeader, undefined);
-    assert.deepEqual(lookupBody, { audioHash, episodeKey, acceptsPartial: true });
+    assert.deepEqual(lookupBody, { audioHash, episodeKey, acceptsPartial: true, acceptsRedo: true });
     assert.equal(lookupRes.hit, true);
     assert.equal(lookupRes.matchType, 'audioHash');
     assert.equal(lookupRes.adSegments.length, 1);
@@ -6348,6 +6350,383 @@ describe('free ad times for every download: the notes store (phase B)', () => {
     }
   });
 
+  describe('ad times an older version saved are asked for once more (ADR-061)', () => {
+    const OLD_AD = { startSec: 100, endSec: 130, confidence: 0.95 };
+    const HASH = 'e'.repeat(64);
+    const ask = { ...input, smartSkipMode: 'auto' };
+    type Answer = { status: number; body: unknown };
+    const lookupMiss: Answer = { status: 200, body: { hit: false, adSegments: [] } };
+    const hit = (ads: object[], extra: object = {}): Answer => ({
+      status: 200,
+      body: { hit: true, matchType: 'episodeKey', durationSec: 3600, adSegments: ads, ...extra },
+    });
+    const pending = (ads: object[]): Answer => ({ status: 202, body: { status: 'pending', partial: true, adSegments: ads, durationSec: 3600 } });
+    const ready = (ads: object[]): Answer => ({ status: 200, body: { status: 'ready', adSegments: ads, possibleAdSegments: [], durationSec: 3600 } });
+
+    /** Launches with a row as 1.0.6 wrote it; `lookup` and `request` may change as the test goes. */
+    async function launchWithOldRow(sql = '') {
+      const h = createNotesRuntimeHarness();
+      const answers = { lookup: lookupMiss, request: pending([]) };
+      const server = serve((url) => (url.endsWith('/ad-timestamps/request') ? answers.request : answers.lookup));
+      await h.notesService.usePineNotesStore.getState().initializeNotes();
+      h.runSql(`INSERT INTO ad_timestamps_cache (cache_key, key_type, ad_segments_json, duration_sec, updated_at, duration_updated_at)
+        VALUES ('${sample.episodeKey}', 'episodeKey', '${JSON.stringify([OLD_AD])}', 3600, 5, 5); ${sql}`);
+      const launch = async () => {
+        const store = h.relaunch().notesService.usePineNotesStore;
+        await store.getState().initializeNotes();
+        const now = () => store.getState() as unknown as AdTimesState;
+        return { store, now, starts: () => (now().adSegmentsByKey[sample.episodeKey] ?? []).map((a) => a.startSec) };
+      };
+      const requests = () => server.seen.filter((r) => r.url.endsWith('/ad-timestamps/request')).length;
+      const end = () => {
+        server.restore();
+        h.cleanup();
+      };
+      return { h, answers, server, launch, requests, end };
+    }
+
+    it('keeps the old times through a partial, then takes the final and is done', async () => {
+      const t = await launchWithOldRow();
+      try {
+        const app = await t.launch();
+        const opened = app.store.getState() as unknown as { refreshAdTimesAudience: () => void; resumeAdTimesPolling: () => void };
+        opened.refreshAdTimesAudience();
+        opened.resumeAdTimesPolling();
+        const adCalls = t.server.seen.filter((r) => r.url.includes('/ad-timestamps/')).length;
+        assert.equal(adCalls, 0, 'a launch or an opened library asks for nothing');
+        // The server may still find them again: a partial with no job, then a pending answer.
+        t.answers.lookup = hit([PARTIAL_AD], { partial: true });
+        t.answers.request = pending([PARTIAL_AD]);
+        await app.now().ensureAdTimestampsForEpisode(input);
+        await app.now().askForAdTimes(ask);
+        assert.equal(t.requests(), 1);
+        assert.deepEqual(app.starts(), [100]);
+        assert.deepEqual((await t.launch()).starts(), [100], 'the old times stay saved');
+
+        t.answers.lookup = hit([PARTIAL_AD, LATE_AD]);
+        await app.now().ensureAdTimestampsForEpisode({ ...input, audioHash: HASH });
+        assert.deepEqual(app.starts(), [120, 2400]);
+        const next = await t.launch();
+        assert.deepEqual(next.starts(), [120, 2400]);
+        await next.now().askForAdTimes(ask);
+        assert.equal(t.requests(), 1);
+      } finally {
+        t.end();
+      }
+    });
+
+    it('uses the old times the server may still improve, saves them, and stays to be asked for', async () => {
+      const t = await launchWithOldRow('DELETE FROM ad_timestamps_cache;');
+      try {
+        t.answers.lookup = hit([OLD_AD], { redo: 'available' });
+        t.answers.request = { status: 202, body: { status: 'pending', partial: true, adSegments: [OLD_AD], durationSec: 3600, redo: 'pending' } };
+        for (const session of [1, 2]) {
+          const app = await t.launch();
+          await app.now().ensureAdTimestampsForEpisode(input);
+          await app.now().askForAdTimes(ask);
+          assert.equal(t.requests(), session);
+          assert.deepEqual(app.starts(), [100]);
+        }
+        // Another play while the server looks: still the old times, still not done, no second ask.
+        const app = await t.launch();
+        assert.deepEqual(app.starts(), [100]);
+        t.answers.lookup = hit([OLD_AD], { redo: 'pending', retryAfterSec: 5 });
+        await app.now().ensureAdTimestampsForEpisode(input);
+        await app.now().askForAdTimes(ask);
+        assert.equal(t.requests(), 2);
+        t.answers.lookup = hit([LATE_AD]);
+        await app.now().ensureAdTimestampsForEpisode(input);
+        await (await t.launch()).now().askForAdTimes(ask);
+        assert.deepEqual(app.starts(), [2400]);
+        assert.equal(t.requests(), 2);
+      } finally {
+        t.end();
+      }
+    });
+
+    it('never puts older times back when their slow answer lands after the final', async () => {
+      const t = await launchWithOldRow();
+      try {
+        const app = await t.launch();
+        t.answers.lookup = hit([OLD_AD], { redo: 'pending' });
+        const answered = globalThis.fetch;
+        let land = () => {};
+        const landed = new Promise<void>((resolve) => (land = resolve));
+        globalThis.fetch = (async (...args: Parameters<typeof fetch>) => {
+          const res = await answered(...args);
+          await landed;
+          return res;
+        }) as typeof fetch;
+        const slow = app.now().ensureAdTimestampsForEpisode(input);
+        await new Promise((resolve) => setImmediate(resolve));
+        globalThis.fetch = answered;
+        t.answers.lookup = hit([LATE_AD]);
+        await app.now().ensureAdTimestampsForEpisode({ ...input, audioHash: HASH });
+        land();
+        await slow;
+        assert.deepEqual(app.starts(), [2400]);
+        assert.deepEqual((await t.launch()).starts(), [2400]);
+      } finally {
+        t.end();
+      }
+    });
+
+    /** The store with no saved row, or one this version already finished (`done`). */
+    async function launchWith(row: 'none' | 'done') {
+      const mark = row === 'done' ? 'UPDATE ad_timestamps_cache SET checked_updated_at = updated_at;' : 'DELETE FROM ad_timestamps_cache;';
+      const t = await launchWithOldRow(mark);
+      return { t, app: await t.launch() };
+    }
+    type Puts = { ensureAdTimestampsForEpisode: AdTimesState['ensureAdTimestampsForEpisode'] };
+    const lookup = (app: { now: () => Puts }, hash?: string) =>
+      app.now().ensureAdTimestampsForEpisode(hash ? { ...input, audioHash: hash } : input);
+
+    it('round 1: a late redo answer never replaces a final for good, new to the device or saved before', async () => {
+      const fresh = await launchWith('none');
+      try {
+        fresh.t.answers.lookup = hit([LATE_AD]);
+        await lookup(fresh.app);
+        fresh.t.answers.lookup = hit([OLD_AD], { redo: 'available' });
+        await lookup(fresh.app, HASH);
+        assert.deepEqual(fresh.app.starts(), [2400]);
+        assert.deepEqual((await fresh.t.launch()).starts(), [2400]);
+      } finally {
+        fresh.t.end();
+      }
+      const done = await launchWith('done');
+      try {
+        done.t.answers.lookup = hit([LATE_AD], { redo: 'available' });
+        await lookup(done.app);
+        await done.app.now().askForAdTimes(ask);
+        assert.deepEqual(done.app.starts(), [100]);
+        assert.equal(done.t.requests(), 0, 'final for good: nothing to ask');
+      } finally {
+        done.t.end();
+      }
+    });
+
+    it('round 1: older times put just before an ad-free final do not come back from the disk', async () => {
+      const t = await launchWithOldRow('UPDATE ad_timestamps_cache SET duration_sec = NULL, duration_updated_at = NULL;');
+      try {
+        const app = await t.launch();
+        // Both answers land in one turn: the older one is put first.
+        const bodies = [hit([OLD_AD], { redo: 'pending' }), hit([])];
+        const answered = globalThis.fetch;
+        let land = () => {};
+        const landed = new Promise<void>((resolve) => (land = resolve));
+        globalThis.fetch = (async () => {
+          const { status, body } = bodies.shift()!;
+          await landed;
+          return { ok: true, status, headers: { get: () => null }, text: async () => JSON.stringify(body) };
+        }) as unknown as typeof fetch;
+        const both = [lookup(app, HASH), lookup(app, 'f'.repeat(64))];
+        await new Promise((resolve) => setImmediate(resolve));
+        land();
+        await Promise.all(both);
+        globalThis.fetch = answered;
+        assert.deepEqual(app.starts(), []);
+        assert.deepEqual((await t.launch()).starts(), []);
+      } finally {
+        t.end();
+      }
+    });
+
+    it('round 1: a malformed answer is an error, and the old times stay', async () => {
+      for (const adSegments of [undefined, null, 'broken']) {
+        const t = await launchWithOldRow();
+        try {
+          const app = await t.launch();
+          t.answers.lookup = { status: 200, body: { hit: true, matchType: 'episodeKey', adSegments } };
+          t.answers.request = { status: 200, body: { status: 'ready', adSegments } };
+          await lookup(app);
+          assert.deepEqual(app.starts(), [100]);
+          await app.now().askForAdTimes(ask);
+          assert.deepEqual(app.starts(), [100]);
+          assert.deepEqual((await t.launch()).starts(), [100]);
+        } finally {
+          t.end();
+        }
+      }
+    });
+
+    it('round 1: whole older times of a pending ask are saved on a new device, never over a saved row', async () => {
+      const pendingRedo = (ads: object[]): Answer => ({ status: 202, body: { status: 'pending', partial: true, adSegments: ads, durationSec: 3600, redo: 'pending' } });
+      const { t, app } = await launchWith('none');
+      try {
+        t.answers.request = pendingRedo([OLD_AD]);
+        await app.now().askForAdTimes(ask);
+        await new Promise((resolve) => setImmediate(resolve));
+        const next = await t.launch();
+        assert.deepEqual(next.starts(), [100]);
+        t.answers.request = pendingRedo([LATE_AD]);
+        await next.now().askForAdTimes(ask);
+        assert.equal(t.requests(), 2, 'still to be asked for');
+        assert.deepEqual(next.starts(), [100]);
+      } finally {
+        t.end();
+      }
+    });
+
+    it('round 1: a redo answer brings the length an old row lacks', async () => {
+      const t = await launchWithOldRow('UPDATE ad_timestamps_cache SET duration_sec = NULL, duration_updated_at = NULL;');
+      try {
+        const app = await t.launch();
+        t.answers.lookup = hit([OLD_AD], { redo: 'pending' });
+        await lookup(app);
+        assert.equal(app.now().adDurationSecByKey[sample.episodeKey], 3600);
+        const held = app.now().adSegmentsByKey;
+        await lookup(app, HASH);
+        assert.equal(app.now().adSegmentsByKey, held, 'the same times are not put again');
+      } finally {
+        t.end();
+      }
+    });
+
+    it('round 1: the answer to an ad-free final is no ads, not the times it cleared', async () => {
+      const t = await launchWithOldRow();
+      try {
+        const app = await t.launch();
+        t.answers.lookup = hit([]);
+        assert.deepEqual(await lookup(app), []);
+      } finally {
+        t.end();
+      }
+    });
+
+    it('round 2: older times without ads change nothing: a partial stays, and an episode without times is not renewing', async () => {
+      const { t, app } = await launchWith('none');
+      try {
+        t.answers.lookup = hit([PARTIAL_AD], { partial: true });
+        await lookup(app);
+        t.answers.lookup = hit([], { redo: 'pending' });
+        await lookup(app, HASH);
+        assert.deepEqual(app.starts(), [120]);
+      } finally {
+        t.end();
+      }
+      const none = await launchWith('none');
+      try {
+        none.t.answers.lookup = hit([], { redo: 'available' });
+        await lookup(none.app);
+        // Not renewing: a job's first minutes are used as for any new episode.
+        none.t.answers.lookup = hit([PARTIAL_AD], { partial: true });
+        await lookup(none.app, HASH);
+        assert.deepEqual(none.app.starts(), [120]);
+      } finally {
+        none.t.end();
+      }
+    });
+
+    it("round 2: older times without ads still say when to ask", async () => {
+      const { t, app } = await launchWith('none');
+      try {
+        t.answers.lookup = hit([], { redo: 'available', retryAfterSec: 3600 });
+        await lookup(app);
+        await app.now().askForAdTimes(ask);
+        assert.equal(t.requests(), 0);
+      } finally {
+        t.end();
+      }
+    });
+
+    it("does not ask before the server's time for a new search", async () => {
+      const t = await launchWithOldRow();
+      try {
+        const app = await t.launch();
+        t.answers.lookup = hit([OLD_AD], { redo: 'available', retryAfterSec: 3600 });
+        await app.now().ensureAdTimestampsForEpisode(input);
+        await app.now().askForAdTimes(ask);
+        assert.equal(t.requests(), 0);
+        assert.deepEqual(app.starts(), [100]);
+      } finally {
+        t.end();
+      }
+    });
+
+    it('is done when the server answers the same old times as final, by lookup or by request', async () => {
+      for (const by of ['lookup', 'request'] as const) {
+        const t = await launchWithOldRow();
+        try {
+          const app = await t.launch();
+          if (by === 'lookup') t.answers.lookup = hit([OLD_AD], { updatedAt: 5 });
+          else t.answers.request = ready([OLD_AD]);
+          await app.now().ensureAdTimestampsForEpisode(input);
+          await app.now().askForAdTimes(ask);
+          await (await t.launch()).now().askForAdTimes(ask);
+          assert.equal(t.requests(), by === 'lookup' ? 0 : 1);
+          assert.deepEqual(app.starts(), [100]);
+        } finally {
+          t.end();
+        }
+      }
+    });
+
+    it('clears the old skips, on the device and in its downloads too, when the final has no ads', async () => {
+      const OTHER_CUT = 'd'.repeat(64);
+      const ads = JSON.stringify([OLD_AD]);
+      const t = await launchWithOldRow(`
+        INSERT INTO dai_alignments (episode_key, content_hash, anchors_id, version, status, ad_segments_json, updated_at)
+        VALUES ('${sample.episodeKey}', '${HASH}', 'old', ${DAI_ALIGN_VERSION}, 'aligned', '${ads}', 5),
+          ('${sample.episodeKey}', '${OTHER_CUT}', 'old', ${DAI_ALIGN_VERSION}, 'divergent', '[]', 5),
+          ('${'9'.repeat(64)}', '${HASH}', 'old', ${DAI_ALIGN_VERSION}, 'aligned', '${ads}', 5);
+        INSERT INTO dai_track_alignments (episode_key, content_hash, track_sha256, timeline_digest, version, status, ad_segments_json, updated_at)
+        VALUES ('${sample.episodeKey}', '${HASH}', 'old', 'old', ${DAI_TRACK_ALIGN_VERSION}, 'aligned', '${ads}', 5);`);
+      type Aligned = { alignedAdSegmentsByFile: Record<string, unknown>; divergentFiles: Record<string, unknown> };
+      const aligned = (app: { now: () => unknown }) => {
+        const s = app.now() as Aligned;
+        return [Object.keys(s.alignedAdSegmentsByFile), Object.keys(s.divergentFiles)];
+      };
+      try {
+        const app = await t.launch();
+        const cleared = [[alignedFileKey('9'.repeat(64), HASH)], [alignedFileKey(sample.episodeKey, OTHER_CUT)]];
+        assert.equal(aligned(app)[0].length, 2);
+        t.answers.request = ready([]);
+        await app.now().askForAdTimes(ask);
+        assert.deepEqual(app.starts(), []);
+        assert.deepEqual(aligned(app), cleared);
+        await new Promise((resolve) => setImmediate(resolve));
+        const next = await t.launch();
+        assert.deepEqual(next.starts(), []);
+        assert.deepEqual(aligned(next), cleared);
+      } finally {
+        t.end();
+      }
+    });
+
+    it('keeps the old times after a refusal, and asks again in the next session only', async () => {
+      const t = await launchWithOldRow();
+      try {
+        t.answers.request = { status: 200, body: { status: 'unavailable', reason: 'capped', retryAfterSec: 1 } };
+        for (const session of [1, 2]) {
+          const app = await t.launch();
+          await app.now().askForAdTimes(ask);
+          await app.now().askForAdTimes(ask);
+          assert.equal(t.requests(), session);
+          assert.deepEqual(app.starts(), [100]);
+        }
+      } finally {
+        t.end();
+      }
+    });
+
+    it("does not ask for an exact match of the file, nor for a note's ad times", async () => {
+      const t = await launchWithOldRow(`INSERT INTO ad_timestamps_cache (cache_key, key_type, ad_segments_json, updated_at)
+        VALUES ('${HASH}', 'audioHash', '[]', 5);`);
+      try {
+        const app = await t.launch();
+        await app.now().ensureAdTimestampsForEpisode({ ...input, audioHash: HASH });
+        await app.now().askForAdTimes({ ...ask, hasLocalFile: true });
+        assert.equal(t.requests(), 0);
+        const note = { ...sample, adSegments: [{ ...OLD_AD, source: 'ai' as const }] };
+        app.store.setState({ notes: [note], notesByKey: { [sample.episodeKey]: note } });
+        await app.now().askForAdTimes(ask);
+        assert.equal(t.requests(), 0);
+      } finally {
+        t.end();
+      }
+    });
+  });
+
   it('asks with the public identity only, never for a private feed or with Smart Skip off', async () => {
     const h = createNotesRuntimeHarness();
     const server = serve(() => ({ status: 202, body: { status: 'pending', partial: false, retryAfterSec: 5 } }));
@@ -6364,7 +6743,7 @@ describe('free ad times for every download: the notes store (phase B)', () => {
       assert.deepEqual(adRequests(), [
         {
           url: 'https://spruceapp.fm/api/notes/ad-timestamps/request',
-          body: { episodeKey: sample.episodeKey, feedUrl: sample.feedUrl, guid: sample.episodeGuid },
+          body: { episodeKey: sample.episodeKey, feedUrl: sample.feedUrl, guid: sample.episodeGuid, acceptsRedo: true },
           auth: null,
         },
       ]);
@@ -6686,6 +7065,135 @@ describe('DAI alignment: the notes store (ADR-049)', () => {
       await relaunched().initializeNotes();
       assert.deepEqual(relaunched().alignedAdSegmentsByFile[alignedFileKey(sample.episodeKey, contentHash)]?.map((a) => [a.startSec, a.endSec]), aligned);
       assert.equal(t.decoder.calls.length, calls);
+    } finally {
+      t.done();
+    }
+  });
+
+  /** An aligned full-track row of older ad times for the downloaded file. */
+  const olderTrackRow = (contentHash: string) =>
+    `INSERT INTO dai_track_alignments (episode_key, content_hash, track_sha256, timeline_digest, version, status, ad_segments_json, updated_at)
+     VALUES ('${sample.episodeKey}', '${contentHash}', 'old', 'old', ${DAI_TRACK_ALIGN_VERSION}, 'aligned', '[{"startSec":500,"endSec":530}]', 5);`;
+
+  it('round 1: new anchors take over from an older full-track result once they are aligned, for good (ADR-061)', async () => {
+    const t = setUp(() => finalBody);
+    try {
+      const key = alignedFileKey(sample.episodeKey, sha256(t.filePath));
+      await t.state().initializeNotes();
+      t.h.runSql(olderTrackRow(sha256(t.filePath)));
+      const app = t.h.relaunch().notesService.usePineNotesStore;
+      const now = () => app.getState() as unknown as DaiState;
+      await now().initializeNotes();
+      assert.equal(now().alignedAdSegmentsByFile[key][0].startSec, 500);
+      await now().onEpisodeDownloaded({ ...input, localFilePath: t.fileUri });
+      assert.equal(now().alignedAdSegmentsByFile[key][0].startSec, 500, 'the old times until the new ones are there');
+      await until(() => now().alignedAdSegmentsByFile[key][0].startSec !== 500);
+      const taken = now().alignedAdSegmentsByFile[key].length;
+      const next = t.h.relaunch().notesService.usePineNotesStore;
+      await next.getState().initializeNotes();
+      const kept = (next.getState() as unknown as DaiState).alignedAdSegmentsByFile[key];
+      assert.equal(kept.length, taken);
+      assert.notEqual(kept[0].startSec, 500);
+    } finally {
+      t.done();
+    }
+  });
+
+  it('round 2: older times without ads are never aligned over what a download holds (ADR-061)', async () => {
+    const t = setUp(() => ({ ...finalBody, adSegments: [], redo: 'available' }));
+    try {
+      const contentHash = sha256(t.filePath);
+      const key = alignedFileKey(sample.episodeKey, contentHash);
+      await t.state().initializeNotes();
+      t.h.runSql(`INSERT INTO dai_alignments (episode_key, content_hash, anchors_id, version, status, ad_segments_json, updated_at)
+        VALUES ('${sample.episodeKey}', '${contentHash}', 'old', ${DAI_ALIGN_VERSION}, 'aligned', '[{"startSec":500,"endSec":530}]', 5);
+        INSERT INTO ad_timestamps_cache (cache_key, key_type, ad_segments_json, duration_sec, updated_at, duration_updated_at)
+        VALUES ('${sample.episodeKey}', 'episodeKey', '[{"startSec":100,"endSec":130}]', 1100, 5, 5);`);
+      const app = t.h.relaunch().notesService.usePineNotesStore;
+      await app.getState().initializeNotes();
+      const now = () => app.getState() as unknown as DaiState;
+      await now().onEpisodeDownloaded({ ...input, localFilePath: t.fileUri });
+      for (let i = 0; i < 300; i += 1) await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(now().alignedAdSegmentsByFile[key]?.[0]?.startSec, 500);
+      assert.equal(t.decoder.calls.length, 0);
+    } finally {
+      t.done();
+    }
+  });
+
+  it('round 2: an alignment row is read after the deletes asked for before it (ADR-061)', async () => {
+    const h = createNotesRuntimeHarness();
+    try {
+      await h.notesService.usePineNotesStore.getState().initializeNotes();
+      const contentHash = 'c'.repeat(64);
+      h.runSql(olderTrackRow(contentHash));
+      type Rows = {
+        deleteAlignedDaiRows(episodeKey: string): Promise<void>;
+        loadDaiTrackAlignment(episodeKey: string, contentHash: string): Promise<unknown>;
+      };
+      const rows = h.notesStorage.NotesStorage as unknown as Rows;
+      assert.ok(await rows.loadDaiTrackAlignment(sample.episodeKey, contentHash));
+      const cleared = rows.deleteAlignedDaiRows(sample.episodeKey);
+      assert.equal(await rows.loadDaiTrackAlignment(sample.episodeKey, contentHash), null);
+      await cleared;
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it('final check: an older full-track row the player does not hold goes too when new anchors are aligned (ADR-061)', async () => {
+    const t = setUp(() => finalBody);
+    try {
+      const key = alignedFileKey(sample.episodeKey, sha256(t.filePath));
+      await t.state().initializeNotes();
+      // On the disk only: its read at launch failed, or its run ended as the final came.
+      t.h.runSql(olderTrackRow(sha256(t.filePath)));
+      await t.state().onEpisodeDownloaded({ ...input, localFilePath: t.fileUri });
+      await until(() => Boolean(t.state().alignedAdSegmentsByFile[key]));
+      const app = t.h.relaunch().notesService.usePineNotesStore;
+      await app.getState().initializeNotes();
+      const kept = (app.getState() as unknown as DaiState).alignedAdSegmentsByFile[key];
+      assert.deepEqual(kept.map((a) => a.startSec), t.state().alignedAdSegmentsByFile[key].map((a) => a.startSec));
+    } finally {
+      t.done();
+    }
+  });
+
+  it('round 2: new anchors take over though the older full-track row is gone already (ADR-061)', async () => {
+    const t = setUp(() => finalBody);
+    try {
+      const key = alignedFileKey(sample.episodeKey, sha256(t.filePath));
+      await t.state().initializeNotes();
+      t.h.runSql(olderTrackRow(sha256(t.filePath)));
+      const next = t.h.relaunch();
+      const app = next.notesService.usePineNotesStore;
+      const now = () => app.getState() as unknown as DaiState;
+      await now().initializeNotes();
+      assert.equal(now().alignedAdSegmentsByFile[key][0].startSec, 500);
+      t.h.runSql('DELETE FROM dai_track_alignments;');
+      await now().onEpisodeDownloaded({ ...input, localFilePath: t.fileUri });
+      await until(() => now().alignedAdSegmentsByFile[key][0].startSec !== 500);
+    } finally {
+      t.done();
+    }
+  });
+
+  it('round 1: an ad-free final ends an alignment of the older times while it runs (ADR-061)', async () => {
+    let body: unknown = { ...finalBody, redo: 'pending' };
+    const t = setUp(() => body);
+    try {
+      const key = alignedFileKey(sample.episodeKey, sha256(t.filePath));
+      await t.state().initializeNotes();
+      await t.state().onEpisodeDownloaded({ ...input, localFilePath: t.fileUri });
+      await until(() => t.decoder.calls.length > 0);
+      body = { hit: true, matchType: 'episodeKey', durationSec: server.durationSec, adSegments: [] };
+      await t.state().ensureAdTimestampsForEpisode(input);
+      for (let i = 0; i < 300; i += 1) await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(t.state().alignedAdSegmentsByFile[key], undefined);
+      // Nor does a later play of the file bring them back.
+      await t.state().ensureAdTimestampsForEpisode({ ...input, localFilePath: t.fileUri });
+      for (let i = 0; i < 300; i += 1) await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(t.state().alignedAdSegmentsByFile[key], undefined);
     } finally {
       t.done();
     }

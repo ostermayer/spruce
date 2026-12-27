@@ -2,7 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 
-import { selectCachedAdTimestamps, upsertAdTimestampsRow } from '../notes/adTimestampRows';
+import { deleteEpisodeAdTimestampsRow, selectCachedAdTimestamps, upsertAdTimestampsRow } from '../notes/adTimestampRows';
 import { EpisodeNote } from '../notes/notesModel';
 import {
   deletePersonalNoteRow,
@@ -134,7 +134,7 @@ describe('Notes database: schema and migrations', () => {
     const db = nodeNotesDatabase(raw);
     await migrateNotesDatabase(db);
     assert.equal(await notesSchemaVersion(db), NOTES_SCHEMA_VERSION);
-    assert.equal(NOTES_SCHEMA_VERSION, 13);
+    assert.equal(NOTES_SCHEMA_VERSION, 14);
     assert.ok(columnsOf(raw).includes('private_source_hash'));
     const adCols = (raw.prepare('PRAGMA table_info(ad_timestamps_cache)').all() as { name: string }[]).map((c) => c.name);
     assert.ok(adCols.includes('duration_sec'));
@@ -556,6 +556,23 @@ function legacyAdTimesWrite(raw: DatabaseSync, key: string, segmentsJson: string
     .run(key, segmentsJson, updatedAt);
 }
 
+/** A database as 1.0.6 left it: schema 13, whose ad-times rows carry no mark. */
+async function schema13Database(): Promise<DatabaseSync> {
+  const raw = new DatabaseSync(':memory:');
+  await migrateNotesDatabase(nodeNotesDatabase(raw));
+  raw.exec('ALTER TABLE ad_timestamps_cache DROP COLUMN checked_updated_at; PRAGMA user_version = 13;');
+  return raw;
+}
+
+const episodeRow = (key: string, updatedAt: number) => ({
+  key,
+  type: 'episodeKey' as const,
+  adSegments: [{ startSec: 120, endSec: 165, confidence: 0.95, source: 'ai' as const }],
+  possibleAdSegments: [],
+  durationSec: 3600,
+  updatedAt,
+});
+
 const LATER_CUT_ADS = '[{"startSec":300,"endSec":345,"confidence":0.95}]';
 
 describe('1.0.3 review: ad times keep the length of their own cut (Astra F12, F13)', () => {
@@ -620,6 +637,51 @@ describe('1.0.3 review: ad times keep the length of their own cut (Astra F12, F1
     const cached = await selectCachedAdTimestamps(db);
     assert.equal(cached.byEpisodeKey[KEY(5)]?.[0].startSec, 300);
     assert.equal(cached.durationSecByEpisodeKey[KEY(5)], undefined);
+  });
+
+  it('ad times saved before schema 14 are to be asked for once more; rows written since are not (ADR-061)', async () => {
+    const raw = await schema13Database();
+    legacyAdTimesWrite(raw, KEY(5), LATER_CUT_ADS, 1_700_000_000_000);
+    const db = nodeNotesDatabase(raw);
+    await migrateNotesDatabase(db);
+    const old = await selectCachedAdTimestamps(db);
+    assert.equal(old.byEpisodeKey[KEY(5)]?.[0].startSec, 300, 'the old times stay in use');
+    assert.deepEqual(old.renewEpisodeKeys, [KEY(5)]);
+
+    await upsertAdTimestampsRow(db, episodeRow(KEY(5), 1_700_000_100_000));
+    await upsertAdTimestampsRow(db, episodeRow(KEY(6), 1_700_000_100_000));
+    assert.deepEqual((await selectCachedAdTimestamps(db)).renewEpisodeKeys, []);
+    // Running the step again (a launch stopped before its version was written) asks for nothing twice.
+    raw.exec('PRAGMA user_version = 13;');
+    await migrateNotesDatabase(db);
+    assert.deepEqual((await selectCachedAdTimestamps(db)).renewEpisodeKeys, []);
+  });
+
+  it('a downgrade and an upgrade keep what is done, and ask again only for what 1.0.6 wrote (ADR-061)', async () => {
+    const raw = new DatabaseSync(':memory:');
+    const db = nodeNotesDatabase(raw);
+    await migrateNotesDatabase(db);
+    for (const n of [5, 6]) await upsertAdTimestampsRow(db, episodeRow(KEY(n), 1_700_000_000_000));
+    // 1.0.6 on the newer schema: it rewrites one row and adds one, without seeing the mark.
+    legacyAdTimesWrite(raw, KEY(6), LATER_CUT_ADS, 1_700_000_500_000);
+    legacyAdTimesWrite(raw, KEY(7), LATER_CUT_ADS, 1_700_000_500_000);
+    await migrateNotesDatabase(db);
+    assert.deepEqual((await selectCachedAdTimestamps(db)).renewEpisodeKeys.sort(), [KEY(6), KEY(7)].sort());
+  });
+
+  it('never asks again for an exact audio-file match, and removes only the named episode (ADR-061)', async () => {
+    const raw = await schema13Database();
+    const hash = 'a'.repeat(64);
+    legacyAdTimesWrite(raw, hash, LATER_CUT_ADS, 1);
+    raw.exec("UPDATE ad_timestamps_cache SET key_type = 'audioHash'");
+    legacyAdTimesWrite(raw, KEY(5), LATER_CUT_ADS, 1);
+    legacyAdTimesWrite(raw, KEY(6), LATER_CUT_ADS, 1);
+    const db = nodeNotesDatabase(raw);
+    await migrateNotesDatabase(db);
+    await deleteEpisodeAdTimestampsRow(db, KEY(5));
+    const cached = await selectCachedAdTimestamps(db);
+    assert.deepEqual(cached.renewEpisodeKeys, [KEY(6)]);
+    assert.equal(cached.byAudioHash[hash]?.length, 1);
   });
 
   it("a note's measured length is dropped when 1.0.2 rewrites the note (F12)", async () => {
@@ -687,7 +749,7 @@ describe('1.0.3 review: ad times keep the length of their own cut (Astra F12, F1
     // Fresh database
     const fresh = new DatabaseSync(':memory:');
     await migrateNotesDatabase(nodeNotesDatabase(fresh));
-    assert.equal(await notesSchemaVersion(nodeNotesDatabase(fresh)), 13);
+    assert.equal(await notesSchemaVersion(nodeNotesDatabase(fresh)), NOTES_SCHEMA_VERSION);
     checkIndexesAndPlans(fresh);
 
     // Upgrade from v12 with old 2-column idx_episode_notes_listened and no episode_id index
@@ -702,7 +764,7 @@ describe('1.0.3 review: ad times keep the length of their own cut (Astra F12, F1
       PRAGMA user_version = 12;
     `);
     await migrateNotesDatabase(db);
-    assert.equal(await notesSchemaVersion(db), 13);
+    assert.equal(await notesSchemaVersion(db), NOTES_SCHEMA_VERSION);
     checkIndexesAndPlans(upgraded);
     assert.equal((await selectNote(db, KEY(9)))?.id, KEY(9));
   });
