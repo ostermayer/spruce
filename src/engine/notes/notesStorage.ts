@@ -67,6 +67,7 @@ import {
   DaiAlignmentRecord,
   DaiTrackAlignmentRecord,
   deleteAlignedDaiRows,
+  deleteOtherTrackRow,
   selectAllSettledDaiRows,
   selectDaiAlignmentRow,
   selectDaiTrackAlignmentRow,
@@ -1299,6 +1300,10 @@ export const NotesStorage = {
 
   async deleteAlignedDaiRows(episodeKey: string): Promise<void> {
     await runSerialized(async () => deleteAlignedDaiRows(await getNotesDb(), episodeKey));
+  },
+
+  async deleteOtherTrackRow(file: { episodeKey: string; contentHash: string }, timelineDigest: string): Promise<boolean> {
+    return runSerialized(async () => deleteOtherTrackRow(await getNotesDb(), file, timelineDigest));
   },
 
   /** The DAI alignment of one downloaded file of an episode (ADR-049), or null. */

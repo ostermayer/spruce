@@ -8,7 +8,18 @@
 import { AppState } from 'react-native';
 import { nextEpisodeIdToPlay, usePineStore } from '../../store/usePineStore';
 import { findEpisodeById } from '../library/lookupIndex';
-import { AdTimesMaps, AdTimesUpdate, hasAds, holdsEpisodeAdTimes, holdsFinalAdTimes, planAdTimesUpdate, withAdTimes } from './adTimesMaps';
+import {
+  AdTimesMaps,
+  AdTimesUpdate,
+  hasAds,
+  HeldAdTimes,
+  holdsEpisodeAdTimes,
+  holdsFinalAdTimes,
+  keepsHeldTimes,
+  planAdTimesUpdate,
+  sameHeldTimes,
+  withAdTimes,
+} from './adTimesMaps';
 import { planAdTimesAsk } from './adTimesAsk';
 import { anyAdPollAudience } from './adTimesPolling';
 import { AdTimesEpisode, AdTimesService, createAdTimesService } from './adTimesService';
@@ -87,7 +98,7 @@ async function saveFinal(u: AdTimesUpdate, updatedAt?: number): Promise<void> {
 }
 
 /** What the alignment of downloads needs to know of an episode's ad times. */
-export type AdTimesAlignment = Pick<DaiAlignStore, 'onEpisodeFinal' | 'forgetAligned'>;
+export type AdTimesAlignment = Pick<DaiAlignStore, 'onEpisodeFinal' | 'forgetEditions' | 'forgetAligned'>;
 
 export function createAdTimesStore(
   get: () => AdTimesStoreState,
@@ -95,13 +106,14 @@ export function createAdTimesStore(
   resolve: ResolveAdTimesEpisode,
   alignment?: AdTimesAlignment
 ): AdTimesStore {
-  const partialKeys = new Set<string>();
-  /** Episodes with a final this session, an ad-free one too (it keeps nothing in the maps). */
-  const finalKeys = new Set<string>();
-  /** Episodes with older ad times (an older version's, or a `redo` answer's), until a final for good. */
-  const renewKeys = new Set<string>();
-  /** Episodes whose renewal ended this session: a slow answer never puts older times back. */
-  const renewedKeys = new Set<string>();
+  /** What each episode holds, once this session put or loaded it; else the maps tell (`heldOf`). */
+  const heldByKey = new Map<string, HeldAdTimes>();
+  /** The anchors and track of older times given to the alignment: each poll brings them again. */
+  const olderEditions = new Map<string, string>();
+
+  /** An entry this session did not put was saved by an earlier one, as final for good. */
+  const heldOf = (episodeKey: string): HeldAdTimes =>
+    heldByKey.get(episodeKey) ?? (holdsEpisodeAdTimes(get(), episodeKey) ? 'final' : 'none');
 
   /** An exact final fits one file: the episode's own ad times and state stay for a stream. */
   const putExact = async (u: AdTimesUpdate, updatedAt?: number): Promise<NoteAdSegment[]> => {
@@ -111,49 +123,51 @@ export function createAdTimesStore(
     return u.adSegments;
   };
 
-  /** Keeps what the episode now holds; whether a partial or older times gave way to a final. */
-  const noteHeld = (u: AdTimesUpdate): boolean => {
-    if (u.partial) {
-      const heldPartial = partialKeys.has(u.episodeKey);
-      partialKeys.add(u.episodeKey);
-      return heldPartial;
-    }
-    const heldPartial = partialKeys.delete(u.episodeKey);
-    if (u.redo) {
-      renewKeys.add(u.episodeKey);
-      return heldPartial;
-    }
-    finalKeys.add(u.episodeKey);
-    return renewKeys.has(u.episodeKey) || heldPartial;
+  /** Older times' anchors and track, once: they align a download while a search may run. */
+  const alignOlder = (u: AdTimesUpdate) => {
+    const edition = `${u.daiAnchors?.id ?? ''}|${u.daiTrack?.sha256 ?? ''}|${u.daiTrack?.timelineDigest ?? ''}`;
+    if (olderEditions.get(u.episodeKey) === edition) return;
+    olderEditions.set(u.episodeKey, edition);
+    alignment?.onEpisodeFinal(u);
   };
 
-  /** A final for good ends the renewal, and older times with it when it has no ads. */
-  const finishRenewal = async (u: AdTimesUpdate): Promise<void> => {
-    if (u.redo || !renewKeys.delete(u.episodeKey)) return;
-    renewedKeys.add(u.episodeKey);
-    if (hasAds(u)) return;
-    alignment?.forgetAligned(u.episodeKey);
-    await NotesStorage.deleteEpisodeAdSegments(u.episodeKey).catch(() => {});
+  /** A final for good: older times' alignment work ends; with no ads, what it found goes too. */
+  const alignFinal = (u: AdTimesUpdate, clearsOlder: boolean) => {
+    if (clearsOlder) alignment?.forgetAligned(u.episodeKey);
+    else if (olderEditions.has(u.episodeKey)) alignment?.forgetEditions(u.episodeKey);
+    olderEditions.delete(u.episodeKey);
+    // An ad-free final too: a listener's own cut may still carry inserted ads.
+    alignment?.onEpisodeFinal(u);
   };
 
+  /** The episode's own times stay; the answer's anchors are used when they fit those times. */
+  const keepHeld = (u: AdTimesUpdate, held: HeldAdTimes): NoteAdSegment[] => {
+    const maySupersede = heldByKey.get(u.episodeKey) === 'final';
+    if (held === 'renewing' || (!maySupersede && sameHeldTimes(get(), u))) alignOlder(u);
+    return get().adSegmentsByKey[u.episodeKey] ?? [];
+  };
+
+  /**
+   * Maps, alignment and the write to disk all start here with no await between, so two answers
+   * for one episode never mix: the later call wins everywhere.
+   */
   const put = async (update: AdTimesUpdate, updatedAt?: number): Promise<NoteAdSegment[]> => {
     const u = normalized(update);
     if (!u.partial && isValidAudioHash(u.audioHash)) return putExact(u, updatedAt);
-    if (!u.episodeKey || (u.redo && renewedKeys.has(u.episodeKey))) return [];
-    const holdsFinalEntry =
-      finalKeys.has(u.episodeKey) || (!partialKeys.has(u.episodeKey) && holdsEpisodeAdTimes(get(), u.episodeKey));
-    const plan = planAdTimesUpdate(u, holdsFinalEntry);
+    if (!u.episodeKey) return [];
+    const held = heldOf(u.episodeKey);
+    if (keepsHeldTimes(get(), u, held)) return keepHeld(u, held);
+    const plan = planAdTimesUpdate(u, held === 'final' || held === 'renewing');
     if (!plan.apply) return [];
-    // Computed and set with no await between: nothing else can change the maps meanwhile.
-    const patch = withAdTimes(get(), u, noteHeld(u));
+    const endsRenewal = held === 'renewing' && !u.redo;
+    const patch = withAdTimes(get(), u, held === 'partial' || endsRenewal);
     if (patch) set(patch);
-    // An ad-free final too: a listener's own cut may still carry inserted ads.
-    if (!u.partial) {
-      const renewed = finishRenewal(u);
-      alignment?.onEpisodeFinal(u);
-      await renewed;
-    }
-    if (plan.persist) await saveFinal(u, updatedAt);
+    heldByKey.set(u.episodeKey, u.partial ? 'partial' : u.redo ? 'renewing' : 'final');
+    const clearsOlder = endsRenewal && !hasAds(u);
+    if (u.redo) alignOlder(u);
+    else if (!u.partial) alignFinal(u, clearsOlder);
+    if (clearsOlder) await NotesStorage.deleteEpisodeAdSegments(u.episodeKey).catch(() => {});
+    else if (plan.persist) await saveFinal(u, updatedAt);
     return patch ? u.adSegments : [];
   };
 
@@ -161,12 +175,9 @@ export function createAdTimesStore(
     const s = get();
     const note = s.notesByKey[episodeKey];
     return holdsFinalAdTimes(s, {
-      episodeKey,
+      held: heldOf(episodeKey),
       audioHash: s.episodeAudioHashByKey[episodeKey],
       hasLocalFile: Boolean(episode.hasLocalFile),
-      heldPartial: partialKeys.has(episodeKey),
-      renewing: renewKeys.has(episodeKey),
-      finalSeen: finalKeys.has(episodeKey),
       noteHasAdTimes: Boolean(note?.adSegments?.length || note?.possibleAdSegments?.length),
     });
   };
@@ -188,14 +199,14 @@ export function createAdTimesStore(
     }),
     resolve,
     holdsFinal,
-    isRenewal: (episodeKey) => renewKeys.has(episodeKey),
+    isRenewal: (episodeKey) => heldOf(episodeKey) === 'renewing',
     apply: (update) => {
       void put(update);
     },
     isAudience: (episodeIds) => isAudienceNow(episodeIds, resolve),
   });
 
-  const renew = (episodeKeys: readonly string[]) => episodeKeys.forEach((key) => renewKeys.add(key));
+  const renew = (episodeKeys: readonly string[]) => episodeKeys.forEach((key) => heldByKey.set(key, 'renewing'));
 
-  return { service, put, renew, holdsPartial: (episodeKey) => partialKeys.has(episodeKey) };
+  return { service, put, renew, holdsPartial: (episodeKey) => heldOf(episodeKey) === 'partial' };
 }

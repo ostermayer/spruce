@@ -41,7 +41,7 @@ export interface AdTimesUpdate {
   daiAnchors?: DaiAnchors;
   /** The server cut's full-track descriptor, with an episode's final only (ADR-051). */
   daiTrack?: DaiTrackDescriptor;
-  /** Un-merged server ad spans carried with `daiTrack` for exact `timelineDigest` and alignment. */
+  /** Un-merged server ad spans carried with `daiTrack` or `daiAnchors` for exact `timelineDigest` and alignment. */
   rawServerAdSegments?: NoteAdSegment[];
   rawServerPossibleAdSegments?: NoteAdSegment[];
   /** Tier B confirmed-ad library descriptor, with an episode's final only (ADR-051). */
@@ -59,6 +59,12 @@ const has = (map: object, key: string): boolean => Object.prototype.hasOwnProper
 export const hasAds = (u: Pick<AdTimesUpdate, 'adSegments' | 'possibleAdSegments'>): boolean =>
   u.adSegments.length > 0 || u.possibleAdSegments.length > 0;
 
+/**
+ * What an episode holds of its own: the first minutes (`partial`), whole older times to be asked
+ * for once more (`renewing`, ADR-061), or a final for good, an ad-free one too.
+ */
+export type HeldAdTimes = 'none' | 'partial' | 'renewing' | 'final';
+
 /** Whether the episode's own (episode-key) entry is in the maps, final or partial. */
 export function holdsEpisodeAdTimes(maps: AdTimesMaps, episodeKey: string): boolean {
   return has(maps.adSegmentsByKey, episodeKey) || has(maps.possibleAdSegmentsByKey, episodeKey);
@@ -66,28 +72,36 @@ export function holdsEpisodeAdTimes(maps: AdTimesMaps, episodeKey: string): bool
 
 /**
  * Whether final ad times for the episode are already on the device, so there is nothing to
- * ask for: its own final entry (unless an older version saved it: it is asked for once more), a
- * final seen this session (an ad-free one keeps nothing in the maps), an exact match for its
- * downloaded file while it has that file (a stream of the episode cannot use it), or a note's
- * ad times.
+ * ask for: its own final for good, an exact match for its downloaded file while it has that file
+ * (a stream of the episode cannot use it), or a note's ad times.
  */
 export function holdsFinalAdTimes(
   maps: AdTimesMaps,
-  q: {
-    episodeKey: string;
-    audioHash?: string;
-    hasLocalFile: boolean;
-    heldPartial: boolean;
-    /** The entry came from an older version (`renewEpisodeKeys`). */
-    renewing: boolean;
-    finalSeen: boolean;
-    noteHasAdTimes: boolean;
-  }
+  q: { held: HeldAdTimes; audioHash?: string; hasLocalFile: boolean; noteHasAdTimes: boolean }
 ): boolean {
-  if (q.finalSeen) return true;
-  if (!q.heldPartial && !q.renewing && holdsEpisodeAdTimes(maps, q.episodeKey)) return true;
+  if (q.held === 'final') return true;
   if (q.hasLocalFile && q.audioHash && has(maps.exactAdSegmentsByAudioHash, q.audioHash)) return true;
   return q.noteHasAdTimes;
+}
+
+/**
+ * Whether a `redo` answer's older times leave the episode's own as they are: a final for good
+ * always wins, and times being renewed change only for the length theirs lack.
+ */
+export function keepsHeldTimes(maps: AdTimesMaps, u: AdTimesUpdate, held: HeldAdTimes): boolean {
+  if (!u.redo || held === 'none' || held === 'partial') return false;
+  if (held === 'final' || !hasAds(u)) return true;
+  const bringsLength = positiveOrUndefined(u.durationSec) !== undefined && !has(maps.adDurationSecByKey, u.episodeKey);
+  return holdsEpisodeAdTimes(maps, u.episodeKey) && !bringsLength;
+}
+
+/** Whether an update's times are the ones the episode holds: its anchors then fit them. */
+export function sameHeldTimes(maps: AdTimesMaps, u: AdTimesUpdate): boolean {
+  const spans = (segments: NoteAdSegment[] = []) => segments.map((s) => `${s.startSec}-${s.endSec}`).join();
+  return (
+    spans(maps.adSegmentsByKey[u.episodeKey]) === spans(u.adSegments) &&
+    spans(maps.possibleAdSegmentsByKey[u.episodeKey]) === spans(u.possibleAdSegments)
+  );
 }
 
 /**
@@ -171,8 +185,10 @@ export function lookupUpdate(
     ...(episodeFinal && result.redo ? { redo: result.redo } : {}),
     ...(episodeFinal && result.daiAnchors ? { daiAnchors: result.daiAnchors } : {}),
     ...(episodeFinal && result.daiTrack
+      ? { daiTrack: result.daiTrack }
+      : {}),
+    ...(episodeFinal && (result.daiTrack || result.daiAnchors)
       ? {
-          daiTrack: result.daiTrack,
           ...(result.rawServerAdSegments !== undefined
             ? { rawServerAdSegments: result.rawServerAdSegments }
             : {}),
@@ -185,7 +201,7 @@ export function lookupUpdate(
   };
 }
 
-/** A request answer as an update: ready is final, pending carries the first minutes' ads. */
+/** A request answer as an update: ready is final, pending carries the first minutes' ads, or whole older times. */
 export function requestUpdate(episodeKey: string, answer: AdTimesRequestAnswer): AdTimesUpdate | null {
   if (answer.status === 'unavailable') return null;
   return {
@@ -193,8 +209,8 @@ export function requestUpdate(episodeKey: string, answer: AdTimesRequestAnswer):
     adSegments: answer.adSegments,
     possibleAdSegments: answer.possibleAdSegments,
     ...(answer.durationSec !== undefined ? { durationSec: answer.durationSec } : {}),
-    partial: answer.status === 'pending',
-    ...(answer.status === 'ready' && answer.redo ? { redo: answer.redo } : {}),
+    partial: answer.status === 'pending' && !answer.redo,
+    ...(answer.redo ? { redo: answer.redo } : {}),
   };
 }
 

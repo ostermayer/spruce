@@ -1823,8 +1823,6 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       return { hit: true, adSegments: await adTimes.put(update, res.updatedAt) };
     }
     if (reading.job === 'unavailable') adTimes.service.hold(ctx.episodeKey, reading.reason ?? 'unknown', reading.retryAfterSec);
-    // Older times, in use meanwhile: the next ask waits for the server's time, if it gave one.
-    if (reading.job === 'redoable' && reading.retryAfterSec) adTimes.service.hold(ctx.episodeKey, 'unknown', reading.retryAfterSec);
     // A partial no job stands behind: its ads now, and no miss, so the next lookup sees more.
     if (update?.partial) return { hit: false, adSegments: await adTimes.put(update) };
     // The episode's times (or none) are a miss for this exact file, kept for 15 minutes.
@@ -1832,6 +1830,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     if (!update) return { hit: false, adSegments: [] };
     // An ad-free final keeps nothing, yet it is final: no ask follows.
     const adSegments = await adTimes.put(update, res.updatedAt);
+    if (reading.job === 'redoable') adTimes.service.rest(ctx.episodeKey, reading.retryAfterSec);
     return { hit: update.adSegments.length > 0 || update.possibleAdSegments.length > 0, adSegments };
   };
 
@@ -2845,19 +2844,20 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
         return state.exactAdSegmentsByAudioHash[resolvedAudioHash];
       }
 
-      const localFallback =
-        state.adSegmentsByKey[episodeKey] ??
-        state.notesByKey[episodeKey]?.adSegments ??
+      // Read at each return: the lookup may clear what was there before it.
+      const localFallback = () =>
+        get().adSegmentsByKey[episodeKey] ??
+        get().notesByKey[episodeKey]?.adSegments ??
         [];
 
       // Respect privacy: never query public ad-timestamps DB for private/authenticated/local feeds
       if (isPrivate) {
-        return localFallback;
+        return localFallback();
       }
 
       const attemptKey = `${episodeKey}|${resolvedAudioHash ?? ''}`;
       if (adLookupInFlight.has(attemptKey) || hasFreshAdLookupMiss(attemptKey)) {
-        return localFallback;
+        return localFallback();
       }
       adLookupInFlight.add(attemptKey);
 
@@ -2883,7 +2883,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
         adLookupInFlight.delete(attemptKey);
       }
 
-      return localFallback;
+      return localFallback();
     },
 
     async askForAdTimes(input) {

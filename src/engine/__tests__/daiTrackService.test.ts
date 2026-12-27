@@ -1055,6 +1055,41 @@ describe('DAI full-track: daiTrackService worker', () => {
     assert.equal(h.applied[0].trackSha256, encoded2.descriptor.sha256, 'only newer edition 2 is applied');
   });
 
+  it('ADR-061 round 1: a forgotten edition is neither applied nor saved: mid-run, as its kept row is read, or later', async () => {
+    const stored = new Map<string, DaiTrackAlignmentRecord>();
+    const first = makeTrackHarness(listenerCut, stored);
+    const service = createDaiTrackService(first.deps);
+    const decode = first.deps.decode;
+    first.deps.decode = async (...args) => {
+      service.forget(EP_KEY);
+      return decode(...args);
+    };
+    service.noteFile(FILE);
+    service.noteEdition(makeEdition());
+    await service.idle();
+    service.noteFile(FILE);
+    await service.idle();
+    assert.deepEqual([first.applied, first.saved], [[], []]);
+
+    first.deps.decode = decode;
+    service.noteEdition(makeEdition());
+    await service.idle();
+    assert.equal(first.applied.length, 1, 'the same edition noted again runs');
+
+    const second = makeTrackHarness(listenerCut, stored);
+    const load = second.deps.load;
+    const again = createDaiTrackService(second.deps);
+    second.deps.load = async (...args) => {
+      const row = await load(...args);
+      again.forget(EP_KEY);
+      return row;
+    };
+    again.noteFile(FILE);
+    again.noteEdition(makeEdition());
+    await again.idle();
+    assert.deepEqual(second.applied, []);
+  });
+
   it('Round 2 Astra F18: failed Tier A re-run over a preserved disabled Tier B disk row keeps disk row AND falls back to v1', async () => {
     const stored = new Map<string, DaiTrackAlignmentRecord>();
     const prevTierB: DaiTrackAlignmentRecord = {

@@ -69,6 +69,11 @@ export interface AdTimesService {
   /** A lookup elsewhere said no job will run now: no ask until the reason's time. */
   hold(episodeKey: string, reason: AdTimesUnavailableReason, retryAfterSec?: number): void;
   /**
+   * A lookup elsewhere brought older times no search runs for: polls stop, and the next ask waits
+   * for the server's time, if it gave one (ADR-061).
+   */
+  rest(episodeKey: string, retryAfterSec?: number): void;
+  /**
    * The episode final's anchors for a download a sampled-hash exact match answered: one lookup a
    * session, so the download is aligned all the same (final check, Carbon F2).
    */
@@ -159,8 +164,7 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
 
   /** A poll's answer: its ads at once, then what the job's status means for the next ask. */
   const takeReading = (episodeKey: string, reading: LookupReading) => {
-    // Older times already in the store come with every poll of their redo: nothing new to put.
-    if (reading.update && !(reading.update.redo && deps.isRenewal(episodeKey))) deps.apply(reading.update);
+    if (reading.update) deps.apply(reading.update);
     noteWait(episodeKey, reading.retryAfterSec);
     if (reading.job === 'final') setRecord(episodeKey, { kind: 'ready' });
     if (reading.job === 'unavailable') holdRecord(episodeKey, reading.reason ?? 'unknown', reading.retryAfterSec);
@@ -218,17 +222,16 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
     setRecord(episodeKey, recordForAdTimesAnswer(answer, deps.now()));
     rechecked.delete(episodeKey);
     const update = requestUpdate(episodeKey, answer);
-    if (update) deps.apply(update);
+    // A pending ask's older times never replace older times on the device: a poll brings them whole.
+    const keepsOlder = answer.status === 'pending' && update?.redo && deps.isRenewal(episodeKey);
+    if (update && !keepsOlder) deps.apply(update);
     if (answer.status === 'pending') {
       noteWait(episodeKey, answer.retryAfterSec);
       pollPending(episodeKey, episodeId);
     }
     // A final that came between the lookup and this ask has anchors the ask's answer leaves out:
     // one lookup brings them, for a download's alignment (review round 2, Astra F14).
-    // Anchors fetched before may be those of the older times it replaces.
-    if (answer.status !== 'ready') return;
-    if (!answer.redo) anchorsFetched.delete(episodeKey);
-    fetchAnchorsOnce(episodeKey);
+    if (answer.status === 'ready') fetchAnchorsOnce(episodeKey);
   };
 
   /** The episode final's anchors / full-track descriptor, from one lookup; nothing else is taken. */
@@ -239,7 +242,8 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
       if (reading.update.daiAnchors || reading.update.daiTrack) {
         deps.apply(reading.update);
       }
-      return 'final';
+      // Older times' anchors settle nothing: the final that replaces them has its own.
+      return reading.update.redo ? 'not_final' : 'final';
     } catch {
       // The download keeps the 1.0.3 rule until its next lookup.
       return 'error';
@@ -356,6 +360,14 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
     },
 
     hold: holdRecord,
+
+    rest(episodeKey, retryAfterSec) {
+      // A final for good may have come meanwhile.
+      if (!deps.isRenewal(episodeKey)) return;
+      pollers.stop(episodeKey);
+      noteWait(episodeKey, retryAfterSec);
+      setRecord(episodeKey, heldForRedo(deps.now(), retryAfterSec));
+    },
 
     isPending: (episodeKey) => {
       const record = records.get(episodeKey);

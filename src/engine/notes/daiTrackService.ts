@@ -136,6 +136,8 @@ export interface DaiTrackServiceDeps {
 export interface DaiTrackService {
   noteFile(file: DaiLocalFile): void;
   noteEdition(edition: DaiTrackEdition): void;
+  /** Drops the episode's edition and what it settled; a run for it keeps nothing. Its file stays known. */
+  forget(episodeKey: string): void;
   idle(): Promise<void>;
 }
 
@@ -295,6 +297,13 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
     return edition.adLibrary.sha256;
   };
 
+  /** No newer final replaced the edition, and it was not forgotten. */
+  const isCurrentEdition = (edition: DaiTrackEdition): boolean => {
+    const latest = editions.get(edition.episodeKey);
+    if (!latest) return false;
+    return editionIdentity(latest, expectedAdLibShaFor(latest)) === editionIdentity(edition, expectedAdLibShaFor(edition));
+  };
+
   const exclusive = <T>(fn: () => Promise<T>): Promise<T> =>
     deps.runExclusive ? deps.runExclusive(fn) : fn();
 
@@ -340,6 +349,7 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
       deps.onFallbackToV1?.(episodeKey);
       return;
     }
+    if (!isCurrentEdition(edition)) return;
     if (stored && isTrackSettled(stored, edition, expectedAdLibSha)) {
       activeIdentityByFile.set(fileKey, targetIdentity);
       if (stored.status !== 'failed') deps.apply(stored);
@@ -362,7 +372,8 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
       return;
     }
 
-    const mayGoOn = () => deps.mayRun() && deps.isStillLocal(file) && deps.isEligible(file);
+    const mayGoOn = () =>
+      deps.mayRun() && deps.isStillLocal(file) && deps.isEligible(file) && isCurrentEdition(edition);
     if (!mayGoOn()) return;
 
     // Verify the lookup descriptor's timelineDigest matches the edition's actual server timeline.
@@ -558,15 +569,7 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
     // an older in-flight job can never overwrite or activate a stale edition (Round 2, Astra F9).
     const isRunStillCurrent = (): boolean => {
       if (!deps.isStillLocal(file)) return false;
-      const latestFile = files.get(episodeKey);
-      const latestEdition = editions.get(episodeKey);
-      if (!latestFile || latestFile.contentHash !== file.contentHash) return false;
-      if (latestEdition) {
-        const latestExpectedId = editionIdentity(latestEdition, expectedAdLibShaFor(latestEdition));
-        const runExpectedId = editionIdentity(edition, expectedAdLibShaFor(edition));
-        if (latestExpectedId !== runExpectedId) return false;
-      }
-      return true;
+      return files.get(episodeKey)?.contentHash === file.contentHash && isCurrentEdition(edition);
     };
 
     if (!isRunStillCurrent()) return;
@@ -697,6 +700,12 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
     noteEdition(edition) {
       remember(editions, edition.episodeKey, edition);
       consider(edition.episodeKey);
+    },
+    forget(episodeKey) {
+      editions.delete(episodeKey);
+      for (const fileKey of [...activeIdentityByFile.keys()]) {
+        if (fileKey.startsWith(`${episodeKey}|`)) activeIdentityByFile.delete(fileKey);
+      }
     },
     idle: async () => {
       let seen: Promise<void> | null = null;

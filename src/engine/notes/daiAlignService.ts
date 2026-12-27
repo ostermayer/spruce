@@ -30,6 +30,8 @@ export interface DaiEdition {
   serverAds: DaiServerAds;
   /** The length the server measured on its cut (its blocks' clock). */
   serverDurationSec?: number;
+  /** Names the ad times and length (`canonicalTimelineDigest`), when measured. */
+  timelineDigest?: string;
 }
 
 export interface DaiAlignServiceDeps {
@@ -58,6 +60,8 @@ export interface DaiAlignServiceDeps {
 export interface DaiAlignService {
   noteFile(file: DaiLocalFile): void;
   noteEdition(edition: DaiEdition): void;
+  /** Drops the episode's edition and what it settled; a run for it keeps nothing. Its file stays known. */
+  forget(episodeKey: string): void;
   /** Resolves once no job waits or runs. */
   idle(): Promise<void>;
 }
@@ -103,9 +107,12 @@ export function createDaiAlignService(deps: DaiAlignServiceDeps): DaiAlignServic
   const queued = new Set<string>();
   let chain: Promise<void> = Promise.resolve();
 
+  /** No newer final replaced the edition, and it was not forgotten. */
+  const isCurrent = (edition: DaiEdition) => editions.get(edition.episodeKey)?.anchors.id === edition.anchors.id;
+
   /** Aligns, and keeps the result only if the file still has the content it started with. */
   const align = async (file: DaiLocalFile, edition: DaiEdition, stored: DaiAlignmentRecord | null): Promise<void> => {
-    const mayGoOn = () => deps.mayRun() && deps.isStillLocal(file);
+    const mayGoOn = () => deps.mayRun() && deps.isStillLocal(file) && isCurrent(edition);
     if (!mayGoOn()) return;
     const result = await alignDai({
       anchors: edition.anchors,
@@ -119,22 +126,26 @@ export function createDaiAlignService(deps: DaiAlignServiceDeps): DaiAlignServic
     // Stopped, or the file went or changed while it ran: nothing is kept, the next trigger runs it.
     if (result.status === 'failed' && result.reason === 'cancelled') return;
     const contentHash = await deps.contentHash(file.fileUri).catch(() => null);
-    if (contentHash !== file.contentHash || !deps.isStillLocal(file)) return;
+    if (contentHash !== file.contentHash || !deps.isStillLocal(file) || !isCurrent(edition)) return;
     const record = recordOf(file, edition, result, stored, deps.now());
     if (record.status !== 'failed') deps.apply(record);
-    if (isSettled(record, edition.anchors.id)) settled.add(`${file.episodeKey}|${file.contentHash}|${edition.anchors.id}`);
-    await deps.save(record).catch(() => {});
+    // A failed run never costs the file the times it was aligned to before: one try a session.
+    const keepsOlder = record.status === 'failed' && stored?.version === DAI_ALIGN_VERSION && stored.status !== 'failed';
+    if (keepsOlder || isSettled(record, edition.anchors.id)) settled.add(`${file.episodeKey}|${file.contentHash}|${edition.anchors.id}`);
+    if (!keepsOlder) await deps.save(record).catch(() => {});
   };
 
-  const run = async (episodeKey: string): Promise<void> => {
+  /** The edition it ran for, or null when there was nothing to run. */
+  const run = async (episodeKey: string): Promise<DaiEdition | null> => {
     const file = files.get(episodeKey);
     const edition = editions.get(episodeKey);
-    if (!file || !edition) return;
+    if (!file || !edition) return null;
     const stored = await deps.load(episodeKey, file.contentHash).catch(() => null);
+    if (!isCurrent(edition)) return edition;
     if (stored && isSettled(stored, edition.anchors.id)) {
       settled.add(`${episodeKey}|${file.contentHash}|${edition.anchors.id}`);
       if (stored.status !== 'failed') deps.apply(stored);
-      return;
+      return edition;
     }
     const execute = async () => {
       try {
@@ -144,6 +155,7 @@ export function createDaiAlignService(deps: DaiAlignServiceDeps): DaiAlignServic
       }
     };
     await (deps.runExclusive ? deps.runExclusive(execute) : execute());
+    return edition;
   };
 
   const consider = (episodeKey: string) => {
@@ -155,9 +167,11 @@ export function createDaiAlignService(deps: DaiAlignServiceDeps): DaiAlignServic
     queued.add(key);
     chain = chain
       .then(() => run(episodeKey))
-      .catch(() => {})
-      .then(() => {
+      .catch(() => null)
+      .then((ran) => {
         queued.delete(key);
+        // A final that came while it ran was not queued: it goes now.
+        if (ran && !isCurrent(ran)) consider(episodeKey);
       });
   };
 
@@ -169,6 +183,10 @@ export function createDaiAlignService(deps: DaiAlignServiceDeps): DaiAlignServic
     noteEdition(edition) {
       remember(editions, edition.episodeKey, edition);
       consider(edition.episodeKey);
+    },
+    forget(episodeKey) {
+      editions.delete(episodeKey);
+      for (const key of [...settled]) if (key.startsWith(`${episodeKey}|`)) settled.delete(key);
     },
     idle: async () => {
       // A job may queue another while it runs: wait until the chain stops growing.

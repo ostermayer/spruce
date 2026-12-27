@@ -383,6 +383,64 @@ describe('DAI alignment service: once per episode and downloaded file', () => {
     assert.equal(h.decodes.length, decodes, 'the same file and anchors never run twice');
   });
 
+  it('round 1: a run whose edition was replaced or forgotten keeps nothing; the new edition runs after it', async () => {
+    const other = { ...anchorsFor(server), id: 'other-anchors' };
+    for (const next of ['replaced', 'forgotten'] as const) {
+      const h = harness();
+      const service = createDaiAlignService(h.deps);
+      service.noteFile(FILE);
+      service.noteEdition(edition());
+      while (h.decodes.length === 0) await new Promise((resolve) => setImmediate(resolve));
+      if (next === 'replaced') service.noteEdition(edition(other));
+      else service.forget(KEY);
+      await service.idle();
+      assert.deepEqual(h.saved.map((r) => r.anchorsId), next === 'replaced' ? ['other-anchors'] : []);
+      assert.deepEqual(h.applied, h.saved);
+      service.noteFile(FILE);
+      await service.idle();
+      assert.equal(h.saved.length, next === 'replaced' ? 1 : 0, 'nothing older is remembered');
+    }
+  });
+
+  it('round 1: a kept result read as its edition is forgotten is not applied', async () => {
+    const stored = new Map([[`${KEY}|${HASH}`, record({ anchorsId: anchorsFor(server).id })]]);
+    const h = harness(listener, stored);
+    const load = h.deps.load;
+    const service = createDaiAlignService({
+      ...h.deps,
+      load: async (episodeKey, contentHash) => {
+        const kept = await load(episodeKey, contentHash);
+        service.forget(KEY);
+        return kept;
+      },
+    });
+    service.noteFile(FILE);
+    service.noteEdition(edition());
+    await service.idle();
+    assert.deepEqual(h.applied, []);
+  });
+
+  it('round 1: a failed run for new anchors leaves the older aligned result on the device', async () => {
+    const stored = new Map([[`${KEY}|${HASH}`, record({ anchorsId: 'older' })]]);
+    const h = harness(listener, stored);
+    const service = createDaiAlignService({
+      ...h.deps,
+      decode: async () => {
+        h.decodes.push(FILE.fileUri);
+        throw new Error('unreadable');
+      },
+    });
+    service.noteFile(FILE);
+    service.noteEdition(edition());
+    await service.idle();
+    assert.ok(h.decodes.length > 0);
+    assert.deepEqual(h.saved, []);
+    const runs = h.decodes.length;
+    service.noteFile(FILE);
+    await service.idle();
+    assert.equal(h.decodes.length, runs, 'once a session');
+  });
+
   it('after a restart, a kept result is applied without decoding', async () => {
     const stored = new Map([[`${KEY}|${HASH}`, record({ anchorsId: anchorsFor(server).id })]]);
     const h = harness(listener, stored);

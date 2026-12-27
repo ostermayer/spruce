@@ -279,6 +279,19 @@ export async function deleteAlignedDaiRows(db: NotesDatabase, episodeKey: string
   }
 }
 
+/** Removes a file's full-track result when it is for other ad times than `timelineDigest`; whether it did. */
+export async function deleteOtherTrackRow(
+  db: NotesDatabase,
+  file: { episodeKey: string; contentHash: string },
+  timelineDigest: string
+): Promise<boolean> {
+  const { changes } = await db.runAsync(
+    'DELETE FROM dai_track_alignments WHERE episode_key = ? AND content_hash = ? AND timeline_digest <> ?',
+    [file.episodeKey, file.contentHash, timelineDigest]
+  );
+  return changes > 0;
+}
+
 /**
  * Every settled v1 verdict (`aligned`, `divergent`) for launch.
  */
@@ -358,6 +371,13 @@ export function withoutAlignedFiles(maps: AlignedAdTimes, episodeKey: string): P
     alignedShowRunsByFile: keep(maps.alignedShowRunsByFile),
     alignedVersionByFile: keep(maps.alignedVersionByFile),
   };
+}
+
+/** The maps with a v1 result in charge of its file, once the full-track result over it is gone. */
+export function withV1InCharge(maps: AlignedAdTimes, record: DaiAlignmentRecord): AlignedAdTimes {
+  const versions = { ...maps.alignedVersionByFile };
+  delete versions[alignedFileKey(record.episodeKey, record.contentHash)];
+  return withAlignedRecords({ ...maps, alignedVersionByFile: versions }, [record]);
 }
 
 function isSupportedVersion(r: AnyDaiAlignmentRecord): boolean {
