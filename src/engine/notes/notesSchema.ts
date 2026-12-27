@@ -4,7 +4,7 @@
  * `node:sqlite`; `notesStorage.ts` opens the real database and calls `migrateNotesDatabase`.
  */
 
-export const NOTES_SCHEMA_VERSION = 13;
+export const NOTES_SCHEMA_VERSION = 14;
 
 /** What the notes queries bind: no blobs or booleans. */
 export type NotesBindValue = string | number | null;
@@ -85,7 +85,8 @@ const AD_TIMESTAMPS_CACHE_TABLE_SQL = `
     possible_ad_segments_json TEXT NOT NULL DEFAULT '[]',
     duration_sec REAL,
     updated_at INTEGER NOT NULL,
-    duration_updated_at INTEGER
+    duration_updated_at INTEGER,
+    checked_updated_at INTEGER
   );
 `;
 
@@ -262,6 +263,9 @@ const MIGRATION_STEPS: readonly MigrationStep[] = [
           ON episode_notes(episode_id);
       `),
   },
+  // NULL, or not the row's `updated_at`: an older version saved these ad times, so they are asked
+  // for once more (ADR-061). An older app after a downgrade writes rows without seeing the mark.
+  { version: 14, migrate: (db) => addColumnIfMissing(db, 'ad_timestamps_cache', 'checked_updated_at', 'INTEGER') },
 ];
 
 async function rebuildSampledHashAlignments(db: NotesDatabase): Promise<void> {

@@ -464,6 +464,12 @@ export interface QueueNoteRequestPayload {
   transcriptUrl?: string;
 }
 
+/**
+ * With whole older ad times that are good to use: the server may look for better ones when asked
+ * (`available`), or looks now (`pending`). Absent: the times are final for good (ADR-061).
+ */
+export type AdTimesRedo = 'available' | 'pending';
+
 export interface AdTimestampsLookupResult {
   hit: boolean;
   matchType?: 'audioHash' | 'episodeKey';
@@ -479,8 +485,10 @@ export interface AdTimestampsLookupResult {
   /** The server runs no ad job for this episode now (`status: 'unavailable'`), so polling stops. */
   unavailable?: boolean;
   unavailableReason?: AdTimesUnavailableReason;
-  /** The server's wait: before the next poll while pending, before the next ask when unavailable. */
+  /** The server's wait: before the next poll while pending, before the next ask otherwise. */
   retryAfterSec?: number;
+  /** Only with an episode's final. */
+  redo?: AdTimesRedo;
   /**
    * The anchors of the server's cut (ADR-049), asked for with `includeAnchors`: only with an
    * episode's final, never with a partial or an exact (audio-hash) match.
@@ -527,7 +535,7 @@ export interface AdTimesFound {
 
 /** What `/ad-timestamps/request` answered. Errors (400, 429, offline) throw `NotesApiError`. */
 export type AdTimesRequestAnswer =
-  | ({ status: 'ready' } & AdTimesFound)
+  | ({ status: 'ready'; redo?: AdTimesRedo; retryAfterSec?: number } & AdTimesFound)
   | ({ status: 'pending'; partial: boolean; retryAfterSec?: number } & AdTimesFound)
   | { status: 'unavailable'; reason: AdTimesUnavailableReason; retryAfterSec?: number };
 
@@ -4460,7 +4468,7 @@ export async function lookupAdTimestampsApi(params: {
       body: JSON.stringify({
         ...(validAudioHash ? { audioHash: validAudioHash } : {}),
         // This build keeps a free job's first minutes in memory only, so it takes them.
-        ...(validEpisodeKey ? { episodeKey: validEpisodeKey, acceptsPartial: true } : {}),
+        ...(validEpisodeKey ? { episodeKey: validEpisodeKey, acceptsPartial: true, acceptsRedo: true } : {}),
         ...(validEpisodeKey && params.includeAnchors ? { includeAnchors: true } : {}),
         ...(validEpisodeKey && params.includeTrack ? { includeTrack: true } : {}),
         ...(validEpisodeKey && params.includeAdLibrary ? { includeAdLibrary: true } : {}),
@@ -4523,6 +4531,7 @@ export async function lookupAdTimestampsApi(params: {
     updatedAt,
     ...(j.partial === true ? { partial: true } : {}),
     ...adJobStatus(j, res.retryAfterSec),
+    ...(isEpisodeFinal ? adTimesRedo(j, res.retryAfterSec) : {}),
     ...(daiAnchors ? { daiAnchors } : {}),
     ...(daiTrack ? { daiTrack, rawServerAdSegments, rawServerPossibleAdSegments } : {}),
     ...(adLibrary ? { adLibrary } : {}),
@@ -4547,6 +4556,13 @@ function adJobStatus(
   return {};
 }
 
+/** Whether the server may still find better times than the whole ones it answers, and its wait. */
+function adTimesRedo(j: Record<string, unknown>, retryAfterHeaderSec?: number): { redo?: AdTimesRedo; retryAfterSec?: number } {
+  if (j.redo !== 'available' && j.redo !== 'pending') return {};
+  const retryAfterSec = positiveSecondsOrUndefined(j.retryAfterSec) ?? retryAfterHeaderSec;
+  return { redo: j.redo, ...(retryAfterSec !== undefined ? { retryAfterSec } : {}) };
+}
+
 /** Ad times in a request answer, bounded by the length the server measured, as a lookup's are. */
 function adTimesFound(j: Record<string, unknown>): AdTimesFound {
   const durationSec = positiveSecondsOrUndefined(j.durationSec ?? j.duration_sec);
@@ -4569,7 +4585,7 @@ export function parseAdTimesRequestAnswer(
   if (!j) return null;
   const retryAfterSec = positiveSecondsOrUndefined(j.retryAfterSec) ?? retryAfterHeaderSec;
   const wait = retryAfterSec !== undefined ? { retryAfterSec } : {};
-  if (j.status === 'ready') return { status: 'ready', ...adTimesFound(j) };
+  if (j.status === 'ready') return { status: 'ready', ...adTimesFound(j), ...adTimesRedo(j, retryAfterHeaderSec) };
   // Before the 202 and any ads it carries: no job will run now, whatever else came with it.
   if (j.status === 'unavailable') return { status: 'unavailable', reason: unavailableReason(j.reason), ...wait };
   if (j.status === 'pending' || httpStatus === 202) {
@@ -4590,7 +4606,7 @@ export async function requestAdTimestampsApi(params: {
   const base = getNotesApiUrl(params.apiBaseUrl);
   const res = await fetchNotesJson(
     `${base}/ad-timestamps/request`,
-    { method: 'POST', body: JSON.stringify(params.payload) },
+    { method: 'POST', body: JSON.stringify({ ...params.payload, acceptsRedo: true }) },
     params.fetchImpl
   );
   const answer = res.ok ? parseAdTimesRequestAnswer(res.status, res.json, res.retryAfterSec) : null;

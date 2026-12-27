@@ -41,6 +41,7 @@ import {
   AlignedAdTimes,
   AnyDaiAlignmentRecord,
   withAlignedRecords,
+  withoutAlignedFiles,
 } from './daiAlignmentRows';
 import { DAI_TIER_B_ENABLED, DAI_TRACK_V2_ENABLED } from './daiFlags';
 import { createExpoDaiTrackCache } from './daiTrackCache';
@@ -64,6 +65,8 @@ export interface DaiAlignStore {
   noteLocalFile(input: { episodeKey: string; episodeId?: string; localFilePath?: string }): Promise<void>;
   /** An episode final went into the maps: its anchors and/or full-track descriptor. */
   onEpisodeFinal(update: AdTimesUpdate): void;
+  /** The episode's ads are gone: its downloads no longer skip the times aligned from them. */
+  forgetAligned(episodeKey: string): void;
 }
 
 const CONTENT_HASH_RE = /^[0-9a-f]{64}$/;
@@ -312,6 +315,10 @@ export function createDaiAlignStore(get: () => DaiAlignState, set: (patch: Parti
       const file: DaiLocalFile = { episodeKey, episodeId, fileUri: localFilePath, contentHash };
       trackService.noteFile(file);
       service.noteFile(file);
+    },
+    forgetAligned(episodeKey) {
+      set(withoutAlignedFiles(get(), episodeKey));
+      void NotesStorage.deleteAlignedDaiRows(episodeKey).catch(() => {});
     },
     onEpisodeFinal(update) {
       if (update.partial || update.audioHash) return;

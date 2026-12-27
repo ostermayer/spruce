@@ -205,6 +205,7 @@ describe('DAI full-track: lookup opt-in flags and descriptors', () => {
       }),
       resolve: () => null,
       holdsFinal: () => false,
+      isRenewal: () => false,
       apply: (u) => applied.push(u),
       isAudience: () => false,
     });

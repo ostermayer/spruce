@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Better ad times for episodes you already have**: when you next play or download an episode whose ads Spruce found earlier, it checks once for more exact times. Until they arrive, Smart Skip keeps using the times it has.
+
 ## [1.0.6] - 2026-12-26
 
 ### Added

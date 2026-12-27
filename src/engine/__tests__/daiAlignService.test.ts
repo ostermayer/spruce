@@ -105,7 +105,7 @@ describe('Notes database: DAI alignments (schemas 10, 11 and 12)', () => {
   it('a new database has the table; a schema-9 one gets it and keeps its rows', async () => {
     const fresh = new DatabaseSync(':memory:');
     await migrateNotesDatabase(nodeNotesDatabase(fresh));
-    assert.equal(NOTES_SCHEMA_VERSION, 13);
+    assert.equal(NOTES_SCHEMA_VERSION, 14);
     const tables = (fresh.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]).map((t) => t.name);
     assert.ok(tables.includes('dai_alignments'));
     assert.ok(tables.includes('dai_track_alignments'));

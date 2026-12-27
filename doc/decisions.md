@@ -1028,3 +1028,23 @@ Date: 2026-12-21. Performance quick wins pass (`fix/perf-quick-wins`; ADR-056 is
   - Widened indexes always execute `DROP INDEX IF EXISTS` before `CREATE INDEX IF NOT EXISTS` so existing installs actually rebuild the index; all steps are idempotent.
 
 **Consequences.** Focus-gated selectors keep unfocused tabs and covered detail screens from recomputing store-driven lists without altering React effect unmount semantics. One-time migration on existing large libraries takes a brief fraction of a second on first open to build the new B-tree indexes, then eliminates temp B-tree sorts and full-table scans on every subsequent launch, cold refresh, and note lookup. `ColdRefreshDatabase.ready()` matches `SCHEMA_VERSION = 12` and defers background checks cleanly until the UI opens and migrates once.
+
+## ADR-061: Ad times saved by an older version are asked for once more
+
+Date: 2026-12-26. (ADR-058 to ADR-060 are server decisions.)
+
+**Context.** The server now finds ads more exactly than before. A phone keeps an episode's final ad times for good and never asks again (ADR-046), so an episode it already knows would keep its older, less exact times.
+
+**Decision.**
+- Notes schema 14 adds `checked_updated_at` to `ad_timestamps_cache`. Each write of this version stamps it with the row's `updated_at`; a row without that stamp came from an older version. No clock is read. An older app after a downgrade writes without the stamp (or moves `updated_at` past it), so those rows are asked for again after the next upgrade, and the rest stay done.
+- Such an episode is asked for once more at the moments the app already asks: its download starts, or it plays, with Smart Skip on and a public feed. Nothing is asked at launch or for the whole library. An exact match for its file and a note's ad times still block the ask.
+- The old times stay applied and saved until a final comes. A partial never replaces them. Any final finishes the renewal, also one with the same times. A final with no ads removes the old times, and the times aligned from them for downloaded files.
+- The app says `acceptsRedo: true` in every lookup and ask. Older times then come whole, with `redo`: `available` (the server may look again when asked) or `pending` (it looks now). They are used and saved, but the row stays to be asked for. Without `redo` a final is final for good. Released versions do not send the field and get the answers they always got: they keep partials in memory only, so older times served as a partial would be lost after a restart.
+- One ask per episode and session. A refusal, a rate limit, a failure in transit or a lost job is not retried in that session: the listener has working times meanwhile.
+
+**Consequences.**
+- The server side must be live before this version ships: a server that does not know the field answers without `redo`, and the app then takes the older times as final for good.
+- A listener never has fewer ad times while the server looks again, offline, or after a refusal.
+- A final with ads but without anchors or a full track replaces the episode's times, but a download aligned before keeps its aligned times: they are exact for that file, and the new ones may not be.
+- New times that come during playback are used from the next status tick. An ad already skipped to its end is not skipped again, and an ad the listener undid stays undone.
+- No new text in the app.

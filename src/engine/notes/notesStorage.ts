@@ -61,11 +61,12 @@ import { withNotePrivacy } from './notePrivacy';
 import { resolveExportMarkdown } from './noteSharing';
 import { mergePendingTopup } from './pendingTopups';
 import { migrateNotesDatabase } from './notesSchema';
-import { CachedAdTimestamps, selectCachedAdTimestamps, upsertAdTimestampsRow } from './adTimestampRows';
+import { CachedAdTimestamps, deleteEpisodeAdTimestampsRow, selectCachedAdTimestamps, upsertAdTimestampsRow } from './adTimestampRows';
 import {
   AnyDaiAlignmentRecord,
   DaiAlignmentRecord,
   DaiTrackAlignmentRecord,
+  deleteAlignedDaiRows,
   selectAllSettledDaiRows,
   selectDaiAlignmentRow,
   selectDaiTrackAlignmentRow,
@@ -1248,6 +1249,8 @@ export const NotesStorage = {
     possibleAdSegments?: NoteAdSegment[];
     durationSec?: number;
     updatedAt?: number;
+    /** These times are in use, and the episode is still to be asked for (ADR-061). */
+    toRenew?: boolean;
   }): Promise<void> {
     const normalized = normalizeAdSegments(params.adSegments);
     const normalizedPossible = normalizeAdSegments(params.possibleAdSegments);
@@ -1284,9 +1287,18 @@ export const NotesStorage = {
           possibleAdSegments: normalizedPossible,
           durationSec,
           updatedAt: now,
+          toRenew: params.toRenew,
         });
       }
     });
+  },
+
+  async deleteEpisodeAdSegments(episodeKey: string): Promise<void> {
+    await runSerialized(async () => deleteEpisodeAdTimestampsRow(await getNotesDb(), episodeKey));
+  },
+
+  async deleteAlignedDaiRows(episodeKey: string): Promise<void> {
+    await runSerialized(async () => deleteAlignedDaiRows(await getNotesDb(), episodeKey));
   },
 
   /** The DAI alignment of one downloaded file of an episode (ADR-049), or null. */

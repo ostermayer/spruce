@@ -10,11 +10,13 @@ import {
   AD_ASK_ERROR_RETRY_MS,
   AD_ASK_MAX_COME_BACKS,
   AD_ASK_MAX_PER_EPISODE,
+  AD_ASK_MAX_PER_RENEWAL,
   AdAskRecord,
   AdTimesAskInput,
   isPendingJob,
   mayAskForAdTimes,
   comeBackWaitMs,
+  heldForRedo,
   planAdTimesAsk,
   recordForAdTimesAnswer,
   recordForAdTimesError,
@@ -51,6 +53,8 @@ export interface AdTimesServiceDeps {
   resolve(episodeId: string): AdTimesEpisode | null;
   /** Final ad times for the episode, as it is now, are already on the device. */
   holdsFinal(episodeKey: string, episode: AdTimesEpisode): boolean;
+  /** The episode has an older version's ad times, to be asked for once more (ADR-061). */
+  isRenewal(episodeKey: string): boolean;
   /** Puts ad times in the store: a final is saved, a partial stays in memory. */
   apply(update: AdTimesUpdate): void;
   /** Someone is about to hear one of these episodes now (`anyAdPollAudience`). */
@@ -82,10 +86,10 @@ export interface AdTimesService {
   stopAll(): void;
 }
 
-/** What one poll means for its poller. A job gone (a restart lost it) stops it, as a final does. */
+/** What one poll means for its poller. A job gone (a restart lost it, a redo failed) stops it, as a final does. */
 function pollResult(reading: LookupReading): AdPollOutcome['result'] {
   if (reading.job === 'final' || reading.job === 'unavailable') return { kind: reading.job };
-  if (reading.job === 'none') return { kind: 'gone' };
+  if (reading.job === 'none' || reading.job === 'redoable') return { kind: 'gone' };
   return { kind: reading.update ? 'partial' : 'none', retryAfterSec: reading.retryAfterSec };
 }
 
@@ -155,10 +159,12 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
 
   /** A poll's answer: its ads at once, then what the job's status means for the next ask. */
   const takeReading = (episodeKey: string, reading: LookupReading) => {
-    if (reading.update) deps.apply(reading.update);
+    // Older times already in the store come with every poll of their redo: nothing new to put.
+    if (reading.update && !(reading.update.redo && deps.isRenewal(episodeKey))) deps.apply(reading.update);
     noteWait(episodeKey, reading.retryAfterSec);
     if (reading.job === 'final') setRecord(episodeKey, { kind: 'ready' });
     if (reading.job === 'unavailable') holdRecord(episodeKey, reading.reason ?? 'unknown', reading.retryAfterSec);
+    if (reading.job === 'redoable') setRecord(episodeKey, heldForRedo(deps.now(), reading.retryAfterSec));
     if (reading.job === 'none') {
       // The job is gone: free to ask again, a minute after the last ask at most.
       deleteRecord(episodeKey);
@@ -219,15 +225,18 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
     }
     // A final that came between the lookup and this ask has anchors the ask's answer leaves out:
     // one lookup brings them, for a download's alignment (review round 2, Astra F14).
-    if (answer.status === 'ready') fetchAnchorsOnce(episodeKey);
+    // Anchors fetched before may be those of the older times it replaces.
+    if (answer.status !== 'ready') return;
+    if (!answer.redo) anchorsFetched.delete(episodeKey);
+    fetchAnchorsOnce(episodeKey);
   };
 
   /** The episode final's anchors / full-track descriptor, from one lookup; nothing else is taken. */
   const fetchAnchors = async (episodeKey: string): Promise<'final' | 'not_final' | 'error'> => {
     try {
       const reading = classifyLookup(episodeKey, (await deps.lookup(episodeKey)).result);
-      if (reading.job !== 'final') return 'not_final';
-      if (reading.update?.daiAnchors || reading.update?.daiTrack) {
+      if (!reading.update || reading.update.partial) return 'not_final';
+      if (reading.update.daiAnchors || reading.update.daiTrack) {
         deps.apply(reading.update);
       }
       return 'final';
@@ -276,6 +285,8 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
     if (failure.record) setRecord(episodeKey, failure.record);
     else deleteRecord(episodeKey);
     if (failure.holdAllUntilMs) holdAllUntilMs = Math.max(holdAllUntilMs, failure.holdAllUntilMs);
+    // It has its old times: no retry, the next session asks again.
+    if (deps.isRenewal(episodeKey)) return;
     if (failure.comeBackLater) comeBackLater(episodeKey, (failure.retryAtMs ?? deps.now()) - deps.now());
     else if (failure.retryAtMs !== undefined) retries.schedule(episodeKey, failure.retryAtMs);
   };
@@ -294,7 +305,7 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
     // A rate limit holds new asks only: this one waits for the server's time, then goes.
     if (deps.now() < holdAllUntilMs) return retries.schedule(episodeKey, holdAllUntilMs);
     const counted = asksCounted.get(episodeKey) ?? 0;
-    if (counted >= AD_ASK_MAX_PER_EPISODE) return;
+    if (counted >= (deps.isRenewal(episodeKey) ? AD_ASK_MAX_PER_RENEWAL : AD_ASK_MAX_PER_EPISODE)) return;
     asksCounted.set(episodeKey, counted + 1);
     setRecord(episodeKey, { kind: 'asking' });
     lastAskAt.set(episodeKey, deps.now());

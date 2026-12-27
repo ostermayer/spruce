@@ -9,6 +9,7 @@ import {
   AD_ASK_FAILED_HOLD_MS,
   AD_ASK_MAX_COME_BACKS,
   AD_ASK_MAX_PER_EPISODE,
+  AD_ASK_MAX_PER_RENEWAL,
   comeBackWaitMs,
   AD_ASK_RATE_LIMIT_HOLD_MS,
   AD_ASK_RECHECK_HOLD_MS,
@@ -155,7 +156,7 @@ describe('ad times request and lookup API (phase B)', () => {
     assert.equal(seen.url, 'https://spruceapp.fm/api/notes/ad-timestamps/request');
     assert.equal(seen.init?.method, 'POST');
     assert.equal(seen.init?.headers?.Authorization, undefined);
-    assert.deepEqual(JSON.parse(seen.init?.body ?? '{}'), payload);
+    assert.deepEqual(JSON.parse(seen.init?.body ?? '{}'), { ...payload, acceptsRedo: true });
   });
 
   it('reads ready, pending with the first minutes, and unavailable answers', async () => {
@@ -246,10 +247,25 @@ describe('ad times request and lookup API (phase B)', () => {
     assert.equal(capped.pending, undefined);
   });
 
+  it('reads whether the server may still find better times than these (ADR-061)', async () => {
+    const body = { hit: true, matchType: 'episodeKey', adSegments: [ad(30, 90)] };
+    const lookup = (extra: object) => lookupAdTimestampsApi({ episodeKey: KEY, fetchImpl: jsonFetch(200, { ...body, ...extra }) });
+    const available = await lookup({ redo: 'available', retryAfterSec: 60 });
+    assert.equal(available.redo, 'available');
+    assert.equal(available.retryAfterSec, 60);
+    assert.equal((await lookup({ redo: 'pending' })).redo, 'pending');
+    for (const extra of [{}, { redo: true }, { redo: 'pending', partial: true }, { redo: 'pending', matchType: 'audioHash' }]) {
+      assert.equal((await lookup(extra)).redo, undefined);
+    }
+    const payload = { episodeKey: KEY, feedUrl: FEED, guid: GUID };
+    const ready = await requestAdTimestampsApi({ payload, fetchImpl: jsonFetch(200, { status: 'ready', adSegments: [ad(1, 60)], redo: 'available', retryAfterSec: 60 }) });
+    assert.deepEqual(ready, { status: 'ready', adSegments: [ad(1, 60)], possibleAdSegments: [], redo: 'available', retryAfterSec: 60 });
+  });
+
   it('tells the lookup it takes partial answers', async () => {
     const seen: { url?: string; init?: Parameters<NotesFetchLike>[1] } = {};
     await lookupAdTimestampsApi({ episodeKey: KEY, fetchImpl: jsonFetch(200, { hit: false, adSegments: [] }, seen) });
-    assert.deepEqual(JSON.parse(seen.init?.body ?? '{}'), { episodeKey: KEY, acceptsPartial: true });
+    assert.deepEqual(JSON.parse(seen.init?.body ?? '{}'), { episodeKey: KEY, acceptsPartial: true, acceptsRedo: true });
     await lookupAdTimestampsApi({ audioHash: AUDIO_HASH, fetchImpl: jsonFetch(200, { hit: false, adSegments: [] }, seen) });
     assert.deepEqual(JSON.parse(seen.init?.body ?? '{}'), { audioHash: AUDIO_HASH });
   });
@@ -671,11 +687,17 @@ describe('what Smart Skip keeps of an answer', () => {
   });
 
   it('knows final ad times are on the device, but not a partial', () => {
-    const q = { episodeKey: KEY, heldPartial: false, finalSeen: false, noteHasAdTimes: false, hasLocalFile: true };
+    const q = { episodeKey: KEY, heldPartial: false, renewing: false, finalSeen: false, noteHasAdTimes: false, hasLocalFile: true };
     const withEntry = { ...emptyMaps(), adSegmentsByKey: { [KEY]: [ad(1, 60)] } };
     assert.equal(holdsFinalAdTimes(emptyMaps(), q), false);
     assert.equal(holdsFinalAdTimes(withEntry, q), true);
     assert.equal(holdsFinalAdTimes(withEntry, { ...q, heldPartial: true }), false);
+    // Times kept by an older version are asked for once more, unless an exact match or a note covers it.
+    const renewing = { ...q, renewing: true };
+    assert.equal(holdsFinalAdTimes(withEntry, renewing), false);
+    assert.equal(holdsFinalAdTimes(withEntry, { ...renewing, finalSeen: true }), true);
+    assert.equal(holdsFinalAdTimes(withEntry, { ...renewing, noteHasAdTimes: true }), true);
+    assert.equal(holdsFinalAdTimes({ ...withEntry, exactAdSegmentsByAudioHash: { [AUDIO_HASH]: [] } }, { ...renewing, audioHash: AUDIO_HASH }), true);
     assert.equal(holdsFinalAdTimes({ ...emptyMaps(), exactAdSegmentsByAudioHash: { [AUDIO_HASH]: [] } }, { ...q, audioHash: AUDIO_HASH }), true);
     assert.equal(holdsFinalAdTimes(emptyMaps(), { ...q, noteHasAdTimes: true }), true);
     // An ad-free final keeps nothing in the maps, yet it is final.
@@ -770,6 +792,21 @@ describe('a partial then a final reach Smart Skip on the next tick', () => {
     assert.equal(findSmartSkipTarget(601, final, NO_KEYS, skipped), null);
   });
 
+  it('never skips an ad twice when new final times replace the old ones as it plays (ADR-061)', () => {
+    const resolve = (adSegments: NoteAdSegment[]) =>
+      resolveFor(apply(emptyMaps(), { ...partial, adSegments, partial: false }, true), 3600.4).autoSkip;
+    // The old times had an ad at 570-600; auto-skip took it and playback goes on from 600.
+    const skipped = [{ startSec: 570, endSec: 600 }];
+    for (const again of [ad(570, 600), ad(560, 595), ad(575, 601)]) {
+      for (const positionSec of [598, 600, 601]) {
+        assert.equal(findSmartSkipTarget(positionSec, resolve([again]), NO_KEYS, [], skipped), null);
+      }
+    }
+    // In the show, new ads elsewhere move nothing, and an ad the listener undid stays undone.
+    assert.equal(findSmartSkipTarget(700, resolve([ad(100, 160), ad(900, 960)]), NO_KEYS, [], skipped), null);
+    assert.equal(findSmartSkipTarget(580, resolve([ad(565, 610)]), NO_KEYS, skipped), null);
+  });
+
   it('keeps the 1.0.3 length rule: another cut gets the Skip Ad button, not an auto-skip', () => {
     const maps = apply(emptyMaps(), partial, false);
     const resolved = resolveFor(maps, 3500);
@@ -786,6 +823,8 @@ function serviceHarness(options: {
   answers?: (AdTimesRequestAnswer | Error)[];
   lookups?: (AdTimestampsLookupResult | Error)[];
   holdsFinal?: boolean;
+  /** The episode's times came from an older version: asked for once more. */
+  renewing?: boolean;
   startMs?: number;
 } = {}) {
   const clock = fakeClock(options.startMs);
@@ -799,6 +838,7 @@ function serviceHarness(options: {
     ['ep-202', publicEpisode({ episodeId: 'ep-202', episodeGuid: 'coin-stories-ep-202' })],
   ]);
   let holdsFinal = options.holdsFinal ?? false;
+  let renewing = options.renewing ?? false;
   const answers = options.answers ?? [];
   const lookupAnswers = options.lookups ?? [];
   const deps: AdTimesServiceDeps = {
@@ -820,10 +860,12 @@ function serviceHarness(options: {
     },
     resolve: (episodeId) => library.get(episodeId) ?? null,
     holdsFinal: () => holdsFinal,
+    isRenewal: () => renewing,
     apply: (u) => {
       applied.push(u);
+      if (!u.partial) renewing = Boolean(u.redo);
       // As the store: an empty episode final keeps nothing, so nothing on the device says "done".
-      if (!u.partial && (u.adSegments.length > 0 || u.possibleAdSegments.length > 0)) holdsFinal = true;
+      if (!u.partial && !u.redo && (u.adSegments.length > 0 || u.possibleAdSegments.length > 0)) holdsFinal = true;
     },
     isAudience: (ids) => [...ids].some((id) => audience.has(id)),
   };
@@ -900,6 +942,73 @@ describe('the ad times service', () => {
     assert.equal(h.service.isPolling(KEY), false);
     await h.service.ask(publicEpisode());
     assert.equal(h.requests.length, 1);
+  });
+
+  it('asks for older ad times once a session, whatever the answer (ADR-061)', async () => {
+    const refusals: AdTimesRequestAnswer[] = [{ status: 'unavailable', reason: 'capped', retryAfterSec: 60 }];
+    const failures = [
+      new Error('offline'),
+      new NotesApiError('RATE_LIMITED', 'x', { statusCode: 429, retryAfterSec: 30 }),
+      new NotesApiError('SERVER_ERROR', 'x', { statusCode: 503, retryAfterSec: 5, serverCode: 'AD_JOBS_BUSY' }),
+    ];
+    assert.equal(AD_ASK_MAX_PER_RENEWAL, 1);
+    for (const answer of [...refusals, ...failures]) {
+      const h = serviceHarness({ renewing: true, answers: [answer] });
+      await h.service.ask(publicEpisode());
+      await h.clock.advance(2 * 60 * 60_000);
+      await h.service.ask(publicEpisode());
+      assert.equal(h.requests.length, 1);
+      assert.deepEqual(h.applied, []);
+      assert.equal(h.clock.pendingTimers(), 0);
+    }
+  });
+
+  it('polls a new search for older ad times to its final, and brings its anchors (ADR-061)', async () => {
+    const old = { hit: true, matchType: 'episodeKey' as const, adSegments: [ad(1, 60)] };
+    const h = serviceHarness({ renewing: true, lookups: [{ ...old, redo: 'pending', retryAfterSec: 30 }, { ...old, adSegments: [ad(5, 50)] }] });
+    await h.service.ask(publicEpisode());
+    await h.clock.advance(60 * 60_000);
+    assert.deepEqual(h.lookups, [5_000, 35_000]);
+    // The old times are in the store already: only the new ones are put there.
+    assert.deepEqual(h.applied.filter((u) => !u.partial).map((u) => u.adSegments[0].startSec), [5]);
+    assert.equal(h.service.isPolling(KEY), false);
+  });
+
+  it('stops polling when the new search failed, and does not ask again (ADR-061)', async () => {
+    const old = { hit: true, matchType: 'episodeKey' as const, adSegments: [ad(1, 60)] };
+    const h = serviceHarness({ renewing: true, lookups: [{ ...old, redo: 'available', retryAfterSec: 86_400 }] });
+    await h.service.ask(publicEpisode());
+    await h.clock.advance(60 * 60_000);
+    await h.service.ask(publicEpisode());
+    assert.deepEqual([h.lookups.length, h.requests.length, h.applied.filter((u) => !u.partial).length], [1, 1, 0]);
+    assert.equal(h.clock.pendingTimers(), 0);
+  });
+
+  it('takes the anchors of old times, and those of the final that replaces them (ADR-061)', async () => {
+    const anchorsFor = (seed: number) =>
+      parseDaiAnchors(wireAnchors({ frames: randomFrames(5000, rng(seed)), blocks: [{ startSec: 30, endSec: 300 }] }))!;
+    const [oldAnchors, newAnchors] = [anchorsFor(5), anchorsFor(6)];
+    const final = { hit: true, matchType: 'episodeKey' as const, adSegments: [ad(0, 30)], durationSec: 320 };
+    const h = serviceHarness({
+      renewing: true,
+      answers: [{ status: 'ready', adSegments: [ad(0, 30)], possibleAdSegments: [], durationSec: 320 }],
+      lookups: [{ ...final, daiAnchors: oldAnchors, redo: 'available' }, { ...final, daiAnchors: newAnchors }],
+    });
+    h.service.fetchAnchorsOnce(KEY);
+    await h.clock.flush();
+    assert.equal(h.applied.at(-1)?.daiAnchors?.id, oldAnchors.id);
+    await h.service.ask(publicEpisode());
+    await h.clock.flush();
+    assert.equal(h.applied.at(-1)?.daiAnchors?.id, newAnchors.id);
+  });
+
+  it('does not ask again for older ad times when their job is gone (ADR-061)', async () => {
+    const h = serviceHarness({ renewing: true, lookups: [{ hit: true, matchType: 'episodeKey', partial: true, adSegments: [ad(1, 60)] }] });
+    await h.service.ask(publicEpisode());
+    await h.clock.advance(60 * 60_000);
+    await h.service.ask(publicEpisode());
+    assert.equal(h.requests.length, 1);
+    assert.equal(h.service.isPolling(KEY), false);
   });
 
   it('waits as long as the pending answer asks before the first poll', async () => {
@@ -1355,6 +1464,7 @@ describe('the ad times service', () => {
       },
       resolve: () => publicEpisode(),
       holdsFinal: () => false,
+      isRenewal: () => false,
       apply: (u) => {
         appliedRace.push(u);
       },
@@ -1601,6 +1711,7 @@ describe('ad times audience short-circuit and lazy nextEpisodeIdToPlay (perf Ite
       lookup: async () => ({ result: lookupAnswer }),
       resolve: (episodeId) => publicEpisode({ episodeId }),
       holdsFinal: () => false,
+      isRenewal: () => false,
       apply: () => {},
       isAudience: () => {
         audienceCalls += 1;

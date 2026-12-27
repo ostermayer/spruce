@@ -25,6 +25,11 @@ export const AD_ASK_ERROR_RETRY_MS = 60_000;
  * vanished). A rate limit or a busy server only says when to come back: those never count.
  */
 export const AD_ASK_MAX_PER_EPISODE = 4;
+/**
+ * Asks per session for an episode whose ad times an older version saved (ADR-061). It has times
+ * to use meanwhile, so any refusal or failure, also a rate limit, waits for the next session.
+ */
+export const AD_ASK_MAX_PER_RENEWAL = 1;
 /** A busy server's wait when it names none (it sends 5 s for feed checks, 30 s for a full queue). */
 export const AD_ASK_BUSY_WAIT_MS = 30_000;
 /**
@@ -150,8 +155,13 @@ export function unavailableUntilMs(reason: AdTimesUnavailableReason, nowMs: numb
   return nowMs + AD_ASK_RECHECK_HOLD_MS;
 }
 
+/** Older times the server does not look at again now: the next ask waits for its time, if it gave one. */
+export function heldForRedo(nowMs: number, retryAfterSec = 0): AdAskRecord {
+  return { kind: 'held', untilMs: nowMs + retryAfterSec * MS_PER_SECOND };
+}
+
 export function recordForAdTimesAnswer(answer: AdTimesRequestAnswer, nowMs: number): AdAskRecord {
-  if (answer.status === 'ready') return { kind: 'ready' };
+  if (answer.status === 'ready') return answer.redo ? heldForRedo(nowMs, answer.retryAfterSec) : { kind: 'ready' };
   if (answer.status === 'pending') return { kind: 'pending', sinceMs: nowMs };
   return { kind: 'held', untilMs: unavailableUntilMs(answer.reason, nowMs, answer.retryAfterSec) };
 }
