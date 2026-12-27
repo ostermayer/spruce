@@ -86,11 +86,13 @@ export function holdsFinalAdTimes(
 
 /**
  * Whether a `redo` answer's older times leave the episode's own as they are: a final for good
- * always wins, and times being renewed change only for the length theirs lack.
+ * always wins, times being renewed change only for the length theirs lack, and older times
+ * without ads say nothing (the server may be about to find some).
  */
 export function keepsHeldTimes(maps: AdTimesMaps, u: AdTimesUpdate, held: HeldAdTimes): boolean {
-  if (!u.redo || held === 'none' || held === 'partial') return false;
+  if (!u.redo) return false;
   if (held === 'final' || !hasAds(u)) return true;
+  if (held !== 'renewing') return false;
   const bringsLength = positiveOrUndefined(u.durationSec) !== undefined && !has(maps.adDurationSecByKey, u.episodeKey);
   return holdsEpisodeAdTimes(maps, u.episodeKey) && !bringsLength;
 }

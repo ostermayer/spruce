@@ -6593,6 +6593,42 @@ describe('free ad times for every download: the notes store (phase B)', () => {
       }
     });
 
+    it('round 2: older times without ads change nothing: a partial stays, and an episode without times is not renewing', async () => {
+      const { t, app } = await launchWith('none');
+      try {
+        t.answers.lookup = hit([PARTIAL_AD], { partial: true });
+        await lookup(app);
+        t.answers.lookup = hit([], { redo: 'pending' });
+        await lookup(app, HASH);
+        assert.deepEqual(app.starts(), [120]);
+      } finally {
+        t.end();
+      }
+      const none = await launchWith('none');
+      try {
+        none.t.answers.lookup = hit([], { redo: 'available' });
+        await lookup(none.app);
+        // Not renewing: a job's first minutes are used as for any new episode.
+        none.t.answers.lookup = hit([PARTIAL_AD], { partial: true });
+        await lookup(none.app, HASH);
+        assert.deepEqual(none.app.starts(), [120]);
+      } finally {
+        none.t.end();
+      }
+    });
+
+    it("round 2: older times without ads still say when to ask", async () => {
+      const { t, app } = await launchWith('none');
+      try {
+        t.answers.lookup = hit([], { redo: 'available', retryAfterSec: 3600 });
+        await lookup(app);
+        await app.now().askForAdTimes(ask);
+        assert.equal(t.requests(), 0);
+      } finally {
+        t.end();
+      }
+    });
+
     it("does not ask before the server's time for a new search", async () => {
       const t = await launchWithOldRow();
       try {
@@ -7058,6 +7094,67 @@ describe('DAI alignment: the notes store (ADR-049)', () => {
       const kept = (next.getState() as unknown as DaiState).alignedAdSegmentsByFile[key];
       assert.equal(kept.length, taken);
       assert.notEqual(kept[0].startSec, 500);
+    } finally {
+      t.done();
+    }
+  });
+
+  it('round 2: older times without ads are never aligned over what a download holds (ADR-061)', async () => {
+    const t = setUp(() => ({ ...finalBody, adSegments: [], redo: 'available' }));
+    try {
+      const contentHash = sha256(t.filePath);
+      const key = alignedFileKey(sample.episodeKey, contentHash);
+      await t.state().initializeNotes();
+      t.h.runSql(`INSERT INTO dai_alignments (episode_key, content_hash, anchors_id, version, status, ad_segments_json, updated_at)
+        VALUES ('${sample.episodeKey}', '${contentHash}', 'old', ${DAI_ALIGN_VERSION}, 'aligned', '[{"startSec":500,"endSec":530}]', 5);
+        INSERT INTO ad_timestamps_cache (cache_key, key_type, ad_segments_json, duration_sec, updated_at, duration_updated_at)
+        VALUES ('${sample.episodeKey}', 'episodeKey', '[{"startSec":100,"endSec":130}]', 1100, 5, 5);`);
+      const app = t.h.relaunch().notesService.usePineNotesStore;
+      await app.getState().initializeNotes();
+      const now = () => app.getState() as unknown as DaiState;
+      await now().onEpisodeDownloaded({ ...input, localFilePath: t.fileUri });
+      for (let i = 0; i < 300; i += 1) await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(now().alignedAdSegmentsByFile[key]?.[0]?.startSec, 500);
+      assert.equal(t.decoder.calls.length, 0);
+    } finally {
+      t.done();
+    }
+  });
+
+  it('round 2: an alignment row is read after the deletes asked for before it (ADR-061)', async () => {
+    const h = createNotesRuntimeHarness();
+    try {
+      await h.notesService.usePineNotesStore.getState().initializeNotes();
+      const contentHash = 'c'.repeat(64);
+      h.runSql(olderTrackRow(contentHash));
+      type Rows = {
+        deleteAlignedDaiRows(episodeKey: string): Promise<void>;
+        loadDaiTrackAlignment(episodeKey: string, contentHash: string): Promise<unknown>;
+      };
+      const rows = h.notesStorage.NotesStorage as unknown as Rows;
+      assert.ok(await rows.loadDaiTrackAlignment(sample.episodeKey, contentHash));
+      const cleared = rows.deleteAlignedDaiRows(sample.episodeKey);
+      assert.equal(await rows.loadDaiTrackAlignment(sample.episodeKey, contentHash), null);
+      await cleared;
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it('round 2: new anchors take over though the older full-track row is gone already (ADR-061)', async () => {
+    const t = setUp(() => finalBody);
+    try {
+      const key = alignedFileKey(sample.episodeKey, sha256(t.filePath));
+      await t.state().initializeNotes();
+      t.h.runSql(olderTrackRow(sha256(t.filePath)));
+      const next = t.h.relaunch();
+      const app = next.notesService.usePineNotesStore;
+      const now = () => app.getState() as unknown as DaiState;
+      await now().initializeNotes();
+      assert.equal(now().alignedAdSegmentsByFile[key][0].startSec, 500);
+      t.h.runSql('DELETE FROM dai_track_alignments;');
+      await now().onEpisodeDownloaded({ ...input, localFilePath: t.fileUri });
+      await until(() => now().alignedAdSegmentsByFile[key][0].startSec !== 500);
     } finally {
       t.done();
     }

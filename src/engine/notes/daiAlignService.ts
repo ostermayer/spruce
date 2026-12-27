@@ -76,14 +76,18 @@ export function isSettled(record: DaiAlignmentRecord, anchorsId: string): boolea
   return !(record.status === 'failed' && record.reason === 'timeout' && record.attempts < DAI_MAX_ATTEMPTS);
 }
 
+/** The same anchors for the same ad times: a final noted at each play is one edition. */
+function isSameEdition(a: DaiEdition | undefined, b: DaiEdition): a is DaiEdition {
+  return a !== undefined && a.anchors.id === b.anchors.id && a.timelineDigest === b.timelineDigest;
+}
+
 function remember<T>(map: Map<string, T>, key: string, value: T): void {
   map.delete(key);
   map.set(key, value);
   if (map.size > MAX_REMEMBERED) map.delete(map.keys().next().value as string);
 }
 
-function recordOf(file: DaiLocalFile, edition: DaiEdition, result: DaiAlignResult, previous: DaiAlignmentRecord | null, now: number): DaiAlignmentRecord {
-  const again = previous && previous.anchorsId === edition.anchors.id ? previous.attempts : 0;
+function recordOf(file: DaiLocalFile, edition: DaiEdition, result: DaiAlignResult, attempts: number, now: number): DaiAlignmentRecord {
   return {
     episodeKey: file.episodeKey,
     contentHash: file.contentHash,
@@ -94,7 +98,7 @@ function recordOf(file: DaiLocalFile, edition: DaiEdition, result: DaiAlignResul
     coverage: result.status === 'failed' ? 0 : result.coverage,
     adSegments: result.status === 'aligned' ? result.adSegments : [],
     possibleAdSegments: result.status === 'aligned' ? result.possibleAdSegments : [],
-    attempts: again + 1,
+    attempts,
     updatedAt: now,
   };
 }
@@ -104,11 +108,30 @@ export function createDaiAlignService(deps: DaiAlignServiceDeps): DaiAlignServic
   const editions = new Map<string, DaiEdition>();
   /** `episodeKey|contentHash|anchorsId` with a result that stands. */
   const settled = new Set<string>();
+  /** Tries whose failed row was not saved over an older result, by the key of `settled`. */
+  const unsavedTries = new Map<string, number>();
   const queued = new Set<string>();
   let chain: Promise<void> = Promise.resolve();
 
-  /** No newer final replaced the edition, and it was not forgotten. */
-  const isCurrent = (edition: DaiEdition) => editions.get(edition.episodeKey)?.anchors.id === edition.anchors.id;
+  /**
+   * No newer final replaced the edition, and it was not forgotten. By identity: one forgotten and
+   * noted again is another, so the run that stopped for the first is followed by one for it.
+   */
+  const isCurrent = (edition: DaiEdition) => editions.get(edition.episodeKey) === edition;
+
+  /** A failed run never costs the file the times it was aligned to before; its tries count all the same. */
+  const keep = async (record: DaiAlignmentRecord, stored: DaiAlignmentRecord | null): Promise<void> => {
+    const key = `${record.episodeKey}|${record.contentHash}|${record.anchorsId}`;
+    if (record.status !== 'failed') deps.apply(record);
+    if (isSettled(record, record.anchorsId)) settled.add(key);
+    const keepsOlder = record.status === 'failed' && stored?.version === DAI_ALIGN_VERSION && stored.status !== 'failed';
+    if (keepsOlder) unsavedTries.set(key, record.attempts);
+    else await deps.save(record).catch(() => {});
+  };
+
+  const triesBefore = (file: DaiLocalFile, anchorsId: string, stored: DaiAlignmentRecord | null): number =>
+    unsavedTries.get(`${file.episodeKey}|${file.contentHash}|${anchorsId}`) ??
+    (stored?.anchorsId === anchorsId ? stored.attempts : 0);
 
   /** Aligns, and keeps the result only if the file still has the content it started with. */
   const align = async (file: DaiLocalFile, edition: DaiEdition, stored: DaiAlignmentRecord | null): Promise<void> => {
@@ -127,12 +150,8 @@ export function createDaiAlignService(deps: DaiAlignServiceDeps): DaiAlignServic
     if (result.status === 'failed' && result.reason === 'cancelled') return;
     const contentHash = await deps.contentHash(file.fileUri).catch(() => null);
     if (contentHash !== file.contentHash || !deps.isStillLocal(file) || !isCurrent(edition)) return;
-    const record = recordOf(file, edition, result, stored, deps.now());
-    if (record.status !== 'failed') deps.apply(record);
-    // A failed run never costs the file the times it was aligned to before: one try a session.
-    const keepsOlder = record.status === 'failed' && stored?.version === DAI_ALIGN_VERSION && stored.status !== 'failed';
-    if (keepsOlder || isSettled(record, edition.anchors.id)) settled.add(`${file.episodeKey}|${file.contentHash}|${edition.anchors.id}`);
-    if (!keepsOlder) await deps.save(record).catch(() => {});
+    const tries = triesBefore(file, edition.anchors.id, stored) + 1;
+    await keep(recordOf(file, edition, result, tries, deps.now()), stored);
   };
 
   /** The edition it ran for, or null when there was nothing to run. */
@@ -181,7 +200,8 @@ export function createDaiAlignService(deps: DaiAlignServiceDeps): DaiAlignServic
       consider(file.episodeKey);
     },
     noteEdition(edition) {
-      remember(editions, edition.episodeKey, edition);
+      const noted = editions.get(edition.episodeKey);
+      remember(editions, edition.episodeKey, isSameEdition(noted, edition) ? noted : edition);
       consider(edition.episodeKey);
     },
     forget(episodeKey) {

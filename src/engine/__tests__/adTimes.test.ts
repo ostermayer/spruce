@@ -982,6 +982,41 @@ describe('the ad times service', () => {
     assert.equal(h.applied.at(-1)?.daiAnchors?.id, newer.id);
   });
 
+  it('round 2: the anchors lookup hands on every final for good, one without anchors or ads too', async () => {
+    const h = serviceHarness({ renewing: true, lookups: [{ hit: true, matchType: 'episodeKey', adSegments: [], durationSec: 320 }] });
+    h.service.fetchAnchorsOnce(KEY);
+    await h.clock.flush();
+    assert.deepEqual(h.applied.map((u) => [u.partial, u.redo, u.adSegments.length]), [[false, undefined, 0]]);
+  });
+
+  it("round 2: older times seen by the anchors lookup keep the server's wait, or its running search", async () => {
+    const older = { hit: true, matchType: 'episodeKey' as const, adSegments: [ad(0, 30)], durationSec: 320 };
+    const waits = serviceHarness({ renewing: true, lookups: [{ ...older, redo: 'available', retryAfterSec: 3600 }] });
+    waits.service.fetchAnchorsOnce(KEY);
+    await waits.clock.flush();
+    await waits.service.ask(publicEpisode());
+    assert.equal(waits.requests.length, 0);
+    waits.clock.skip(3_600_000);
+    await waits.service.ask(publicEpisode());
+    assert.equal(waits.requests.length, 1);
+
+    const runs = serviceHarness({ renewing: true, lookups: [{ ...older, redo: 'pending' }] });
+    runs.service.fetchAnchorsOnce(KEY);
+    await runs.clock.flush();
+    await runs.service.ask(publicEpisode());
+    assert.equal(runs.requests.length, 0, 'polled, not asked for');
+    assert.equal(runs.service.isPolling(KEY), true);
+  });
+
+  it('round 2: a slow anchors lookup never stops the polls of an ask sent after it', async () => {
+    const older = { hit: true, matchType: 'episodeKey' as const, adSegments: [ad(0, 30)], durationSec: 320 };
+    const h = serviceHarness({ renewing: true, lookups: [{ ...older, redo: 'available', retryAfterSec: 3600 }] });
+    h.service.fetchAnchorsOnce(KEY);
+    await h.service.ask(publicEpisode());
+    await h.clock.flush();
+    assert.equal(h.service.isPolling(KEY), true);
+  });
+
   it('round 1: a lookup that says no search runs stops the poller and keeps its wait', async () => {
     const h = serviceHarness({ renewing: true });
     await h.service.ask(publicEpisode());

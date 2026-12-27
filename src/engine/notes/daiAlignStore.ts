@@ -161,7 +161,7 @@ export function createDaiAlignStore(get: () => DaiAlignState, set: (patch: Parti
     const digest = v1FallbackEditions.get(record.episodeKey)?.timelineDigest;
     const winner = get().alignedVersionByFile?.[alignedFileKey(record.episodeKey, record.contentHash)];
     if (record.status !== 'aligned' || !digest || winner !== DAI_TRACK_ALIGN_VERSION) return;
-    if (!(await NotesStorage.deleteOtherTrackRow(record, digest))) return;
+    if (!(await NotesStorage.saveOverOtherTrackRow(record, digest))) return;
     if (v1FallbackEditions.get(record.episodeKey)?.timelineDigest === digest) set(withV1InCharge(get(), record));
   };
 

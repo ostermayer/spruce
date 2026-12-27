@@ -1044,6 +1044,8 @@ Date: 2026-12-26. (ADR-058 to ADR-060 are server decisions.)
 - The latest answer for an episode wins in the maps, the saved row and the alignment alike: all three start in call order, with no wait between.
 - A final for good ends the alignment of the older times: a run for them neither applies nor saves. A download keeps the times it was aligned to before until the new ones are found. A full-track result normally wins over an anchor one, but not when it belongs to other ad times (`timeline_digest`): once the final's anchors are aligned, that row is removed.
 - A hit or ready answer without its ad list is an error, never "no ads".
+- Older times without ads (`redo` with an empty list) say nothing: they never clear a partial, never mark an episode as renewing and are never aligned. Their wait and a running search still count.
+- Alignment rows are read in turn with the writes. An anchor result is saved before the full-track row for other ad times goes, so a stop between the two loses neither. A failed full-track run over such a row keeps it in use and lets the anchors try.
 - One ask per episode and session. A refusal, a rate limit, a failure in transit or a lost job is not retried in that session: the listener has working times meanwhile.
 
 **Consequences.**

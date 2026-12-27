@@ -67,7 +67,7 @@ import {
   DaiAlignmentRecord,
   DaiTrackAlignmentRecord,
   deleteAlignedDaiRows,
-  deleteOtherTrackRow,
+  saveOverOtherTrackRow,
   selectAllSettledDaiRows,
   selectDaiAlignmentRow,
   selectDaiTrackAlignmentRow,
@@ -1302,13 +1302,16 @@ export const NotesStorage = {
     await runSerialized(async () => deleteAlignedDaiRows(await getNotesDb(), episodeKey));
   },
 
-  async deleteOtherTrackRow(file: { episodeKey: string; contentHash: string }, timelineDigest: string): Promise<boolean> {
-    return runSerialized(async () => deleteOtherTrackRow(await getNotesDb(), file, timelineDigest));
+  async saveOverOtherTrackRow(record: DaiAlignmentRecord, timelineDigest: string): Promise<boolean> {
+    return runSerialized(async () => saveOverOtherTrackRow(await getNotesDb(), record, timelineDigest));
   },
 
-  /** The DAI alignment of one downloaded file of an episode (ADR-049), or null. */
+  /**
+   * The DAI alignment of one downloaded file of an episode (ADR-049), or null. In turn with the
+   * writes, as the v2 read: a row deleted just before is never read back.
+   */
   async loadDaiAlignment(episodeKey: string, audioHash: string): Promise<DaiAlignmentRecord | null> {
-    return selectDaiAlignmentRow(await getNotesDb(), episodeKey, audioHash);
+    return runSerialized(async () => selectDaiAlignmentRow(await getNotesDb(), episodeKey, audioHash));
   },
 
   async saveDaiAlignment(record: DaiAlignmentRecord): Promise<void> {
@@ -1317,7 +1320,7 @@ export const NotesStorage = {
 
   /** The v2 full-track DAI alignment of one downloaded file of an episode (ADR-051), or null. */
   async loadDaiTrackAlignment(episodeKey: string, contentHash: string): Promise<DaiTrackAlignmentRecord | null> {
-    return selectDaiTrackAlignmentRow(await getNotesDb(), episodeKey, contentHash);
+    return runSerialized(async () => selectDaiTrackAlignmentRow(await getNotesDb(), episodeKey, contentHash));
   },
 
   async saveDaiTrackAlignment(record: DaiTrackAlignmentRecord): Promise<void> {

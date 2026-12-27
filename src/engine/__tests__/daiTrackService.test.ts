@@ -1090,6 +1090,52 @@ describe('DAI full-track: daiTrackService worker', () => {
     assert.deepEqual(second.applied, []);
   });
 
+  it('ADR-061 round 2: the same edition noted again after it was forgotten runs, though the first run was still going', async () => {
+    const h = makeTrackHarness();
+    const service = createDaiTrackService(h.deps);
+    const loadTrack = h.deps.loadTrack;
+    let first = true;
+    h.deps.loadTrack = async (params) => {
+      if (!first) return loadTrack(params);
+      first = false;
+      service.forget(EP_KEY);
+      assert.equal(params.shouldStop?.(), true);
+      service.noteEdition(makeEdition());
+      return { status: 'cancelled' };
+    };
+    service.noteFile(FILE);
+    service.noteEdition(makeEdition());
+    await service.idle();
+    assert.equal(h.applied.length, 1);
+  });
+
+  it('ADR-061 round 2: a failed run over a result for other ad times keeps it and lets v1 try the new anchors', async () => {
+    const stored = new Map<string, DaiTrackAlignmentRecord>();
+    const first = makeTrackHarness(listenerCut, stored);
+    const service = createDaiTrackService(first.deps);
+    service.noteFile(FILE);
+    service.noteEdition(makeEdition());
+    await service.idle();
+    const row = { ...stored.get(`${EP_KEY}|${HASH}`)!, trackSha256: '1'.repeat(64) };
+    for (const [timelineDigest, fallbacks] of [['2'.repeat(64), [EP_KEY]], [row.timelineDigest, []]] as const) {
+      const older = { ...row, timelineDigest };
+      const h = makeTrackHarness(listenerCut, new Map([[`${EP_KEY}|${HASH}`, older]]));
+      h.state.decodeClockStepMs = 300;
+      h.deps.maxDecodeMsPerAudioSec = 18;
+      h.deps.minRateSampleSec = 16;
+      const again = createDaiTrackService(h.deps);
+      again.noteFile(FILE);
+      again.noteEdition(makeEdition());
+      await again.idle();
+      assert.deepEqual(h.applied, [older], 'the older times stay in use');
+      assert.deepEqual(h.fallbacks, fallbacks);
+      again.forget(EP_KEY);
+      again.noteEdition(makeEdition());
+      await again.idle();
+      assert.deepEqual(h.fallbacks, [...fallbacks, ...fallbacks], 'v1 forgot its anchors too: it gets them again');
+    }
+  });
+
   it('Round 2 Astra F18: failed Tier A re-run over a preserved disabled Tier B disk row keeps disk row AND falls back to v1', async () => {
     const stored = new Map<string, DaiTrackAlignmentRecord>();
     const prevTierB: DaiTrackAlignmentRecord = {

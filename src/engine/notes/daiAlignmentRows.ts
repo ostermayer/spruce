@@ -279,17 +279,20 @@ export async function deleteAlignedDaiRows(db: NotesDatabase, episodeKey: string
   }
 }
 
-/** Removes a file's full-track result when it is for other ad times than `timelineDigest`; whether it did. */
-export async function deleteOtherTrackRow(
-  db: NotesDatabase,
-  file: { episodeKey: string; contentHash: string },
-  timelineDigest: string
-): Promise<boolean> {
-  const { changes } = await db.runAsync(
-    'DELETE FROM dai_track_alignments WHERE episode_key = ? AND content_hash = ? AND timeline_digest <> ?',
-    [file.episodeKey, file.contentHash, timelineDigest]
-  );
-  return changes > 0;
+/**
+ * Keeps an anchor result, then removes the file's full-track one when it is for other ad times
+ * than `timelineDigest`: in this order, so the file has one of them whenever the app stops.
+ * Whether no full-track verdict is left over it, also when the row was gone before.
+ */
+export async function saveOverOtherTrackRow(db: NotesDatabase, record: DaiAlignmentRecord, timelineDigest: string): Promise<boolean> {
+  await upsertDaiAlignmentRow(db, record);
+  await db.runAsync('DELETE FROM dai_track_alignments WHERE episode_key = ? AND content_hash = ? AND timeline_digest <> ?', [
+    record.episodeKey,
+    record.contentHash,
+    timelineDigest,
+  ]);
+  const left = await selectDaiTrackAlignmentRow(db, record.episodeKey, record.contentHash);
+  return !left || left.status === 'failed';
 }
 
 /**

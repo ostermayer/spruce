@@ -143,7 +143,7 @@ export function createAdTimesStore(
   /** The episode's own times stay; the answer's anchors are used when they fit those times. */
   const keepHeld = (u: AdTimesUpdate, held: HeldAdTimes): NoteAdSegment[] => {
     const maySupersede = heldByKey.get(u.episodeKey) === 'final';
-    if (held === 'renewing' || (!maySupersede && sameHeldTimes(get(), u))) alignOlder(u);
+    if (hasAds(u) && (held === 'renewing' || (!maySupersede && sameHeldTimes(get(), u)))) alignOlder(u);
     return get().adSegmentsByKey[u.episodeKey] ?? [];
   };
 

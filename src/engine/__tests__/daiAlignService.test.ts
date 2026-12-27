@@ -10,6 +10,7 @@ import {
   DAI_TRACK_ALIGN_VERSION,
   DaiAlignmentRecord,
   DaiTrackAlignmentRecord,
+  saveOverOtherTrackRow,
   selectAllSettledDaiRows,
   selectSettledDaiRows,
   selectSettledDaiTrackRows,
@@ -293,6 +294,35 @@ describe('Notes database: DAI alignments (schemas 10, 11 and 12)', () => {
   });
 });
 
+describe('DAI alignment rows: an anchor result over a full-track one (ADR-061)', () => {
+  it('round 2: keeps the anchor row before the older full-track row goes, and tells who is in charge', async () => {
+    const raw = new DatabaseSync(':memory:');
+    const db = nodeNotesDatabase(raw);
+    await migrateNotesDatabase(db);
+    const older = trackRecord();
+    await upsertDaiTrackAlignmentRow(db, older);
+    assert.equal(await saveOverOtherTrackRow(db, record(), older.timelineDigest), false, 'the same ad times: v2 stays');
+    assert.ok(await selectDaiTrackAlignmentRow(db, KEY, HASH));
+
+    raw.exec('DELETE FROM dai_alignments');
+    const full: NotesDatabase = {
+      ...db,
+      runAsync: async (sql, params) => {
+        if (sql.includes('INTO dai_alignments')) throw new Error('disk full');
+        return db.runAsync(sql, params);
+      },
+    };
+    await assert.rejects(() => saveOverOtherTrackRow(full, record(), 'newer'));
+    assert.ok(await selectDaiTrackAlignmentRow(db, KEY, HASH), 'nothing is lost when the anchor row is not kept');
+
+    for (const again of [false, true]) {
+      assert.equal(await saveOverOtherTrackRow(db, record(), 'newer'), true, `row gone before: ${again}`);
+      assert.equal(await selectDaiTrackAlignmentRow(db, KEY, HASH), null);
+      assert.ok(await selectDaiAlignmentRow(db, KEY, HASH));
+    }
+  });
+});
+
 // --- The service -----------------------------------------------------------------------------
 
 const content = [randomFrames(9375, rng(1)), randomFrames(7000, rng(2))];
@@ -418,6 +448,46 @@ describe('DAI alignment service: once per episode and downloaded file', () => {
     service.noteEdition(edition());
     await service.idle();
     assert.deepEqual(h.applied, []);
+  });
+
+  it('round 2: the same edition noted again after it was forgotten runs, though the first run was still going', async () => {
+    const h = harness();
+    const service = createDaiAlignService(h.deps);
+    service.noteFile(FILE);
+    service.noteEdition(edition());
+    while (h.decodes.length === 0) await new Promise((resolve) => setImmediate(resolve));
+    // Forgotten, seen by the run, then noted again before the run has ended.
+    service.forget(KEY);
+    const abandoned = new Promise<void>((resolve) => {
+      const release = h.deps.releaseDecoder;
+      h.deps.releaseDecoder = () => {
+        release();
+        h.deps.releaseDecoder = release;
+        service.noteEdition(edition());
+        resolve();
+      };
+    });
+    await abandoned;
+    await service.idle();
+    assert.equal(h.saved.length, 1);
+    assert.deepEqual(h.applied, h.saved);
+  });
+
+  it('round 2: a timeout for new anchors over an older aligned result is tried again, three times in all', async () => {
+    const stored = new Map([[`${KEY}|${HASH}`, record({ anchorsId: 'older' })]]);
+    const h = harness(listener, stored);
+    h.state.clockStep = 60_000;
+    const service = createDaiAlignService(h.deps);
+    service.noteEdition(edition());
+    let runs = 0;
+    for (let i = 0; i < 5; i += 1) {
+      const released = h.released;
+      service.noteFile(FILE);
+      await service.idle();
+      runs += h.released - released;
+    }
+    assert.equal(runs, 3);
+    assert.deepEqual(h.saved, [], 'the older result stays');
   });
 
   it('round 1: a failed run for new anchors leaves the older aligned result on the device', async () => {

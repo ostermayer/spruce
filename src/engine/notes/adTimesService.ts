@@ -234,16 +234,39 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
     if (answer.status === 'ready') fetchAnchorsOnce(episodeKey);
   };
 
-  /** The episode final's anchors / full-track descriptor, from one lookup; nothing else is taken. */
+  /** The server looks for the episode's ads now: polled, not asked for. */
+  const startJob = (episodeKey: string, retryAfterSec?: number) => {
+    noteWait(episodeKey, retryAfterSec);
+    if (isPendingJob(records.get(episodeKey), deps.now())) return;
+    setRecord(episodeKey, { kind: 'pending', sinceMs: deps.now() });
+    rechecked.delete(episodeKey);
+  };
+
+  const rest = (episodeKey: string, retryAfterSec?: number) => {
+    pollers.stop(episodeKey);
+    noteWait(episodeKey, retryAfterSec);
+    setRecord(episodeKey, heldForRedo(deps.now(), retryAfterSec));
+  };
+
+  /** What a `redo` seen by the anchors lookup says of the search: its wait, or that one runs. */
+  const takeRedoJob = (episodeKey: string, reading: LookupReading) => {
+    if (reading.job !== 'pending') return rest(episodeKey, reading.retryAfterSec);
+    startJob(episodeKey, reading.retryAfterSec);
+    for (const id of askers.get(episodeKey) ?? []) pollPending(episodeKey, id);
+  };
+
+  /** The episode's final with its anchors / full-track descriptor, from one lookup. */
   const fetchAnchors = async (episodeKey: string): Promise<'final' | 'not_final' | 'error'> => {
+    const heard = records.get(episodeKey);
     try {
       const reading = classifyLookup(episodeKey, (await deps.lookup(episodeKey)).result);
       if (!reading.update || reading.update.partial) return 'not_final';
-      if (reading.update.daiAnchors || reading.update.daiTrack) {
-        deps.apply(reading.update);
-      }
+      deps.apply(reading.update);
+      if (!reading.update.redo) return 'final';
+      // An ask or a poll that spoke since this lookup went knows more of the search.
+      if (records.get(episodeKey) === heard) takeRedoJob(episodeKey, reading);
       // Older times' anchors settle nothing: the final that replaces them has its own.
-      return reading.update.redo ? 'not_final' : 'final';
+      return 'not_final';
     } catch {
       // The download keeps the 1.0.3 rule until its next lookup.
       return 'error';
@@ -351,23 +374,13 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
 
     watch(episodeKey, episodeId, retryAfterSec) {
       remember(episodeKey, episodeId);
-      noteWait(episodeKey, retryAfterSec);
-      if (!isPendingJob(records.get(episodeKey), deps.now())) {
-        setRecord(episodeKey, { kind: 'pending', sinceMs: deps.now() });
-        rechecked.delete(episodeKey);
-      }
+      startJob(episodeKey, retryAfterSec);
       pollPending(episodeKey, episodeId);
     },
 
     hold: holdRecord,
 
-    rest(episodeKey, retryAfterSec) {
-      // A final for good may have come meanwhile.
-      if (!deps.isRenewal(episodeKey)) return;
-      pollers.stop(episodeKey);
-      noteWait(episodeKey, retryAfterSec);
-      setRecord(episodeKey, heldForRedo(deps.now(), retryAfterSec));
-    },
+    rest,
 
     isPending: (episodeKey) => {
       const record = records.get(episodeKey);
