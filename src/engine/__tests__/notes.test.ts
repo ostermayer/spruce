@@ -7141,6 +7141,24 @@ describe('DAI alignment: the notes store (ADR-049)', () => {
     }
   });
 
+  it('final check: an older full-track row the player does not hold goes too when new anchors are aligned (ADR-061)', async () => {
+    const t = setUp(() => finalBody);
+    try {
+      const key = alignedFileKey(sample.episodeKey, sha256(t.filePath));
+      await t.state().initializeNotes();
+      // On the disk only: its read at launch failed, or its run ended as the final came.
+      t.h.runSql(olderTrackRow(sha256(t.filePath)));
+      await t.state().onEpisodeDownloaded({ ...input, localFilePath: t.fileUri });
+      await until(() => Boolean(t.state().alignedAdSegmentsByFile[key]));
+      const app = t.h.relaunch().notesService.usePineNotesStore;
+      await app.getState().initializeNotes();
+      const kept = (app.getState() as unknown as DaiState).alignedAdSegmentsByFile[key];
+      assert.deepEqual(kept.map((a) => a.startSec), t.state().alignedAdSegmentsByFile[key].map((a) => a.startSec));
+    } finally {
+      t.done();
+    }
+  });
+
   it('round 2: new anchors take over though the older full-track row is gone already (ADR-061)', async () => {
     const t = setUp(() => finalBody);
     try {

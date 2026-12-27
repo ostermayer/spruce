@@ -853,6 +853,8 @@ function serviceHarness(options: {
     isRenewal: () => renewing,
     apply: (u) => {
       applied.push(u);
+      // As the store: older times without ads change nothing.
+      if (u.redo && u.adSegments.length === 0) return;
       if (!u.partial) renewing = Boolean(u.redo);
       // As the store: an empty episode final keeps nothing, so nothing on the device says "done".
       if (!u.partial && !u.redo && (u.adSegments.length > 0 || u.possibleAdSegments.length > 0)) holdsFinal = true;
@@ -1015,6 +1017,34 @@ describe('the ad times service', () => {
     await h.service.ask(publicEpisode());
     await h.clock.flush();
     assert.equal(h.service.isPolling(KEY), true);
+  });
+
+  it("final check: an answer without a wait, or with a shorter one, never shortens the server's wait", async () => {
+    const older = { adSegments: [], possibleAdSegments: [], durationSec: 320, redo: 'available' as const };
+    const h = serviceHarness({
+      answers: [{ status: 'ready', ...older, retryAfterSec: 3600 }],
+      lookups: [{ hit: true, matchType: 'episodeKey', ...older }],
+    });
+    await h.service.ask(publicEpisode());
+    await h.clock.flush();
+    assert.equal(h.lookups.length, 1, 'the anchors lookup, with no wait of its own');
+    h.service.rest(KEY, 60);
+    h.clock.skip(3_599_000);
+    await h.service.ask(publicEpisode());
+    assert.equal(h.requests.length, 1);
+    h.clock.skip(1_000);
+    await h.service.ask(publicEpisode());
+    assert.equal(h.requests.length, 2);
+  });
+
+  it('final check: a lookup that lands while the ask is on its way leaves the ask and its polls alone', async () => {
+    const h = serviceHarness({ renewing: true });
+    const asking = h.service.ask(publicEpisode());
+    h.service.rest(KEY, 3600);
+    assert.equal(h.service.isPending(KEY), true);
+    await asking;
+    await h.clock.advance(5_000);
+    assert.deepEqual(h.lookups, [5_000]);
   });
 
   it('round 1: a lookup that says no search runs stops the poller and keeps its wait', async () => {

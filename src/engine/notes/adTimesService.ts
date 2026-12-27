@@ -128,7 +128,9 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
   };
 
   const noteWait = (episodeKey: string, retryAfterSec?: number) => {
-    if (retryAfterSec && retryAfterSec > 0) notBeforeMs.set(episodeKey, deps.now() + retryAfterSec * MS_PER_SECOND);
+    if (!retryAfterSec || retryAfterSec <= 0) return;
+    const untilMs = deps.now() + retryAfterSec * MS_PER_SECOND;
+    notBeforeMs.set(episodeKey, Math.max(notBeforeMs.get(episodeKey) ?? 0, untilMs));
   };
 
   const setRecord = (episodeKey: string, record: AdAskRecord) => {
@@ -152,6 +154,15 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
     setRecord(episodeKey, { kind: 'held', untilMs: unavailableUntilMs(reason, deps.now(), retryAfterSec) });
   };
 
+  /** No search runs for its older times: held for the longest wait given. An ask on its way or a final knows more. */
+  const holdForRedo = (episodeKey: string, retryAfterSec?: number) => {
+    const record = records.get(episodeKey);
+    if (record?.kind === 'asking' || record?.kind === 'ready') return;
+    noteWait(episodeKey, retryAfterSec);
+    const longerHold = record?.kind === 'held' && !mayAskForAdTimes(record, deps.now() + (retryAfterSec ?? 0) * MS_PER_SECOND);
+    if (!longerHold) setRecord(episodeKey, heldForRedo(deps.now(), retryAfterSec));
+  };
+
   const pollOnce = async (episodeKey: string): Promise<AdPollOutcome> => {
     let reading: LookupReading;
     try {
@@ -165,10 +176,10 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
   /** A poll's answer: its ads at once, then what the job's status means for the next ask. */
   const takeReading = (episodeKey: string, reading: LookupReading) => {
     if (reading.update) deps.apply(reading.update);
+    if (reading.job === 'redoable') return holdForRedo(episodeKey, reading.retryAfterSec);
     noteWait(episodeKey, reading.retryAfterSec);
     if (reading.job === 'final') setRecord(episodeKey, { kind: 'ready' });
     if (reading.job === 'unavailable') holdRecord(episodeKey, reading.reason ?? 'unknown', reading.retryAfterSec);
-    if (reading.job === 'redoable') setRecord(episodeKey, heldForRedo(deps.now(), reading.retryAfterSec));
     if (reading.job === 'none') {
       // The job is gone: free to ask again, a minute after the last ask at most.
       deleteRecord(episodeKey);
@@ -244,8 +255,7 @@ export function createAdTimesService(deps: AdTimesServiceDeps): AdTimesService {
 
   const rest = (episodeKey: string, retryAfterSec?: number) => {
     pollers.stop(episodeKey);
-    noteWait(episodeKey, retryAfterSec);
-    setRecord(episodeKey, heldForRedo(deps.now(), retryAfterSec));
+    holdForRedo(episodeKey, retryAfterSec);
   };
 
   /** What a `redo` seen by the anchors lookup says of the search: its wait, or that one runs. */

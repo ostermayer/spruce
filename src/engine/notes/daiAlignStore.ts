@@ -32,7 +32,7 @@ import { createInsertionAdVerifier } from '../playback/daiAdLibrary';
 import { encodeFrames, encodeQuietMask } from '../playback/daiFingerprint';
 import { DAI_SEARCH_PHASES, decodedWindowFrom } from '../playback/daiSearch';
 import { canonicalTimelineDigest } from '../playback/daiTrackFormat';
-import { alignedFileKey, DownloadContentHash } from '../playback/smartSkip';
+import { DownloadContentHash } from '../playback/smartSkip';
 import { AdTimesUpdate } from './adTimesMaps';
 import { isArchivePlaybackEpisode } from './archivePlayback';
 import { createExpoDaiAdLibraryCache } from './daiAdLibraryCache';
@@ -41,7 +41,6 @@ import { createDaiAlignService, DaiAlignService, DaiEdition, DaiLocalFile } from
 import {
   AlignedAdTimes,
   AnyDaiAlignmentRecord,
-  DAI_TRACK_ALIGN_VERSION,
   DaiAlignmentRecord,
   withAlignedRecords,
   withoutAlignedFiles,
@@ -154,13 +153,13 @@ export function createDaiAlignStore(get: () => DaiAlignState, set: (patch: Parti
 
   /**
    * A full-track result normally wins over an anchor one. When it was found for other ad times
-   * than the final's, the anchor result of that final takes its place, for good (ADR-061).
+   * than the final's, the anchor result of that final takes its place, for good (ADR-061). The
+   * row is looked for on the disk: the maps may lack it (a failed read at launch).
    */
   const applyV1 = async (record: DaiAlignmentRecord): Promise<void> => {
     apply(record);
     const digest = v1FallbackEditions.get(record.episodeKey)?.timelineDigest;
-    const winner = get().alignedVersionByFile?.[alignedFileKey(record.episodeKey, record.contentHash)];
-    if (record.status !== 'aligned' || !digest || winner !== DAI_TRACK_ALIGN_VERSION) return;
+    if (record.status !== 'aligned' || !digest) return;
     if (!(await NotesStorage.saveOverOtherTrackRow(record, digest))) return;
     if (v1FallbackEditions.get(record.episodeKey)?.timelineDigest === digest) set(withV1InCharge(get(), record));
   };
