@@ -110,7 +110,7 @@ Actions: `initializeNotes`, `refreshWalletBalance`, `reconcilePendingTopups`, `e
 2. `shouldAutoQueueEpisodeForNotes` returns `queue_now` or `skip`.
 3. `queue_now`: `lookupEpisodeNoteApi` (`/lookup`) returns a cached note at once; otherwise `queueEpisodeNoteApi` (`/queue`) starts a job (both through `runCaptureServerStep`, which may switch a stored note to a fresh link on a definite miss) and `pollPendingJobs` polls `/jobs/:jobId` every 2.5 s while jobs are open.
 4. A ready note goes through `applyServerNoteToLocal`, is saved by `NotesStorage`, and is written as Markdown in `Documents/pine_notes/`.
-5. On installs that support Lightning, the credits sheet offers preset and custom amounts. It calls `createTopupInvoiceApi` and polls `pollTopupInvoiceStatusApi`. Unfinished invoices are kept as `PendingTopupRecord` for reconciliation.
+5. For Lightning, the credits sheet offers preset and custom amounts. It calls `createTopupInvoiceApi` and polls `pollTopupInvoiceStatusApi`. Unfinished invoices are kept as `PendingTopupRecord` for reconciliation.
 6. See [Store packs](#store-packs) for iOS and Android purchases.
 
 ## Free ad times for every download

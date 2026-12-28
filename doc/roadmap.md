@@ -80,6 +80,7 @@ The standing device checks are under "Open platform threads".
 ## Google Play: credits by Lightning too (Dan, 2026-12-28)
 
 - [ ] Google Play installs offer Lightning below the Google Play packs, as on iPhone: 1.0.6 build 14 (ADR-037).
+- [ ] A store purchase and a Lightning payment credited to one key within seconds can show the older balance until the next refresh (`applyTopupResult`); the server's balance stays right. Fix: refresh after a settlement that overlaps another credit. (Build 14 review: Neon F2.)
 - [ ] Open: whether to join Google's alternative billing programs, which ask for enrollment, a choice screen and a report of each such purchase.
 
 ## Next (proposed order)
