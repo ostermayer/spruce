@@ -505,7 +505,7 @@ Date: 2026-12-11.
 **Decision.** The local `modules/spruce-play-billing` module uses Google Play Billing Library 8.0.0 and implements the same purchase, update, replay and finish interface as `modules/spruce-storekit`. `notesService.ts` checks `PlayBilling.isInstalledFromGooglePlay()` once at startup.
 
 - Google Play (`com.android.vending`) installs enable Play Billing, record its purchases as `google_play`, and offer Lightning below the packs.
-- With no Recovery Key, a Google Play install makes none, for a pack or for Lightning, until Google Play has said whether a paid purchase waits for one. If Google Play does not answer, the listener can try again or restore a key.
+- With no Recovery Key, a Google Play install makes none, for a pack or for Lightning, until Google Play has said whether a paid purchase waits for one. If Google Play does not answer, the listener can try again or restore a key. Where Google Play billing can never work (no Google account, an unsupported country), Lightning may make a key, unless a purchase is already known to wait.
 - Other Android installs, including direct APKs and Zapstore, offer Lightning top-ups only. Having Google Play Services installed does not select Play Billing.
 
 **Consequences.** One Android build supports both paths. A Play purchase credits the same anonymous wallet as the other payment methods. Consumption follows the finish rules in ADR-029. Pending purchases stay unconsumed for retry. See [Google Play submission](google-play-submission.md) for release checks and ADR-045 for pack values.
