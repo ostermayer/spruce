@@ -677,19 +677,21 @@ async function readCreditKey(): Promise<string | null> {
 }
 
 /**
- * SecureStore holds `key`: a Documents copy that is missing or unreadable is written again,
+ * SecureStore holds `key`: a Documents copy that is missing or not whole is written again,
  * best effort (a reinstall keeps the Keychain but not Documents; a write may have failed). A
  * copy of another key is kept in the conflict file first, and stays put if it can't be: it may
  * be newer than SecureStore's (an earlier build saved it where SecureStore refused the write).
+ * One that can't be read now may be such a copy: it stays, and the next save looks again.
  */
 async function repairFallbackCopy(key: string): Promise<void> {
   if (fallbackCopyKey === key) return;
-  const copy = await readKeyCopy();
-  if (copy === key) {
+  const copy = await readKeyCopyState();
+  if (!copy.readable) return;
+  if (copy.value === key) {
     fallbackCopyKey = key;
     return;
   }
-  if (copy && !(await keepConflictingKey(copy))) return;
+  if (copy.value && !(await keepConflictingKey(copy.value))) return;
   await writeFallbackCopy(key);
 }
 
@@ -757,8 +759,10 @@ async function writeFallbackCopy(valid: string): Promise<void> {
     fallbackCopyKey = valid;
   } catch {
     fallbackCopyKey = undefined;
-    // Another key's copy would load at a launch that can't read SecureStore; this key's stays.
-    if ((await readKeyCopy()) !== valid) removeKeyCopyQuietly();
+    // Another key's copy would load at a launch that can't read SecureStore; this key's stays,
+    // and so does one that can't be read now.
+    const copy = await readKeyCopyState();
+    if (copy.readable && copy.value !== valid) removeKeyCopyQuietly();
   }
 }
 

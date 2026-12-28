@@ -120,10 +120,9 @@ export default function CreditsSpendingScreen() {
   useFocusEffect(
     useCallback(() => {
       reloadLocalHistory().catch(() => {});
-      if (usePineNotesStore.getState().wallet.creditKey) {
-        refreshWalletBalance().catch(() => {});
-        refreshArchiveList().catch(() => {});
-      }
+      // Also with no key: the refresh finds one that could not be read at launch.
+      refreshWalletBalance().catch(() => {});
+      refreshArchiveList().catch(() => {});
     }, [reloadLocalHistory, refreshWalletBalance, refreshArchiveList])
   );
 
@@ -133,13 +132,13 @@ export default function CreditsSpendingScreen() {
       await Promise.all([
         appStoreCredits.enabled ? appStoreCredits.replay().catch(() => {}) : Promise.resolve(),
         reloadLocalHistory(),
-        wallet.creditKey ? refreshWalletBalance().catch(() => {}) : Promise.resolve(),
-        wallet.creditKey ? refreshArchiveList().catch(() => {}) : Promise.resolve(),
+        refreshWalletBalance().catch(() => {}),
+        refreshArchiveList().catch(() => {}),
       ]);
     } finally {
       setRefreshing(false);
     }
-  }, [reloadLocalHistory, refreshWalletBalance, refreshArchiveList, wallet.creditKey]);
+  }, [reloadLocalHistory, refreshWalletBalance, refreshArchiveList]);
 
   const months = useMemo(
     () => spendingByMonth(notes, undefined, extraCharges),

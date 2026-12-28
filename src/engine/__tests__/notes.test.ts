@@ -8528,6 +8528,89 @@ describe('1.0.2 review round 2: credits reach only the key in use, and a removed
       assert.equal(await adopt(), 'verified');
     }));
 
+  it('a Documents copy that cannot be read is never overwritten or deleted (last check: Carbon F1)', () =>
+    withServer(async (h) => {
+      const copy = path.join(h.docsDir, COPY_FILE);
+      const holdB = () => fs.writeFileSync(copy, JSON.stringify({ creditKey: KEY_B }));
+      const heldKey = () => (JSON.parse(fs.readFileSync(copy, 'utf8')) as { creditKey: string }).creditKey;
+      const failReads = () =>
+        h.setBeforeReadHook((p) => {
+          if (p === copy) throw new Error('I/O error');
+        });
+      await launchWithKey(h, 7_000_000);
+      holdB();
+      const { notesStorage } = h.relaunch();
+      failReads();
+      const loaded = await notesStorage.NotesStorage.loadWalletState();
+      assert.equal(loaded.creditKey, KEY_A);
+      await notesStorage.NotesStorage.saveWalletState({ ...loaded, balanceMicros: 1 });
+      assert.equal(heldKey(), KEY_B, 'a launch and a balance save leave it');
+
+      h.setBeforeWriteHook((p) => {
+        if (p.startsWith(copy)) throw new Error('disk full');
+      });
+      await notesStorage.savePersistedCreditKey(`pine_${'c'.repeat(64)}`);
+      assert.equal(heldKey(), KEY_B, 'a failed copy of a new key leaves it');
+      h.setBeforeWriteHook(null);
+
+      // Readable again: B is kept for the listener before the copy is replaced.
+      h.setBeforeReadHook(null);
+      h.secureStore.set(SECURE_ITEM, KEY_A);
+      assert.equal(await h.relaunch().notesStorage.loadPersistedCreditKey(), KEY_A);
+      assert.equal(heldKey(), KEY_A);
+      const kept = fs.readFileSync(path.join(h.docsDir, 'pine_notes_credit_key_conflict_v1.json'), 'utf8');
+      assert.ok(kept.includes(KEY_B));
+    }));
+
+  it('a device backup keeps its recovery key while the saved one is unread, and is written again once found (last check: Carbon F2)', () =>
+    withServer(async (h) => {
+      const { next, store, unlock } = await launchLocked(h);
+      const { writeCloudBackupSnapshot, readCloudBackupSnapshot } = h.loadModule('src/engine/storage/cloudBackup.ts') as {
+        writeCloudBackupSnapshot: (params: Record<string, unknown>) => Promise<unknown>;
+        readCloudBackupSnapshot: () => Promise<{ notesCreditKey?: string } | null>;
+      };
+      const on = { enabled: true, lastBackedUpAt: null };
+      const settings = { cloudBackup: { settings: on, episodes: on, podcasts: on, playlists: on } };
+      const backUp = async (notesCreditKey: string | null) => {
+        await writeCloudBackupSnapshot({ deviceId: 'd', settings, podcasts: [], episodes: [], playlists: [], notesCreditKey });
+        return (await readCloudBackupSnapshot())?.notesCreditKey;
+      };
+      assert.equal(await backUp(KEY_B), KEY_B);
+      assert.equal(await backUp(null), KEY_B, 'unread: the last backup\'s key stays');
+      unlock();
+      assert.equal(await backUp(null), KEY_A, 'readable: the saved key');
+
+      let backups = 0;
+      const service = next.notesService as unknown as { registerNotesWalletBackupCallback: (cb: () => void) => void };
+      service.registerNotesWalletBackupCallback(() => {
+        backups += 1;
+      });
+      await store.getState().refreshWalletBalance();
+      assert.deepEqual([store.getState().wallet.creditKey, backups], [KEY_A, 1]);
+      await store.getState().disconnectCreditKey();
+      assert.equal(await backUp(null), undefined, 'a removed key leaves the backup');
+    }));
+
+  it('a refresh that finds the key late also credits its paid top-up (last check: Carbon F3)', () =>
+    withServer(async (h) => {
+      const soon = Date.now() + 60_000;
+      const { next, store, unlock } = await launchLocked(h, [
+        { invoiceId: INVOICE, creditKey: KEY_A, expiresAtMs: soon, createdAt: Date.now() },
+      ]);
+      globalThis.fetch = paidServer(7_000_000);
+      unlock();
+      await store.getState().refreshWalletBalance();
+      await flushAll();
+      assert.deepEqual(await pendingIds(next), []);
+      assert.equal(store.getState().topupsLogged, 1);
+    }));
+
+  it('Credits & Spending refreshes with no key loaded too (last check: Carbon F3)', () => {
+    const screen = fs.readFileSync(path.join(process.cwd(), 'src/app/credits.tsx'), 'utf8');
+    assert.equal(screen.match(/refreshWalletBalance\(\)/g)?.length, 2);
+    assert.doesNotMatch(screen, /creditKey/);
+  });
+
   it('a restore asks when the saved top-ups cannot be read (review round 1: Neon F1, Carbon F2)', () =>
     withServer(async (h) => {
       const store = await launchWithKey(h, 0);

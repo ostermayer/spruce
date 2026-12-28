@@ -1145,8 +1145,8 @@ export async function exportAllNotesMarkdown(notes: EpisodeNote[]): Promise<{
 let walletBackupCallback: (() => void) | null = null;
 
 /**
- * Registers a callback fired whenever the credits wallet key is created, restored, or
- * disconnected so the app can immediately refresh its iCloud / Google device backup.
+ * Registers a callback fired whenever the credits wallet key is created, restored, found
+ * late, or disconnected so the app can immediately refresh its iCloud / Google device backup.
  */
 export function registerNotesWalletBackupCallback(cb: () => void): void {
   walletBackupCallback = cb;
@@ -2030,6 +2030,8 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     if (wallet?.creditKey !== missed) throw new WalletUnreadError();
     walletMutationSeq += 1;
     set({ wallet });
+    // A backup written meanwhile may lack this key.
+    notifyWalletBackupChanged();
   };
 
   /**
@@ -2429,11 +2431,6 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       if (appStoreCredits.enabled) {
         appStoreCredits.replay().catch(() => {});
       }
-      if (NotesStorage.hasPendingTopupsHint() === true) {
-        get()
-          .reconcilePendingTopups()
-          .catch(() => {});
-      }
       if (!get().wallet.creditKey) {
         try {
           await requireReadWallet();
@@ -2441,6 +2438,12 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           // A row saved now would name no key, over the saved key's cached balance.
           return get().wallet;
         }
+      }
+      // Unknown (null) after a launch that could not read the key: startup's check stopped early.
+      if (NotesStorage.hasPendingTopupsHint() !== false) {
+        get()
+          .reconcilePendingTopups()
+          .catch(() => {});
       }
       const startSeq = walletMutationSeq;
       const current = get().wallet;
