@@ -1,6 +1,6 @@
-# Google Play Store submission checklist (Android 1.0.6, `versionCode` 14)
+# Google Play Store submission checklist (Android 1.0.6, `versionCode` 15)
 
-The Google Play Console steps are completed by hand. This checklist covers Spruce on Android (`com.spruceapp.player`, `version` `1.0.6`, `android.versionCode` `14` in `app.json`) and stays 100% consistent with [app-store-submission.md](app-store-submission.md) and the [privacy policy](https://spruceapp.fm/privacy/). Background: [decisions.md](decisions.md) ADR-021 (free app; paid Notes & Archive credits), ADR-029 (StoreKit credits), ADR-033 (IAP refunds and stale top-up claims), ADR-036 (cross-platform release sync), and ADR-037 (Google Play Billing & Play-installer Payments Policy gating).
+The Google Play Console steps are completed by hand. This checklist covers Spruce on Android (`com.spruceapp.player`, `version` `1.0.6`, `android.versionCode` `15` in `app.json`) and stays 100% consistent with [app-store-submission.md](app-store-submission.md) and the [privacy policy](https://spruceapp.fm/privacy/). Background: [decisions.md](decisions.md) ADR-021 (free app; paid Notes & Archive credits), ADR-029 (StoreKit credits), ADR-033 (IAP refunds and stale top-up claims), ADR-036 (cross-platform release sync), and ADR-037 (Google Play Billing & Play-installer Payments Policy gating).
 
 ---
 
@@ -187,7 +187,7 @@ YOUR DATA, EVERYWHERE
 100% free and open source (GPL-3.0). Learn more at https://spruceapp.fm
 ```
 
-#### Release notes — 1.0.6 / `versionCode` 14 *(466 / 500 characters)*
+#### Release notes — 1.0.6 / `versionCode` 15 *(466 / 500 characters)*
 
 ```text
 • App icons: five pictures in six colors.
@@ -294,7 +294,7 @@ Use this text if Play Console prompts for reviewer instructions (no AI vendor na
 
 ### 8.1 Android App Bundle (`.aab`) & Play App Signing
 
-1. Bump `android.versionCode` in `app.json` for every upload to Google Play (currently `14`, `version` `"1.0.6"`).
+1. Bump `android.versionCode` in `app.json` for every upload to Google Play (currently `15`, `version` `"1.0.6"`).
 2. Enroll in **Play App Signing** when creating the app in Play Console and keep your upload keystore backed up safely offline (never commit keystores or passwords to git).
 3. Regenerate the clean Android project and verify zero TypeScript, lint, or test failures before building:
    ```bash
