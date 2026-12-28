@@ -478,8 +478,13 @@ function NotesCreditsModalBody({
 
       // Create + persist the private recovery key BEFORE any payment exists, so credits can
       // never be paid for without a saved key to receive them.
-      const walletKey = await usePineNotesStore.getState().ensureWalletCreated();
+      const walletKey = await appStoreCredits.keyForOtherPayment();
       if (!stillWanted()) return;
+      if (!walletKey) {
+        setErrorMessage(storeLabels.awaitingKeyText);
+        setPhase('error');
+        return;
+      }
       // The key was removed or replaced while the quote loaded: paying it would credit that key.
       const keyLeftUse = () => usePineNotesStore.getState().wallet.creditKey !== walletKey;
 
@@ -542,7 +547,7 @@ function NotesCreditsModalBody({
       );
       setPhase('error');
     }
-  }, [customAmountError, effectiveAmountUsd, topupBounds, topupRangeLabel]);
+  }, [customAmountError, effectiveAmountUsd, storeLabels, topupBounds, topupRangeLabel]);
 
   const checkInvoiceStatus = useCallback(
     async (manual = false, expireIfUnsettled = false) => {

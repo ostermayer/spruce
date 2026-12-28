@@ -94,6 +94,11 @@ export interface AppStoreService {
    * and so resolving, only once that replay ends.
    */
   addWaitingPurchasesToNewKey(): Promise<void>;
+  /**
+   * The key for a payment made outside the store (Lightning), created if there is none. Null
+   * while paid store purchases wait for a key: one made now would take them before a restore.
+   */
+  keyForOtherPayment(): Promise<string | null>;
   /** The active Recovery Key changed (created, restored, removed): replays for the new state. */
   onKeyChanged(): void;
   /** Credits every unfinished purchase. Calls during a replay run it once more after it. */
@@ -294,6 +299,8 @@ export function createAppStoreService(deps: AppStoreServiceDeps): AppStoreServic
     }
   };
 
+  const keyForOtherPayment = async () => ((await purchasesWaitForKey()) ? null : createKey());
+
   const open = () => {
     if (!deps.enabled) return () => {};
     openSheets += 1;
@@ -324,6 +331,7 @@ export function createAppStoreService(deps: AppStoreServiceDeps): AppStoreServic
     open,
     purchase,
     addWaitingPurchasesToNewKey,
+    keyForOtherPayment,
     onKeyChanged() {
       if (!deps.enabled) return;
       state.setState({ notice: null });

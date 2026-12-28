@@ -866,6 +866,27 @@ describe('App Store packs: purchases waiting for a Recovery Key', () => {
     assert.deepEqual(h.announced, [creditedText]);
   });
 
+  it('a Lightning payment makes no key while a store purchase waits for one', async () => {
+    const h = serviceHarness();
+    h.unfinished = [transaction('107')];
+    // Not reported yet: the check asks the store itself.
+    assert.equal(await h.service.keyForOtherPayment(), null);
+    assert.equal(h.keysCreated, 0);
+    assert.deepEqual(h.exchanges, []);
+
+    h.walletKey = KEY_B;
+    h.service.onKeyChanged();
+    await h.service.replay();
+    assert.equal(await h.service.keyForOtherPayment(), KEY_B);
+    assert.deepEqual(h.exchanges, [{ key: KEY_B, id: '107' }]);
+  });
+
+  it('a Lightning payment with nothing waiting creates the key', async () => {
+    const h = serviceHarness();
+    assert.equal(await h.service.keyForOtherPayment(), KEY_NEW);
+    assert.equal(h.keysCreated, 1);
+  });
+
   it('a purchase delivered during a replay keeps waiting after it', async () => {
     const h = serviceHarness();
     h.service.start();
