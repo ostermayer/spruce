@@ -12,7 +12,7 @@
 
 ## Release 1.0.6
 
-One release on iOS, the Android APK (GitHub) and Zapstore, on the same day. `release/1.0.6` holds the version, the build numbers, the changelog and the store texts on top of `main` at 2ba441b. It is not merged. Build 13 goes to TestFlight for the device checks first. The changelog lists every user-facing change.
+One release on iOS, the Android APK (GitHub) and Zapstore, on the same day. `release/1.0.6` holds the version, the build numbers, the changelog and the store texts on top of `main` at 2ba441b. It is not merged. Build 13 went to TestFlight first, for the device checks. Build 14 adds Lightning on Google Play installs. The changelog lists every user-facing change.
 
 ### Merged on `main`
 

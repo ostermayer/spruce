@@ -500,7 +500,7 @@ Date: 2026-12-11.
 
 **Status.** Updated 2026-12-28 (owner's decision): Google Play installs offer Lightning next to Play Billing, as iOS does (ADR-029). Until 1.0.6 build 13 they hid it.
 
-**Context.** Android users install Spruce from Google Play, direct APKs and other stores. The installer determines the available payment method. This replaces the Android behavior described in the original ADR-029.
+**Context.** Android users install Spruce from Google Play, direct APKs and other stores. Every Android install offers Lightning; the installer decides only whether Google Play Billing is offered too. This replaces the Android behavior described in the original ADR-029.
 
 **Decision.** The local `modules/spruce-play-billing` module uses Google Play Billing Library 8.0.0 and implements the same purchase, update, replay and finish interface as `modules/spruce-storekit`. `notesService.ts` checks `PlayBilling.isInstalledFromGooglePlay()` once at startup.
 
