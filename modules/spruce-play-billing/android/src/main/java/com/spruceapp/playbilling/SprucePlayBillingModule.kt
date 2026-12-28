@@ -42,6 +42,7 @@ import java.util.concurrent.atomic.AtomicInteger
 private const val TAG = "SprucePlayBilling"
 private const val PLAY_STORE_PACKAGE = "com.android.vending"
 private const val TRANSACTION_UPDATE_EVENT = "onTransactionUpdate"
+private const val BILLING_UNAVAILABLE_CODE = "ERR_BILLING_UNAVAILABLE"
 private const val CONNECT_TIMEOUT_MS = 15_000L
 private const val PURCHASE_CALLBACK_TIMEOUT_MS = 180_000L
 private const val FOREGROUND_RECOVERY_GRACE_MS = 2_500L
@@ -338,7 +339,7 @@ class SprucePlayBillingModule : Module() {
             } else {
               deferred.completeExceptionally(
                 PlayBillingException(
-                  "ERR_BILLING_CONNECT",
+                  billingErrorCode("ERR_BILLING_CONNECT", billingResult),
                   safeBillingErrorMessage("Unable to connect to Google Play Billing", billingResult)
                 )
               )
@@ -811,7 +812,7 @@ class SprucePlayBillingModule : Module() {
     val result = queryInAppPurchases()
     if (result.billingResult.responseCode != BillingClient.BillingResponseCode.OK) {
       throw PlayBillingException(
-        "ERR_QUERY_PURCHASES",
+        billingErrorCode("ERR_QUERY_PURCHASES", result.billingResult),
         safeBillingErrorMessage("Unable to query Google Play purchases", result.billingResult)
       )
     }
@@ -968,6 +969,17 @@ class SprucePlayBillingModule : Module() {
   private fun safeBillingErrorMessage(prefix: String, billingResult: BillingResult): String {
     return "$prefix (${responseCodeName(billingResult.responseCode)})."
   }
+
+  /**
+   * JavaScript reads only the code. These two answers mean this device cannot use Google Play
+   * Billing at all (no Google account, an unsupported country); any other failure may pass.
+   */
+  private fun billingErrorCode(otherwise: String, billingResult: BillingResult): String =
+    when (billingResult.responseCode) {
+      BillingClient.BillingResponseCode.BILLING_UNAVAILABLE,
+      BillingClient.BillingResponseCode.FEATURE_NOT_SUPPORTED -> BILLING_UNAVAILABLE_CODE
+      else -> otherwise
+    }
 
   private fun responseCodeName(code: Int): String = when (code) {
     BillingClient.BillingResponseCode.OK -> "OK"

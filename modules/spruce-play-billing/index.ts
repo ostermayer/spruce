@@ -119,7 +119,8 @@ export async function finishTransaction(transactionId: string): Promise<boolean>
 /**
  * Paid one-time purchases that have not been consumed yet. Empty without the native
  * module. Rejects when Google Play could not be asked: that is never an empty list, as a paid
- * purchase may be waiting.
+ * purchase may be waiting. The error's `code` is `ERR_BILLING_UNAVAILABLE` when this device
+ * cannot use Google Play Billing at all, and another code when asking again may work.
  */
 export async function unfinishedTransactions(): Promise<StoreTransaction[]> {
   if (!nativeModule) return [];
