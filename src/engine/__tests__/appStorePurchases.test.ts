@@ -1,5 +1,8 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import * as ts from 'typescript';
 
 import {
   APP_STORE_COPY,
@@ -1827,4 +1830,41 @@ describe('Google Play Billing: copy, labels, policy gating, and service flow', (
     assert.equal(h.service.state.getState().creditedCount, 1);
     close();
   });
+});
+
+describe('store modules: a failed query is never an empty list (build 14: Astra F2)', () => {
+  const MODULES = [
+    { file: 'spruce-play-billing', platform: 'android' },
+    { file: 'spruce-storekit', platform: 'ios' },
+  ];
+
+  /** The real JS side of a store module over `native`; null when the app has no such module. */
+  function loadStoreModule(file: string, platform: string, native: object | null): AppStoreKit {
+    const source = fs.readFileSync(path.join(process.cwd(), 'modules', file, 'index.ts'), 'utf8');
+    const { outputText } = ts.transpileModule(source, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    });
+    const mocks: Record<string, unknown> = {
+      'react-native': { Platform: { OS: platform } },
+      'expo-modules-core': { requireOptionalNativeModule: () => native },
+    };
+    const exported = {};
+    new Function('exports', 'require', outputText)(exported, (name: string) => mocks[name]);
+    return exported as AppStoreKit;
+  }
+
+  for (const { file, platform } of MODULES) {
+    it(`${file} rejects when the store fails, and lists nothing without the native module`, async () => {
+      const failing = loadStoreModule(file, platform, {
+        unfinishedTransactions: () => Promise.reject(new Error('ERR_QUERY_PURCHASES')),
+      });
+      await assert.rejects(failing.unfinishedTransactions(), /ERR_QUERY_PURCHASES/);
+      const garbled = loadStoreModule(file, platform, { unfinishedTransactions: async () => null });
+      await assert.rejects(garbled.unfinishedTransactions());
+      const raw = { transactionId: 't1', productId: SMALL, jws: 'j1' };
+      const working = loadStoreModule(file, platform, { unfinishedTransactions: async () => [raw, {}] });
+      assert.deepEqual(await working.unfinishedTransactions(), [raw]);
+      assert.deepEqual(await loadStoreModule(file, platform, null).unfinishedTransactions(), []);
+    });
+  }
 });
