@@ -4,9 +4,11 @@ import {
   creditsOnOtherKeyMessage,
   invoiceOnKeyChange,
   invoiceStillShown,
+  keyReplacementMessage,
   keyReplacementRisk,
   LOW_CREDITS_MICROS,
   paidKeyBackInUse,
+  ReplacementRisk,
   replacementRiskToConfirm,
   shouldShowCreditsBar,
 } from '../notes/creditsDisplay';
@@ -133,21 +135,44 @@ describe('a restore asks again when the risk changed since the listener agreed (
   const KEY_A = `pine_${'a'.repeat(64)}`;
   const KEY_B = `pine_${'b'.repeat(64)}`;
   const wallet = { creditKey: KEY_A, balanceMicros: 0, lastSyncedAt: 1 };
-  const topup = [{ creditKey: KEY_A }];
+  const topup = [{ invoiceId: 'inv_1', creditKey: KEY_A }];
+  const asks = (now: Partial<typeof wallet>, pending: typeof topup | null, accepted: ReplacementRisk | null) =>
+    replacementRiskToConfirm({ ...wallet, ...now }, KEY_B, pending, accepted);
 
   it('asks for a top-up on the key in use, not for one of another key', () => {
-    assert.equal(replacementRiskToConfirm(wallet, KEY_B, topup, null), 'pending_topup');
-    assert.equal(replacementRiskToConfirm(wallet, KEY_B, [{ creditKey: KEY_B }, {}], null), null);
+    assert.deepEqual(asks({}, topup, null)?.pendingIds, ['inv_1']);
+    const others = [{ invoiceId: 'inv_b', creditKey: KEY_B }, { invoiceId: 'inv_none' }];
+    assert.equal(replacementRiskToConfirm(wallet, KEY_B, others, null), null);
   });
 
-  it('asks once per risk', () => {
-    assert.equal(replacementRiskToConfirm(wallet, KEY_B, topup, 'pending_topup'), null);
-    assert.equal(replacementRiskToConfirm({ ...wallet, balanceMicros: 1 }, KEY_B, [], 'pending_topup'), 'balance');
-    assert.equal(replacementRiskToConfirm(wallet, KEY_B, topup, 'unknown_balance'), 'pending_topup');
+  it('asks once for what was seen, again when it grew (review round 1: Carbon F6)', () => {
+    const seen = asks({ balanceMicros: 5 }, topup, null);
+    assert.ok(seen);
+    assert.equal(asks({ balanceMicros: 5 }, topup, seen), null);
+    assert.equal(asks({ balanceMicros: 4 }, [], seen), null, 'less at stake than agreed to');
+    assert.equal(asks({ balanceMicros: 6 }, topup, seen)?.balanceMicros, 6);
+    const another = [...topup, { invoiceId: 'inv_2', creditKey: KEY_A }];
+    assert.deepEqual(asks({ balanceMicros: 5 }, another, seen)?.pendingIds, ['inv_1', 'inv_2']);
+    assert.ok(asks({ balanceMicros: 5, lastSyncedAt: null as unknown as number }, topup, seen));
+    assert.ok(asks({ creditKey: `pine_${'c'.repeat(64)}`, balanceMicros: 5 }, [], seen), 'another key is in use');
+  });
+
+  it('asks when the saved top-ups could not be read, once (review round 1: Neon F1, Carbon F2)', () => {
+    const unread = asks({}, null, null);
+    assert.equal(unread?.pendingIds, null);
+    assert.equal(asks({}, null, unread), null);
   });
 
   it('never for the same key, or with no key', () => {
     assert.equal(replacementRiskToConfirm(wallet, KEY_A, topup, null), null);
     assert.equal(replacementRiskToConfirm({ ...wallet, creditKey: null }, KEY_B, topup, null), null);
+  });
+
+  it('the warning names the balance and the pending top-up (review round 1: Carbon F6)', () => {
+    const risk = { creditKey: KEY_A, balanceMicros: 5_000_000, unchecked: false, pendingIds: ['inv_1'] };
+    assert.match(keyReplacementMessage(risk), /\$5\.00 in credits.*still being confirmed/);
+    assert.doesNotMatch(keyReplacementMessage({ ...risk, pendingIds: [] }), /being confirmed/);
+    assert.match(keyReplacementMessage({ ...risk, pendingIds: null }), /couldn't check for a top-up/);
+    assert.match(keyReplacementMessage({ ...risk, balanceMicros: 0, unchecked: true }), /hasn't checked/);
   });
 });

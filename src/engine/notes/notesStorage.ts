@@ -672,6 +672,19 @@ async function repairFallbackCopy(key: string): Promise<void> {
   await writeFallbackCopy(key);
 }
 
+/**
+ * For a wallet loaded with no key: a key SecureStore or the Documents copy holds after all, null
+ * when there is none, or `unread` while SecureStore can't be read and may hold one (iOS before
+ * the first unlock). A key made meanwhile could be saved over it.
+ */
+export function findMissedCreditKey(): Promise<string | null | 'unread'> {
+  return runWalletSerialized(async () => {
+    const key = await readCreditKey();
+    if (key) return key;
+    return !(await readSecureKey()).readable && (await secureKeyMayBeHeld()) ? 'unread' : null;
+  });
+}
+
 export function savePersistedCreditKey(creditKey: string): Promise<void> {
   return runWalletSerialized(() => writeCreditKey(creditKey));
 }

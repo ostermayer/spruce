@@ -123,6 +123,10 @@ export const APP_STORE_COPY = {
     tone: 'warning',
     text: "Couldn't connect right now. Check your connection and try again.",
   },
+  walletUnread: {
+    tone: 'warning',
+    text: "Spruce couldn't read the Recovery Key saved on this device, so nothing was changed. Please try again. If this keeps happening, restart your device.",
+  },
   storeUnreachable: {
     tone: 'warning',
     text: "The App Store didn't answer, so Spruce can't tell whether a purchase is waiting for its credits. Check that you're signed in to the App Store, then try again. If you have a Recovery Key, you can restore it below instead.",
@@ -309,18 +313,46 @@ export function noticeForPurchaseStatus(
 /** Why no Recovery Key may be made now: it would take a paid purchase's credits before a restore. */
 export type NewKeyBlock = 'purchase_waiting' | 'store_unreachable';
 
+/** What the store said when asked for its purchases; `unavailable`: it can never be asked here. */
+export type StoreAnswer = 'answered' | 'no_answer' | 'unavailable';
+
+/** The code of a store error on a device whose store billing cannot work at all. */
+const STORE_UNAVAILABLE_CODE = 'ERR_BILLING_UNAVAILABLE';
+
+export function storeAnswerForError(err: unknown): StoreAnswer {
+  const code = (err as { code?: unknown } | null | undefined)?.code;
+  return code === STORE_UNAVAILABLE_CODE ? 'unavailable' : 'no_answer';
+}
+
 /**
  * Whether a device with no Recovery Key may make one. Not while a paid purchase waits for a key,
- * nor while the store cannot say whether one does. Without a store on the device
- * (`storePresent` false) nothing can be asked, now or later, so that never blocks.
+ * nor while the store cannot say whether one does. A store that can never be asked here (none on
+ * the device, or `unavailable`) does not block.
  */
 export function newKeyBlock(check: {
   waitingPurchases: number;
-  storeAnswered: boolean;
+  answer: StoreAnswer;
   storePresent: boolean;
 }): NewKeyBlock | null {
   if (check.waitingPurchases > 0) return 'purchase_waiting';
-  return check.storePresent && !check.storeAnswered ? 'store_unreachable' : null;
+  return check.storePresent && check.answer === 'no_answer' ? 'store_unreachable' : null;
+}
+
+/**
+ * The wallet saved on this device could not be read. No key is made, restored or removed then: a
+ * saved key, with its credits, would be lost.
+ */
+export class WalletUnreadError extends Error {
+  constructor() {
+    super(APP_STORE_COPY.walletUnread.text);
+    this.name = 'WalletUnreadError';
+  }
+}
+
+/** The message when a purchase could not get its Recovery Key. */
+export function noticeForKeyError(err: unknown, provider: StoreProvider): AppStoreNotice {
+  const copy = storeCopyFor(provider);
+  return err instanceof WalletUnreadError ? copy.walletUnread : copy.offline;
 }
 
 export interface CreditedBalance {

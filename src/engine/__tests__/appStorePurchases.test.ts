@@ -6,6 +6,7 @@ import * as ts from 'typescript';
 
 import {
   APP_STORE_COPY,
+  WalletUnreadError,
   APP_STORE_CREDIT_PRODUCT_IDS,
   APP_STORE_PRIVACY_TEXT,
   APP_STORE_UNAVAILABLE_TEXT,
@@ -698,6 +699,12 @@ interface ServiceHarness {
   /** Answers `finishTransaction`; true by default. */
   finishAnswer: (id: string) => boolean;
   finishGate: Promise<void>;
+  /** What a failing query rejects with. */
+  queryError: Error;
+  /** Held by the store before it answers with the purchases it listed. */
+  queryGate: Promise<unknown>;
+  /** The startup that reads the wallet. */
+  ready: () => Promise<void>;
   /** Held by `ensureWalletKey` before it makes a key. */
   keyGate: Promise<void>;
   /** App Store purchase sheets opened. */
@@ -740,6 +747,9 @@ function memoryFinishes(initial: string[] = []): MemoryFinishes {
 }
 
 /** The service with a fake StoreKit and wallet; key creation reports itself like notesService. */
+/** Long enough for every gate a test opens by itself. */
+const TEST_STORE_TIMEOUT_MS = 150;
+
 function serviceHarness(
   walletKey?: string,
   finishedIds: ReportedFinishesStore = memoryFinishes().store,
@@ -762,6 +772,9 @@ function serviceHarness(
     purchaseResult: null,
     passes: 0,
     queryFails: false,
+    queryError: new Error('The store did not answer.'),
+    queryGate: Promise.resolve(),
+    ready: async () => {},
     storePresent: true,
   } as unknown as ServiceHarness;
   const storeKit: AppStoreKit = {
@@ -783,8 +796,10 @@ function serviceHarness(
     unfinishedTransactions: async () => {
       h.passes += 1;
       h.onPass?.();
-      if (h.queryFails) throw new Error('The store did not answer.');
-      return [...h.unfinished];
+      if (h.queryFails) throw h.queryError;
+      const listed = [...h.unfinished];
+      await h.queryGate;
+      return listed;
     },
     addTransactionUpdateListener: (listener) => {
       h.update = listener;
@@ -795,6 +810,7 @@ function serviceHarness(
     enabled,
     storeKit,
     wallet: {
+      ready: () => h.ready(),
       ensureWalletKey: async () => {
         await h.keyGate;
         if (!h.walletKey) {
@@ -816,6 +832,7 @@ function serviceHarness(
     announce: (text) => h.announced.push(text),
     finishedIds,
     onCredited: (tx) => h.onCredited?.(tx),
+    storeTimeoutMs: TEST_STORE_TIMEOUT_MS,
   });
   return h;
 }
@@ -906,7 +923,7 @@ describe('App Store packs: purchases waiting for a Recovery Key', () => {
     h.unfinished = [transaction('108')];
     await h.service.replay();
     h.queryFails = true;
-    assert.equal(await h.service.replay(), false);
+    assert.equal(await h.service.replay(), 'no_answer');
     assert.deepEqual(h.service.state.getState().awaitingKeyIds, ['108'], 'still known to wait');
     assert.deepEqual(await lightning(h), { blocked: 'purchase_waiting' });
     await h.service.purchase(SMALL);
@@ -945,20 +962,123 @@ describe('App Store packs: purchases waiting for a Recovery Key', () => {
     assert.equal(h.passes, 0);
   });
 
-  it('a purchase that comes to wait while a Lightning payment waits its turn blocks the key', async () => {
+  for (const pay of ['a Lightning payment', 'a store purchase'] as const) {
+    /** What the payment came to: its block, or null when it went ahead. */
+    const start = async (h: ServiceHarness) => {
+      if (pay === 'a Lightning payment') return (await lightning(h)).blocked;
+      await h.service.purchase(SMALL);
+      return h.sheetsOpened > 0 ? null : 'purchase_waiting';
+    };
+
+    it(`a purchase delivered while ${pay} waits its turn blocks the key (review round 1: Neon F2, Carbon F3)`, async () => {
+      const h = serviceHarness();
+      h.service.start();
+      await drain();
+      const turn = deferred();
+      const change = h.service.afterCredits(() => turn.promise);
+      const paying = start(h);
+      await drain();
+      // Its credit queues on the chain behind the payment.
+      h.unfinished = [transaction('109')];
+      h.update?.(transaction('109'));
+      turn.resolve();
+      await change;
+      assert.equal(await paying, 'purchase_waiting');
+      assert.equal(h.keysCreated, 0);
+      assert.deepEqual(h.exchanges, []);
+      assert.deepEqual(h.service.state.getState().awaitingKeyIds, ['109']);
+    });
+
+    it(`a key removed while ${pay} waits its turn has the store asked first (review round 1: Neon F2, Carbon F3)`, async () => {
+      const h = serviceHarness(KEY_A);
+      const turn = deferred();
+      const change = h.service.afterCredits(async () => {
+        await turn.promise;
+        h.walletKey = undefined;
+        h.unfinished = [transaction('110')];
+      });
+      const paying = start(h);
+      await drain();
+      turn.resolve();
+      await change;
+      assert.equal(await paying, 'purchase_waiting');
+      assert.equal(h.keysCreated, 0);
+      assert.deepEqual(h.exchanges, []);
+    });
+
+    it(`${pay} reads the key only after startup did (review round 1: Carbon F7)`, async () => {
+      const h = serviceHarness();
+      const started = deferred();
+      h.ready = async () => {
+        await started.promise;
+        h.walletKey = KEY_A;
+      };
+      h.queryFails = true;
+      const paying = start(h);
+      await drain();
+      assert.equal(h.passes, 0);
+      started.resolve();
+      assert.equal(await paying, null);
+      assert.equal(h.keysCreated, 0);
+    });
+  }
+
+  it('a wallet that could not be read stops every payment and says so (review round 1: Carbon F1)', async () => {
     const h = serviceHarness();
+    h.service.open();
+    h.ready = () => Promise.reject(new WalletUnreadError());
+    await assert.rejects(lightning(h), { name: 'WalletUnreadError' });
+    await h.service.purchase(SMALL);
+    assert.deepEqual([h.keysCreated, h.sheetsOpened], [0, 0]);
+    assert.equal(h.service.state.getState().notice?.text, APP_STORE_COPY.walletUnread.text);
+  });
+
+  it('billing this device can never use counts as no store, unless a purchase waits (review round 1: Neon F3, Carbon F4)', async () => {
+    const unavailable = Object.assign(new Error('BILLING_UNAVAILABLE'), { code: 'ERR_BILLING_UNAVAILABLE' });
+    const h = serviceHarness();
+    h.unfinished = [transaction('111')];
+    await h.service.replay();
+    h.queryFails = true;
+    h.queryError = unavailable;
+    assert.deepEqual(await lightning(h), { blocked: 'purchase_waiting' });
+
+    const fresh = serviceHarness();
+    fresh.queryFails = true;
+    fresh.queryError = Object.assign(new Error('down'), { code: 'ERR_BILLING_CONNECT' });
+    assert.deepEqual(await lightning(fresh), { blocked: 'store_unreachable' }, 'a passing failure still blocks');
+    fresh.queryError = unavailable;
+    assert.deepEqual(await lightning(fresh), { blocked: null, payment: KEY_NEW });
+  });
+
+  it('a store that never answers a query blocks for its time limit only (review round 1: Carbon F8)', { timeout: 5_000 }, async () => {
+    const h = serviceHarness();
+    const late = deferred();
+    h.queryGate = late.promise;
+    assert.deepEqual(await lightning(h), { blocked: 'store_unreachable' });
+    // A purchase delivered meanwhile stays when the old, empty answer comes at last.
     h.service.start();
+    h.update?.(transaction('112'));
     await drain();
-    const turn = deferred();
-    const change = h.service.afterCredits(() => turn.promise);
-    const quote = lightning(h);
+    late.resolve();
     await drain();
-    h.update?.(transaction('109'));
-    h.service.state.setState({ awaitingKeyIds: ['109'] });
-    turn.resolve();
-    await change;
-    assert.deepEqual(await quote, { blocked: 'purchase_waiting' });
-    assert.equal(h.keysCreated, 0);
+    assert.deepEqual(h.service.state.getState().awaitingKeyIds, ['112']);
+  });
+
+  it('a finish that never answers frees the chain, is sent again, and credits once (review round 1: Carbon F8)', { timeout: 5_000 }, async () => {
+    const h = serviceHarness(KEY_A);
+    const late = deferred();
+    h.finishGate = late.promise;
+    h.unfinished = [transaction('113')];
+    await h.service.replay();
+    assert.equal(await h.service.afterCredits(async () => 'changed'), 'changed');
+    h.finishGate = Promise.resolve();
+    await h.service.replay();
+    assert.deepEqual(h.finished, ['113']);
+    late.resolve();
+    await drain();
+    await h.service.replay();
+    assert.equal(h.service.state.getState().creditedCount, 1);
+    assert.deepEqual(h.unfinished, []);
   });
 
   it('a key change waits until a Lightning payment is prepared (build 14: Astra F1)', async () => {
@@ -1666,6 +1786,7 @@ describe('Google Play Billing: copy, labels, policy gating, and service flow', (
       provider,
       storeKit: playKit,
       wallet: {
+        ready: async () => {},
         ensureWalletKey: async () => {
           if (!walletKey) walletKey = KEY_NEW;
           return walletKey;
@@ -1878,6 +1999,7 @@ describe('Google Play Billing: copy, labels, policy gating, and service flow', (
         },
       },
       wallet: {
+        ready: async () => {},
         ensureWalletKey: async () => KEY_A,
         activeWalletKey: () => KEY_A,
         applyBalance: async () => {},
@@ -1963,4 +2085,19 @@ describe('store modules: a failed query is never an empty list (build 14: Astra 
       assert.deepEqual(await loadStoreModule(file, platform, null).unfinishedTransactions(), []);
     });
   }
+
+  it('the Play module names the two answers that mean no billing at all (review round 1: Neon F3)', () => {
+    const kotlin = fs.readFileSync(
+      path.join(
+        process.cwd(),
+        'modules/spruce-play-billing/android/src/main/java/com/spruceapp/playbilling/SprucePlayBillingModule.kt'
+      ),
+      'utf8'
+    );
+    assert.match(kotlin, /BILLING_UNAVAILABLE,\s+BillingClient\.BillingResponseCode\.FEATURE_NOT_SUPPORTED -> BILLING_UNAVAILABLE_CODE/);
+    assert.match(kotlin, /BILLING_UNAVAILABLE_CODE = "ERR_BILLING_UNAVAILABLE"/);
+    for (const code of ['ERR_BILLING_CONNECT', 'ERR_QUERY_PURCHASES']) {
+      assert.ok(kotlin.includes(`billingErrorCode("${code}"`), code);
+    }
+  });
 });

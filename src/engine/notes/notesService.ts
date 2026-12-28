@@ -58,7 +58,7 @@ import { keepLocalArchiveDetails } from './archiveShows';
 import { archiveLibrary } from './archiveLibrary';
 import { captureEpisodeKey, libraryEpisodeKey } from './archiveIdentity';
 import { AppStoreCreditsState, AppStoreKit, createAppStoreService, OtherPayment } from './appStoreService';
-import { nominalCreditUsd, StoreProvider } from './appStorePurchases';
+import { nominalCreditUsd, StoreProvider, WalletUnreadError } from './appStorePurchases';
 import {
   AdTimestampsLookupResult,
   applyServerNoteToLocal,
@@ -128,6 +128,7 @@ import {
 import {
   computeLocalFileAudioHash,
   ensureNoteMarkdownFile,
+  findMissedCreditKey,
   moveLegacyNoteFiles,
   NotesStorage,
   PendingTopupRecord,
@@ -142,7 +143,7 @@ import { ArchiveLinkResult, archiveLinkFailure } from './archiveLink';
 import { walletEpoch } from './walletEpoch';
 import { archiveWalletTag, itemsForWallet } from './walletTag';
 import { isFinalUnpaidTopup, mayStopPolling, TopupReconcile } from './pendingTopups';
-import { KeyReplacementRisk, replacementRiskToConfirm } from './creditsDisplay';
+import { ReplacementRisk, replacementRiskToConfirm } from './creditsDisplay';
 import { CreditTopupRecord } from './spending';
 import { classifyLookup } from './adTimesMaps';
 import { adAudienceChanged } from './adTimesPolling';
@@ -1237,6 +1238,9 @@ export interface PineNotesStoreState {
   refreshWalletBalance: () => Promise<NotesWalletState>;
   /** Polls every saved invoice once; a call during a run shares it. */
   reconcilePendingTopups: () => Promise<TopupReconcile>;
+  /** Resolves once the wallet saved on this device was read; throws `WalletUnreadError` if it can't be. */
+  requireReadWallet: () => Promise<void>;
+  /** The key in use, or a new one, saved. Throws `WalletUnreadError` rather than replace an unread one. */
   ensureWalletCreated: () => Promise<string>;
   /**
    * A balance the server credited to `creditKey` (the key in use when it is absent): applied
@@ -1269,7 +1273,7 @@ export interface PineNotesStoreState {
    * for nothing yet), throws `KeyReplacementError` instead when the switch could strand other
    * credits: checked first, and again right before the switch. Without it, never asks.
    */
-  restoreCreditKey: (rawKey: string, acceptedRisk?: KeyReplacementRisk | null) => Promise<NotesWalletState>;
+  restoreCreditKey: (rawKey: string, acceptedRisk?: ReplacementRisk | null) => Promise<NotesWalletState>;
   /**
    * A device backup's key: `restoreCreditKey`, or offline the key alone (`unverifiedWallet`),
    * only while the wallet is as it was and `mayReplace(the key in use)` still holds.
@@ -1442,10 +1446,7 @@ export class WalletSaveError extends Error {
 
 /** A restore stopped before it replaced the key in use: the listener has not agreed to `risk`. */
 export class KeyReplacementError extends Error {
-  constructor(
-    readonly risk: KeyReplacementRisk,
-    readonly current: { creditKey: string; balanceMicros: number }
-  ) {
+  constructor(readonly risk: ReplacementRisk) {
     super('Restoring this key would replace the credits on this device.');
     this.name = 'KeyReplacementError';
   }
@@ -1993,14 +1994,30 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
   };
 
   /** Throws `KeyReplacementError` when putting `nextKey` in use needs an answer from the listener. */
-  const checkKeyReplacement = async (nextKey: string, accepted: KeyReplacementRisk | null): Promise<void> => {
+  const checkKeyReplacement = async (nextKey: string, accepted: ReplacementRisk | null): Promise<void> => {
+    const pending = await NotesStorage.loadPendingTopups().catch(() => null);
+    const risk = replacementRiskToConfirm(get().wallet, nextKey, pending, accepted);
+    if (risk) throw new KeyReplacementError(risk);
+  };
+
+  /**
+   * Resolves once memory shows the wallet this device holds; every key made, restored or removed
+   * waits for it. Throws `WalletUnreadError` when it can't be read: a failed startup (each call
+   * tries it again), or a SecureStore that can't be read and may hold a key.
+   */
+  const requireReadWallet = async (): Promise<void> => {
     if (!get().initialized) await get().initializeNotes();
-    const pending = await NotesStorage.loadPendingTopups().catch(() => []);
-    const { wallet } = get();
-    const risk = replacementRiskToConfirm(wallet, nextKey, pending, accepted);
-    if (risk && wallet.creditKey) {
-      throw new KeyReplacementError(risk, { creditKey: wallet.creditKey, balanceMicros: wallet.balanceMicros });
-    }
+    if (!get().initialized) throw new WalletUnreadError();
+    while (keySaveInFlight) await keySaveInFlight.catch(() => {});
+    if (get().wallet.creditKey) return;
+    const seq = walletMutationSeq;
+    const missed = await findMissedCreditKey().catch(() => 'unread' as const);
+    if (missed === 'unread') throw new WalletUnreadError();
+    if (!missed) return;
+    const wallet = await NotesStorage.loadWalletState();
+    if (!mayStillSaveWallet(seq)) return;
+    walletMutationSeq += 1;
+    set({ wallet });
   };
 
   /**
@@ -2417,10 +2434,11 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       }
     },
 
+    requireReadWallet,
+
     async ensureWalletCreated() {
-      if (!get().initialized) {
-        await get().initializeNotes();
-      }
+      // Never over a key that could not be read: saving the new one would lose it.
+      await requireReadWallet();
       const existingKey = get().wallet.creditKey;
       if (existingKey) return existingKey;
       // In-flight lock: concurrent callers share one creation so we never mint duplicate wallets.
@@ -2509,6 +2527,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       // Never switches keys under a store credit in progress, nor before a Lightning invoice
       // being made for the key in use is saved (see appStoreService.ts).
       const verified = await appStoreCredits.afterCredits(async () => {
+        await requireReadWallet();
         if (acceptedRisk !== undefined) await checkKeyReplacement(valid, acceptedRisk);
         const fresh = await getNotesWalletBalanceApi(valid);
         // Again: a payment may have settled on the key in use while the server answered.
@@ -2536,7 +2555,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       } catch (err) {
         if (err instanceof NotesApiError && err.code === 'UNAUTHORIZED') return 'unrecognized';
         // The server knew the key, but this device could not save it: nothing changed.
-        if (err instanceof WalletSaveError) return 'not_saved';
+        if (err instanceof WalletSaveError || err instanceof WalletUnreadError) return 'not_saved';
       }
       // Offline (or the server failed): the key alone, its balance unknown until a refresh.
       const valid = normalizeCreditKey(rawKey);
@@ -2558,6 +2577,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       // NEVER deletes or locks any stored notes, transcripts, or `.md` files!
       clearAutoCaptureHolds();
       await appStoreCredits.afterCredits(async () => {
+        await requireReadWallet();
         walletMutationSeq += 1;
         const nextWallet: NotesWalletState = {
           ...EMPTY_NOTES_WALLET,
@@ -3942,6 +3962,7 @@ export const appStoreCredits = createAppStoreService({
   provider: storeProvider,
   storeKit: isAndroid ? playBillingKit : StoreKit,
   wallet: {
+    ready: () => usePineNotesStore.getState().requireReadWallet(),
     ensureWalletKey: () => usePineNotesStore.getState().ensureWalletCreated(),
     activeWalletKey: () => usePineNotesStore.getState().wallet.creditKey,
     applyBalance: (creditKey, balance) =>

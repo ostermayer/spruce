@@ -5,6 +5,8 @@
  * balance is available yet, keeping the library clean when topped up.
  */
 
+import { formatUsdFromMicros } from './notesModel';
+
 export const LOW_CREDITS_MICROS = 1_000_000;
 
 export function shouldShowCreditsBar(balanceMicros: number | null | undefined): boolean {
@@ -32,19 +34,57 @@ export function keyReplacementRisk(
   return null;
 }
 
+/** What a restore could strand on the key in use, as the listener is asked about it. */
+export interface ReplacementRisk {
+  creditKey: string;
+  balanceMicros: number;
+  /** The balance was never checked with the server. */
+  unchecked: boolean;
+  /** Its top-ups still being confirmed; null when the saved ones could not be read. */
+  pendingIds: readonly string[] | null;
+}
+
+/** Whether agreeing to `accepted` covers `risk`: the same key, no more credits, no new top-up. */
+function coversRisk(accepted: ReplacementRisk, risk: ReplacementRisk): boolean {
+  const seen = accepted.pendingIds;
+  const pendingCovered =
+    seen === null || (risk.pendingIds !== null && risk.pendingIds.every((id) => seen.includes(id)));
+  return (
+    accepted.creditKey === risk.creditKey &&
+    risk.balanceMicros <= accepted.balanceMicros &&
+    (accepted.unchecked || !risk.unchecked) &&
+    pendingCovered
+  );
+}
+
 /**
- * The risk a restore must still ask about, or null when it may switch keys. One the listener
- * already accepted (`accepted`) is not asked again; a different one that appeared since is.
+ * The risk a restore must still ask about, or null when it may switch keys. What the listener
+ * agreed to (`accepted`) is not asked again; a grown balance or a new top-up since is. `pending`
+ * is null when the saved top-ups could not be read, which asks too.
  */
 export function replacementRiskToConfirm(
   wallet: { creditKey: string | null; balanceMicros: number; lastSyncedAt: number | null },
   nextKey: string,
-  pending: readonly { creditKey?: string }[],
-  accepted: KeyReplacementRisk | null
-): KeyReplacementRisk | null {
-  if (!wallet.creditKey || wallet.creditKey === nextKey) return null;
-  const risk = keyReplacementRisk(wallet, pending.some((topup) => topup.creditKey === wallet.creditKey));
-  return risk === accepted ? null : risk;
+  pending: readonly { invoiceId: string; creditKey?: string }[] | null,
+  accepted: ReplacementRisk | null
+): ReplacementRisk | null {
+  const { creditKey, balanceMicros, lastSyncedAt } = wallet;
+  if (!creditKey || creditKey === nextKey) return null;
+  const pendingIds =
+    pending && pending.filter((topup) => topup.creditKey === creditKey).map((topup) => topup.invoiceId);
+  if (!keyReplacementRisk(wallet, pendingIds === null || pendingIds.length > 0)) return null;
+  const risk = { creditKey, balanceMicros, unchecked: lastSyncedAt === null, pendingIds };
+  return accepted && coversRisk(accepted, risk) ? null : risk;
+}
+
+/** The warning before a restore replaces the key in use. */
+export function keyReplacementMessage(risk: ReplacementRisk): string {
+  const facts: string[] = [];
+  if (risk.balanceMicros > 0) facts.push(`This device already has ${formatUsdFromMicros(risk.balanceMicros)} in credits.`);
+  else if (risk.unchecked) facts.push("This device hasn't checked the credits on its current key yet.");
+  if (risk.pendingIds === null) facts.push("Spruce couldn't check for a top-up that is still being confirmed.");
+  else if (risk.pendingIds.length > 0) facts.push('A top-up on this device is still being confirmed.');
+  return `${facts.join(' ')} Restoring a different key switches to that key, and you can only get any credits on the current key back by restoring it again.\n\nCopy your current key first so nothing is lost.`;
 }
 
 /**

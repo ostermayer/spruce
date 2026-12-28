@@ -60,13 +60,15 @@ import {
   storeCopyFor,
   StoreLabels,
   storeLabelsFor,
+  WalletUnreadError,
 } from '../engine/notes/appStorePurchases';
 import {
   creditsOnOtherKeyMessage,
   invoiceOnKeyChange,
   invoiceStillShown,
-  KeyReplacementRisk,
+  keyReplacementMessage,
   paidKeyBackInUse,
+  ReplacementRisk,
 } from '../engine/notes/creditsDisplay';
 import { alertOverPlayer } from './useInlineCover';
 
@@ -104,20 +106,6 @@ type TopupPhase =
   | 'error';
 
 /** Only a live invoice survives closing the sheet; every other phase reopens on the pack picker. */
-const COPY_KEY_FIRST = 'Copy your current key first so nothing is lost.';
-
-/** The warning before a restore replaces the key in use (`keyReplacementRisk`). */
-function keyReplacementMessage(risk: KeyReplacementRisk, balanceMicros: number): string {
-  switch (risk) {
-    case 'balance':
-      return `This device already has ${formatUsdFromMicros(balanceMicros)} in credits. Restoring a different key switches to that key, and you can only get these credits back by restoring this key again.\n\n${COPY_KEY_FIRST}`;
-    case 'pending_topup':
-      return `This device has a top-up that is still being confirmed. Restoring a different key switches to that key, and you can only get those credits back by restoring the current key again.\n\n${COPY_KEY_FIRST}`;
-    case 'unknown_balance':
-      return `This device hasn't checked the credits on its current key yet. Restoring a different key switches to that key, and you can only get any credits it holds back by restoring the current key again.\n\n${COPY_KEY_FIRST}`;
-  }
-}
-
 const PHASES_KEPT_ON_CLOSE: ReadonlySet<TopupPhase> = new Set(['select_pack', 'invoice_ready']);
 
 interface SheetPresentation {
@@ -698,7 +686,7 @@ function NotesCreditsModalBody({
   }, [invoice]);
 
   const performRestore = useCallback(
-    async function restore(key: string, acceptedRisk: KeyReplacementRisk | null): Promise<void> {
+    async function restore(key: string, acceptedRisk: ReplacementRisk | null): Promise<void> {
       // The purchase is credited to the current key; switching now could strand it.
       if (appStoreCredits.isPurchaseInFlight()) {
         setRestoreError(storeLabels.keyChangeWaitText);
@@ -721,16 +709,16 @@ function NotesCreditsModalBody({
       } catch (err) {
         if (!mountedRef.current) return;
         if (err instanceof KeyReplacementError) {
-          const { risk, current } = err;
+          const { risk } = err;
           alertOverPlayer(
             'Replace Your Current Credits?',
-            keyReplacementMessage(risk, current.balanceMicros),
+            keyReplacementMessage(risk),
             [
               { text: 'Cancel', style: 'cancel' },
               {
                 text: 'Copy Current Key First',
                 onPress: () => {
-                  copyTextSafe(current.creditKey, 'walletKey', 'Spruce Recovery Key').catch(() => {});
+                  copyTextSafe(risk.creditKey, 'walletKey', 'Spruce Recovery Key').catch(() => {});
                 },
               },
               {
@@ -797,8 +785,9 @@ function NotesCreditsModalBody({
               alertOverPlayer(storeLabels.inProgressAlertTitle, storeLabels.keyChangeWaitText);
               return;
             }
-            disconnectCreditKey().catch(() => {
-              alertOverPlayer("Couldn't Remove Recovery Key", 'Please try again.');
+            disconnectCreditKey().catch((err) => {
+              const unread = err instanceof WalletUnreadError;
+              alertOverPlayer("Couldn't Remove Recovery Key", unread ? err.message : 'Please try again.');
             });
           },
         },
@@ -1212,8 +1201,8 @@ function NotesCreditsModalBody({
                   {formatSatsAmount(invoice.amountSats)}
                 </Text>
                 <Text style={[styles.invoiceUsdMeta, { color: theme.colors.textSecondary }]}>
-                  {formatUsd(invoice.amountUsd)} in credits • Expires in{' '}
-                  {formatCountdown(remainingMs)}
+                  {formatUsd(invoice.amountUsd)} in credits
+                  {paymentUnderway ? '' : ` • Expires in ${formatCountdown(remainingMs)}`}
                 </Text>
               </View>
 

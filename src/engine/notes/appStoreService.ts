@@ -17,9 +17,12 @@ import {
   isAppStoreCreditProduct,
   NewKeyBlock,
   newKeyBlock,
+  noticeForKeyError,
   noticeForCreditOutcome,
   noticeForPurchaseStatus,
   orderAppStoreProducts,
+  StoreAnswer,
+  storeAnswerForError,
   storeCopyFor,
   StoreProvider,
 } from './appStorePurchases';
@@ -38,6 +41,8 @@ export interface AppStoreKit {
 
 /** The notes wallet. */
 export interface AppStoreWalletAccess {
+  /** Resolves once the saved wallet was read; until then `activeWalletKey` says nothing. */
+  ready(): Promise<void>;
   /** Creates and saves a key when there is none. Only an action the user starts calls it. */
   ensureWalletKey(): Promise<string>;
   activeWalletKey(): string | null | undefined;
@@ -57,6 +62,8 @@ export interface AppStoreServiceDeps {
   announce(text: string): void;
   /** Transaction ids already reported finished, kept across launches (`reportedFinishes.ts`). */
   finishedIds: ReportedFinishesStore;
+  /** How long the store may take to list or finish purchases. */
+  storeTimeoutMs?: number;
   /** Called once when a transaction is first credited on this device. */
   onCredited?(transaction: AppStoreTransaction, balance?: CreditedBalance): void | Promise<void>;
 }
@@ -77,6 +84,20 @@ export interface AppStoreCreditsState {
   awaitingKeyIds: string[];
   /** Grows once per transaction credited to the key on this device. The sheet reacts to it. */
   creditedCount: number;
+}
+
+/** Longer than the native module's own wait for a connection (15 s). */
+export const STORE_TIMEOUT_MS = 20_000;
+/** How often a new key's checks run again when something changed before their turn. */
+const NEW_KEY_ATTEMPTS = 3;
+
+/** `call`'s answer, or a rejection after `ms`: what it answers later is dropped. */
+function withTimeLimit<T>(call: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('The store did not answer in time.')), ms);
+  });
+  return Promise.race([call, limit]).finally(() => clearTimeout(timer));
 }
 
 /** A payment outside the store: prepared, or refused because no key may be made now. */
@@ -109,10 +130,10 @@ export interface AppStoreService {
   /** The active Recovery Key changed (created, restored, removed): replays for the new state. */
   onKeyChanged(): void;
   /**
-   * Credits every unfinished purchase. Calls during a replay run it once more after it. False
-   * when the store could not be asked: what waits for a key is then as it was last known.
+   * Credits every unfinished purchase. Calls during a replay run it once more after it. Unless
+   * the store `answered`, what waits for a key is as it was last known.
    */
-  replay(): Promise<boolean>;
+  replay(): Promise<StoreAnswer>;
   /** A purchase, key creation or credit is running: the key must not change now. */
   isPurchaseInFlight(): boolean;
   /** Runs a key change after every credit in progress, and holds new credits until it ends. */
@@ -132,11 +153,14 @@ export function createAppStoreService(deps: AppStoreServiceDeps): AppStoreServic
   const provider: StoreProvider = deps.provider ?? 'app_store';
   const copy = storeCopyFor(provider);
   const state = createStore<AppStoreCreditsState>(() => ({ ...INITIAL_STATE }));
+  const storeTimeoutMs = deps.storeTimeoutMs ?? STORE_TIMEOUT_MS;
   const creditor = createAppStoreCreditor({
     activeWalletKey: () => deps.wallet.activeWalletKey(),
     exchange: (creditKey, transaction) => deps.exchange(creditKey, transaction),
     applyBalance: (creditKey, balance) => deps.wallet.applyBalance(creditKey, balance),
-    finish: (transactionId) => deps.storeKit.finishTransaction(transactionId),
+    // Too late counts as not finished: the next replay sends it again, and the server and
+    // `reportedFinishes` count it once.
+    finish: (transactionId) => withTimeLimit(deps.storeKit.finishTransaction(transactionId), storeTimeoutMs),
     report: (transaction, outcome, balance) => record(transaction, outcome, balance),
   });
   const reportedFinishes = createReportedFinishes(deps.finishedIds);
@@ -144,7 +168,9 @@ export function createAppStoreService(deps: AppStoreServiceDeps): AppStoreServic
   let noticeSeq = 0;
   let loadSeq = 0;
   let listening = false;
-  let replaying: Promise<boolean> | null = null;
+  /** Deliveries not reported yet: with no key, each may turn out to wait for one. */
+  let creditsUnderway = 0;
+  let replaying: Promise<StoreAnswer> | null = null;
   let replayAgain = false;
 
   // A message exists only while a sheet is open, so none is stale when one opens again.
@@ -187,14 +213,19 @@ export function createAppStoreService(deps: AppStoreServiceDeps): AppStoreServic
   const credit = async (transaction: AppStoreTransaction) => {
     // Only Spruce's credit packs; anything else is left to whoever sells it.
     if (!isAppStoreCreditProduct(transaction.productId)) return;
-    // The purchases reported before a restart are known before any is reported again.
-    await reportedFinishes.ready();
-    await creditor.credit(transaction);
+    creditsUnderway += 1;
+    try {
+      // The purchases reported before a restart are known before any is reported again.
+      await reportedFinishes.ready();
+      await creditor.credit(transaction);
+    } finally {
+      creditsUnderway -= 1;
+    }
   };
 
   const replayOnce = async () => {
     const waitingBefore = new Set(state.getState().awaitingKeyIds);
-    const unfinished = await deps.storeKit.unfinishedTransactions();
+    const unfinished = await withTimeLimit(deps.storeKit.unfinishedTransactions(), storeTimeoutMs);
     for (const transaction of unfinished) await credit(transaction);
     // A purchase finished elsewhere (another device) no longer waits for a key here. One that
     // `Transaction.updates` delivered during this replay is newer than the list, so it stays.
@@ -208,24 +239,21 @@ export function createAppStoreService(deps: AppStoreServiceDeps): AppStoreServic
 
   // `replaying` clears in the same step as the last `replayAgain` check: a call after that
   // check starts a new replay, rather than joining one that will run no other pass.
-  const runReplays = async (): Promise<boolean> => {
+  const runReplays = async (): Promise<StoreAnswer> => {
     try {
-      let answered: boolean;
+      let answer: StoreAnswer;
       do {
         replayAgain = false;
-        answered = await replayOnce().then(
-          () => true,
-          () => false
-        );
+        answer = await replayOnce().then(() => 'answered' as const, storeAnswerForError);
       } while (replayAgain);
-      return answered;
+      return answer;
     } finally {
       replaying = null;
     }
   };
 
-  const replay = (): Promise<boolean> => {
-    if (!deps.enabled) return Promise.resolve(true);
+  const replay = (): Promise<StoreAnswer> => {
+    if (!deps.enabled) return Promise.resolve('answered');
     if (replaying) {
       replayAgain = true;
       return replaying;
@@ -261,31 +289,45 @@ export function createAppStoreService(deps: AppStoreServiceDeps): AppStoreServic
   // On the credit chain: a key is never made while a restore runs, nor a restore while one is.
   const createKey = () => creditor.runExclusive(() => deps.wallet.ensureWalletKey());
 
-  /** With no key, why none may be made now (asks the store; sends nothing). */
-  const blockForNewKey = async (storePresent: () => boolean): Promise<NewKeyBlock | null> => {
-    if (deps.wallet.activeWalletKey()) return null;
-    const storeAnswered = await replay();
-    return newKeyBlock({
-      waitingPurchases: state.getState().awaitingKeyIds.length,
-      storeAnswered,
-      storePresent: storePresent(),
-    });
+  /**
+   * Runs `task` on the credit chain with the key in use, or with a new one when nothing blocks
+   * it. The store is asked first, off the chain, and the decision is taken on it: a purchase
+   * delivered or a key removed meanwhile frees the chain, and the store is asked again.
+   */
+  const withKey = async <T>(
+    storePresent: () => boolean,
+    task: (creditKey: string) => Promise<T>
+  ): Promise<OtherPayment<T>> => {
+    for (let attempt = 0; attempt < NEW_KEY_ATTEMPTS; attempt += 1) {
+      await deps.wallet.ready();
+      const answer = deps.wallet.activeWalletKey() ? null : await replay();
+      const result = await creditor.runExclusive(async (): Promise<OtherPayment<T> | null> => {
+        if (!deps.wallet.activeWalletKey()) {
+          if (answer === null || creditsUnderway > 0) return null;
+          const waitingPurchases = state.getState().awaitingKeyIds.length;
+          const blocked = newKeyBlock({ waitingPurchases, answer, storePresent: storePresent() });
+          if (blocked) return { blocked };
+        }
+        return { blocked: null, payment: await task(await deps.wallet.ensureWalletKey()) };
+      });
+      if (result) return result;
+    }
+    return { blocked: state.getState().awaitingKeyIds.length > 0 ? 'purchase_waiting' : 'store_unreachable' };
   };
 
   const purchase = async (productId: string) => {
     if (!deps.enabled || state.getState().busy) return;
     state.setState({ busy: { action: 'purchase', productId }, notice: null });
     try {
-      // A key made for this purchase would take the waiting ones before the user can restore.
-      // The sheet already shows those; a store that gave no answer needs a message.
-      const block = await blockForNewKey(() => true);
-      if (block === 'store_unreachable') showNotice(copy.storeUnreachable);
-      if (block) return;
-      // The key exists and is saved before any payment, so a purchase always has a wallet.
+      // The key exists and is saved before any payment, so a purchase always has a wallet. One
+      // made now would take the waiting purchases before the user can restore: the sheet already
+      // shows those; a store that gave no answer needs a message.
       try {
-        await createKey();
-      } catch {
-        showNotice(copy.offline);
+        const { blocked } = await withKey(() => true, async () => {});
+        if (blocked === 'store_unreachable') showNotice(copy.storeUnreachable);
+        if (blocked) return;
+      } catch (err) {
+        showNotice(noticeForKeyError(err, provider));
         return;
       }
       let result: AppStorePurchaseResult;
@@ -314,26 +356,15 @@ export function createAppStoreService(deps: AppStoreServiceDeps): AppStoreServic
       // Busy until those credits land, so no restore or key removal comes between. Joining
       // the replay, not asking for another pass, posts a failing purchase only once.
       await replayInProgress();
-    } catch {
-      showNotice(copy.offline);
+    } catch (err) {
+      showNotice(noticeForKeyError(err, provider));
     } finally {
       state.setState({ busy: null });
     }
   };
 
-  const prepareOtherPayment = async <T>(
-    prepare: (creditKey: string) => Promise<T>
-  ): Promise<OtherPayment<T>> => {
-    const block = await blockForNewKey(() => deps.storeKit.isStoreKitAvailable());
-    if (block) return { blocked: block };
-    return creditor.runExclusive(async () => {
-      // A paid purchase may have come to wait for a key while this waited its turn.
-      if (!deps.wallet.activeWalletKey() && state.getState().awaitingKeyIds.length > 0) {
-        return { blocked: 'purchase_waiting' };
-      }
-      return { blocked: null, payment: await prepare(await deps.wallet.ensureWalletKey()) };
-    });
-  };
+  const prepareOtherPayment = <T>(prepare: (creditKey: string) => Promise<T>) =>
+    withKey(() => deps.storeKit.isStoreKitAvailable(), prepare);
 
   const open = () => {
     if (!deps.enabled) return () => {};
