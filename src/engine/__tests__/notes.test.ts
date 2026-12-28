@@ -4392,7 +4392,11 @@ function createNotesRuntimeHarness(): NotesRuntimeHarness {
       },
     },
     'react-native': {
-      Platform: { OS: pineStoreState.googlePlayInstall ? 'android' : 'ios' },
+      Platform: {
+        get OS() {
+          return pineStoreState.googlePlayInstall ? 'android' : 'ios';
+        },
+      },
       AppState: appState,
       AccessibilityInfo: { announceForAccessibility: () => {} },
       Alert: {
@@ -7926,15 +7930,16 @@ describe('1.0.2 review round 2: credits reach only the key in use, and a removed
   it('a Google Play install offers store packs and still credits a paid Lightning invoice', () =>
     withServer(async (h) => {
       h.pineStoreState.googlePlayInstall = true;
-      const store = await launchWithPendingTopup(h);
-      const { appStoreCredits } = h.notesService as unknown as {
+      const play = { ...h, ...h.relaunch() };
+      const store = await launchWithPendingTopup(play);
+      const { appStoreCredits } = play.notesService as unknown as {
         appStoreCredits: { enabled: boolean; provider: string };
       };
       assert.deepEqual([appStoreCredits.enabled, appStoreCredits.provider], [true, 'google_play']);
       globalThis.fetch = paidServer();
       assert.deepEqual(await store.getState().reconcilePendingTopups(), { settledCount: 1 });
       assert.equal(store.getState().wallet.balanceMicros, 7_000_000);
-      assert.deepEqual(await pendingIds(h), []);
+      assert.deepEqual(await pendingIds(play), []);
     }));
 
   it('a paid top-up and a store purchase still credit the key in use', () =>
