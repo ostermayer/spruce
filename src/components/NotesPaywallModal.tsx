@@ -31,7 +31,6 @@ import {
 import {
   DEFAULT_NOTES_PRICING,
   checkNotesHealthApi,
-  createTopupInvoiceApi,
   dropUnpaidTopup,
   formatUsd,
   formatUsdFromMicros,
@@ -40,7 +39,10 @@ import {
   NotesApiError,
   NotesStorage,
   NotesWalletState,
-  pollTopupInvoiceStatusApi,
+  invoiceOfPendingTopup,
+  KeyReplacementError,
+  pollTopupStatus,
+  quoteLightningTopup,
   resolveTopupBounds,
   TOPUP_PACK_AMOUNTS_USD,
   TopupInvoice,
@@ -49,12 +51,13 @@ import {
   useAppStoreCredits,
   usePineNotesStore,
 } from '../engine/notes/notesService';
-import { formatTopupLimitUsd, parseCustomTopupUsd } from '../engine/notes/topupAmount';
-import { pendingTopupToResume } from '../engine/notes/pendingTopups';
+import { amountSelection, formatTopupLimitUsd, parseCustomTopupUsd } from '../engine/notes/topupAmount';
+import { recoverPendingTopup } from '../engine/notes/pendingTopups';
 import {
   appStorePackCreditLabel,
   appStorePackEstimate,
   AppStoreNoticeTone,
+  storeCopyFor,
   StoreLabels,
   storeLabelsFor,
 } from '../engine/notes/appStorePurchases';
@@ -62,7 +65,6 @@ import {
   creditsOnOtherKeyMessage,
   invoiceOnKeyChange,
   invoiceStillShown,
-  keyReplacementRisk,
   KeyReplacementRisk,
   paidKeyBackInUse,
 } from '../engine/notes/creditsDisplay';
@@ -97,6 +99,7 @@ type TopupPhase =
   | 'invoice_expired'
   | 'not_configured'
   | 'other_wallet'
+  | 'purchase_waiting'
   | 'settled'
   | 'error';
 
@@ -294,6 +297,9 @@ function NotesCreditsModalBody({
     setErrorMessage(null);
     setPhase('select_pack');
   }
+  // The waiting store purchase got its key: nothing holds a Lightning payment back any more.
+  const purchaseWaits = useAppStoreCredits((s) => s.awaitingKeyIds.length > 0) && !wallet.creditKey;
+  if (phase === 'purchase_waiting' && !purchaseWaits) setPhase('select_pack');
   const wasVisibleRef = useRef(false);
   const invoiceRef = useRef<TopupInvoice | null>(null);
   const pollInFlightRef = useRef(false);
@@ -321,6 +327,19 @@ function NotesCreditsModalBody({
     invoiceRef.current = invoice;
   }, [invoice]);
 
+  const showInvoice = useCallback((shown: TopupInvoice, status: TopupInvoiceStatus) => {
+    invoiceRef.current = shown;
+    expiryCheckFiredRef.current = false;
+    setInvoice(shown);
+    setInvoiceStatus(status);
+    setRemainingMs(Math.max(0, shown.expiresAtMs - Date.now()));
+    setPhase('invoice_ready');
+  }, []);
+  const packsRef = useRef(packs);
+  useEffect(() => {
+    packsRef.current = packs;
+  }, [packs]);
+
   // Visible-transition effect ONLY: never depends on `packs` so balance refresh can NEVER loop!
   useEffect(() => {
     if (!visible) {
@@ -336,46 +355,26 @@ function NotesCreditsModalBody({
     if (!justOpened) return;
 
     const store = usePineNotesStore.getState();
-    store
-      .reconcilePendingTopups()
-      .then(async (rec) => {
-        if (!mountedRef.current || !visibleRef.current) return;
-        if (rec.settledCount > 0) {
-          onTopupCompletedRef.current?.(usePineNotesStore.getState().wallet);
-          return;
-        }
-        // Restore any still-active pending Lightning invoice across app restarts!
-        if (!invoiceRef.current) {
-          const pending = await NotesStorage.loadPendingTopups().catch(() => []);
-          if (!mountedRef.current || !visibleRef.current || invoiceRef.current) return;
-          const activePending = pendingTopupToResume(
-            pending,
-            usePineNotesStore.getState().wallet.creditKey,
-            Date.now()
-          );
-          if (activePending) {
-            const restoredInv: TopupInvoice = {
-              invoiceId: activePending.invoiceId,
-              bolt11: activePending.bolt11,
-              amountSats: activePending.amountSats,
-              amountUsd: activePending.amountUsd,
-              expiresAt: new Date(activePending.expiresAtMs).toISOString(),
-              expiresAtMs: activePending.expiresAtMs,
-              checkoutLink: activePending.checkoutLink,
-              creditKey: activePending.creditKey,
-            };
-            invoiceRef.current = restoredInv;
-            setInvoice(restoredInv);
-            setInvoiceStatus('New');
-            setRemainingMs(Math.max(0, restoredInv.expiresAtMs - Date.now()));
-            setPhase('invoice_ready');
-          }
-        }
+    // Restore any still-active pending Lightning invoice across app restarts!
+    recoverPendingTopup({
+      reconcile: store.reconcilePendingTopups,
+      loadPending: () => NotesStorage.loadPendingTopups(),
+      keyInUse: () => usePineNotesStore.getState().wallet.creditKey,
+      sheetOpen: () => mountedRef.current && visibleRef.current,
+      quoteSeq: () => loadSeqRef.current,
+      onSettled: () => onTopupCompletedRef.current?.(usePineNotesStore.getState().wallet),
+    })
+      .then((found) => {
+        if (!found || invoiceRef.current) return;
+        const { packUsd, customText } = amountSelection(found.record.amountUsd, packsRef.current);
+        if (packUsd !== null) setSelectedUsd(packUsd);
+        setCustomUsdText(customText);
+        showInvoice(invoiceOfPendingTopup(found.record), found.status);
       })
       .catch(() => {});
 
     store.refreshWalletBalance().catch(() => {});
-  }, [visible]);
+  }, [visible, showInvoice]);
 
   // Each App Store purchase credited to this key counts once, wherever it came from (the
   // purchase, the replay on open, an Ask to Buy approval). Only the sheet on screen reports it.
@@ -478,64 +477,28 @@ function NotesCreditsModalBody({
         return;
       }
 
-      // Create + persist the private recovery key BEFORE any payment exists, so credits can
-      // never be paid for without a saved key to receive them.
-      const walletKey = await appStoreCredits.keyForOtherPayment();
+      // The key and the invoice are both saved before any payment can be made.
+      const quote = await quoteLightningTopup(amount, stillWanted);
+      // Closed or superseded meanwhile: a saved invoice stays, shown again at an open while payable.
       if (!stillWanted()) return;
-      if (!walletKey) {
-        setErrorMessage(storeLabels.awaitingKeyText);
+      if (quote.blocked === 'purchase_waiting') {
+        setPhase('purchase_waiting');
+        return;
+      }
+      if (quote.blocked) {
+        setErrorMessage(storeCopyFor(appStoreCredits.provider).storeUnreachable.text);
         setPhase('error');
         return;
       }
-      // The key was removed or replaced while the quote loaded: paying it would credit that key.
-      const keyLeftUse = () => usePineNotesStore.getState().wallet.creditKey !== walletKey;
-
-      const createdRaw = await createTopupInvoiceApi({
-        creditKey: walletKey,
-        amountUsd: amount,
-        pricing: usePineNotesStore.getState().wallet.pricing,
-      });
-      if (!stillWanted()) return;
-      if (keyLeftUse()) {
-        setPhase('select_pack');
-        return;
-      }
-      const created: TopupInvoice = { ...createdRaw, creditKey: walletKey };
-
-      // Persist the pending top-up so closing/restarting the app after paying never strands credits.
-      try {
-        await NotesStorage.upsertPendingTopup({
-          invoiceId: created.invoiceId,
-          creditKey: walletKey,
-          amountUsd: created.amountUsd,
-          amountSats: created.amountSats,
-          bolt11: created.bolt11,
-          checkoutLink: created.checkoutLink,
-          expiresAtMs: created.expiresAtMs,
-          createdAt: Date.now(),
-        });
-      } catch {
-        if (!stillWanted()) return;
-        setErrorMessage(
-          "We couldn't safely save this payment on your device, so nothing was charged. Please try again."
-        );
-        setPhase('error');
-        return;
-      }
-      // Closed or superseded meanwhile: the saved invoice stays, shown again at an open while payable.
-      if (!stillWanted()) return;
-      if (keyLeftUse()) {
-        // Never shown, so never paid: its record goes too.
+      const created = quote.payment;
+      if (!created) return;
+      if (usePineNotesStore.getState().wallet.creditKey !== created.creditKey) {
+        // Its key was removed just after it was saved. Never shown, so never paid: its record goes.
         NotesStorage.removePendingTopup(created.invoiceId).catch(() => {});
         setPhase('select_pack');
         return;
       }
-
-      invoiceRef.current = created;
-      setInvoice(created);
-      setInvoiceStatus('New');
-      setRemainingMs(Math.max(0, created.expiresAtMs - Date.now()));
-      setPhase('invoice_ready');
+      showInvoice(created, 'New');
     } catch (err) {
       if (!stillWanted()) return;
       if (err instanceof NotesApiError && err.code === 'NOT_CONFIGURED') {
@@ -549,7 +512,7 @@ function NotesCreditsModalBody({
       );
       setPhase('error');
     }
-  }, [customAmountError, effectiveAmountUsd, storeLabels, topupBounds, topupRangeLabel]);
+  }, [customAmountError, effectiveAmountUsd, showInvoice, topupBounds, topupRangeLabel]);
 
   const checkInvoiceStatus = useCallback(
     async (manual = false, expireIfUnsettled = false) => {
@@ -571,7 +534,7 @@ function NotesCreditsModalBody({
       try {
         // ALWAYS polled with the key this invoice was created for: the key in use, as checked.
         const invoiceKey = activeInv.creditKey;
-        const res = await pollTopupInvoiceStatusApi({
+        const res = await pollTopupStatus({
           invoiceId: activeInv.invoiceId,
           creditKey: invoiceKey,
         });
@@ -707,8 +670,11 @@ function NotesCreditsModalBody({
     };
   }, [visible, phase, invoice, checkInvoiceStatus]);
 
+  // Paid, and being confirmed: there is nothing left to pay.
+  const paymentUnderway = invoiceStatus === 'Processing';
+
   const handlePayWithWallet = useCallback(async () => {
-    if (!invoice) return;
+    if (!invoice || paymentUnderway) return;
     setWalletHint(null);
     hapticImpact(Haptics.ImpactFeedbackStyle.Medium);
     try {
@@ -720,7 +686,7 @@ function NotesCreditsModalBody({
         'No Lightning wallet opened automatically. Copy the invoice or open the checkout QR below.'
       );
     }
-  }, [invoice]);
+  }, [invoice, paymentUnderway]);
 
   const handleOpenCheckoutQr = useCallback(async () => {
     if (!invoice?.checkoutLink) return;
@@ -732,7 +698,7 @@ function NotesCreditsModalBody({
   }, [invoice]);
 
   const performRestore = useCallback(
-    async (key: string) => {
+    async function restore(key: string, acceptedRisk: KeyReplacementRisk | null): Promise<void> {
       // The purchase is credited to the current key; switching now could strand it.
       if (appStoreCredits.isPurchaseInFlight()) {
         setRestoreError(storeLabels.keyChangeWaitText);
@@ -741,7 +707,7 @@ function NotesCreditsModalBody({
       setRestoreBusy(true);
       setRestoreError(null);
       try {
-        const restored = await restoreCreditKey(key);
+        const restored = await restoreCreditKey(key, acceptedRisk);
         if (!mountedRef.current) return;
         setRestoreKeyInput('');
         hapticNotification(Haptics.NotificationFeedbackType.Success);
@@ -754,6 +720,30 @@ function NotesCreditsModalBody({
         }
       } catch (err) {
         if (!mountedRef.current) return;
+        if (err instanceof KeyReplacementError) {
+          const { risk, current } = err;
+          alertOverPlayer(
+            'Replace Your Current Credits?',
+            keyReplacementMessage(risk, current.balanceMicros),
+            [
+              { text: 'Cancel', style: 'cancel' },
+              {
+                text: 'Copy Current Key First',
+                onPress: () => {
+                  copyTextSafe(current.creditKey, 'walletKey', 'Spruce Recovery Key').catch(() => {});
+                },
+              },
+              {
+                text: 'Replace Anyway',
+                style: 'destructive',
+                onPress: () => {
+                  restore(key, risk).catch(() => {});
+                },
+              },
+            ]
+          );
+          return;
+        }
         setRestoreError(
           err instanceof Error ? err.message : "We couldn't verify that recovery key."
         );
@@ -761,7 +751,7 @@ function NotesCreditsModalBody({
         if (mountedRef.current) setRestoreBusy(false);
       }
     },
-    [restoreCreditKey, storeLabels]
+    [restoreCreditKey, copyTextSafe, storeLabels]
   );
 
   const handleRestoreKey = useCallback(async () => {
@@ -774,44 +764,9 @@ function NotesCreditsModalBody({
       setRestoreError("That doesn't look like a valid recovery key. Please paste the full key.");
       return;
     }
-    if (appStoreCredits.isPurchaseInFlight()) {
-      setRestoreError(storeLabels.keyChangeWaitText);
-      return;
-    }
-    setRestoreError(null);
-
-    const current = usePineNotesStore.getState().wallet;
-    if (current.creditKey && current.creditKey !== normalized) {
-      const pending = await NotesStorage.loadPendingTopups().catch(() => []);
-      const hasPendingForCurrent = pending.some((p) => p.creditKey === current.creditKey);
-      const risk = keyReplacementRisk(current, hasPendingForCurrent);
-      if (risk) {
-        const currentKey = current.creditKey;
-        alertOverPlayer(
-          'Replace Your Current Credits?',
-          keyReplacementMessage(risk, current.balanceMicros),
-          [
-            { text: 'Cancel', style: 'cancel' },
-            {
-              text: 'Copy Current Key First',
-              onPress: () => {
-                copyTextSafe(currentKey, 'walletKey', 'Spruce Recovery Key').catch(() => {});
-              },
-            },
-            {
-              text: 'Replace Anyway',
-              style: 'destructive',
-              onPress: () => {
-                performRestore(normalized).catch(() => {});
-              },
-            },
-          ]
-        );
-        return;
-      }
-    }
-    await performRestore(normalized);
-  }, [restoreKeyInput, performRestore, copyTextSafe, storeLabels]);
+    // Asks first when the key in use may hold credits (`KeyReplacementError`).
+    await performRestore(normalized, null);
+  }, [restoreKeyInput, performRestore]);
 
   const handleDisconnectKey = useCallback(() => {
     if (appStoreCredits.isPurchaseInFlight()) {
@@ -1263,8 +1218,15 @@ function NotesCreditsModalBody({
               </View>
 
               <TouchableOpacity
-                style={[styles.primaryBtn, { backgroundColor: theme.colors.accent }]}
+                style={[
+                  styles.primaryBtn,
+                  { backgroundColor: theme.colors.accent },
+                  paymentUnderway ? styles.primaryBtnDisabled : null,
+                ]}
                 onPress={handlePayWithWallet}
+                disabled={paymentUnderway}
+                accessibilityRole="button"
+                accessibilityState={{ disabled: paymentUnderway }}
                 activeOpacity={0.85}
               >
                 <Ionicons name="flash" size={19} color={theme.colors.accentText} />
@@ -1321,7 +1283,9 @@ function NotesCreditsModalBody({
                       borderColor: theme.colors.border,
                       backgroundColor: theme.colors.surfaceElevated,
                     },
+                    paymentUnderway ? styles.primaryBtnDisabled : null,
                   ]}
+                  disabled={paymentUnderway}
                   onPress={() =>
                     copyTextSafe(
                       invoice.bolt11,
@@ -1348,7 +1312,9 @@ function NotesCreditsModalBody({
                         borderColor: theme.colors.border,
                         backgroundColor: theme.colors.surfaceElevated,
                       },
+                      paymentUnderway ? styles.primaryBtnDisabled : null,
                     ]}
+                    disabled={paymentUnderway}
                     onPress={handleOpenCheckoutQr}
                   >
                     <Ionicons name="qr-code-outline" size={16} color={theme.colors.accent} />
@@ -1396,6 +1362,7 @@ function NotesCreditsModalBody({
           {phase === 'invoice_expired' ||
           phase === 'error' ||
           phase === 'other_wallet' ||
+          phase === 'purchase_waiting' ||
           phase === 'not_configured' ? (
             <View
               style={[
@@ -1420,7 +1387,9 @@ function NotesCreditsModalBody({
                   ? 'Lightning quotes expire after 15 minutes so the price stays accurate. If you just paid, tap Check Payment Status first; otherwise get a fresh quote.'
                   : phase === 'not_configured'
                     ? 'Top-ups are almost ready. Your existing notes, search, and exports keep working in the meantime.'
-                    : errorMessage || 'Please check your connection and try again.'}
+                    : phase === 'purchase_waiting'
+                      ? storeLabels.awaitingKeyText
+                      : errorMessage || 'Please check your connection and try again.'}
               </Text>
               {phase === 'invoice_expired' && invoice ? (
                 <TouchableOpacity

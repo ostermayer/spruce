@@ -80,3 +80,43 @@ export function pendingTopupToResume<T extends PendingTopupLike & { creditKey?: 
   if (!activeKey) return undefined;
   return pending.find((r) => r.expiresAtMs > nowMs && r.creditKey === activeKey);
 }
+
+/** What a run over the saved invoices found. */
+export interface TopupReconcile {
+  /** Invoices credited to the key in use. */
+  settledCount: number;
+  /** Invoices whose payment the server has seen and is still confirming. */
+  processingIds: readonly string[];
+}
+
+export interface TopupRecoveryDeps<T> {
+  reconcile(): Promise<TopupReconcile>;
+  loadPending(): Promise<T[]>;
+  keyInUse(): string | null;
+  /** The sheet that asked is still open. */
+  sheetOpen(): boolean;
+  /** Changes with every quote the listener asks for or leaves. */
+  quoteSeq(): number;
+  /** An invoice was credited to the key in use. */
+  onSettled(): void;
+}
+
+/**
+ * What an opened credits sheet shows of the saved invoices, once they were checked: the one to
+ * resume, with the status the server gave, or null. A settled one is reported and does not hide
+ * another that is still payable. Never shown over a quote the listener asked for meanwhile.
+ */
+export async function recoverPendingTopup<T extends PendingTopupLike & { creditKey?: string }>(
+  deps: TopupRecoveryDeps<T>
+): Promise<{ record: T; status: 'New' | 'Processing' } | null> {
+  const openedAtSeq = deps.quoteSeq();
+  const mayShow = () => deps.sheetOpen() && deps.quoteSeq() === openedAtSeq;
+  const { settledCount, processingIds } = await deps.reconcile();
+  if (settledCount > 0 && deps.sheetOpen()) deps.onSettled();
+  if (!mayShow()) return null;
+  const pending = await deps.loadPending();
+  if (!mayShow()) return null;
+  const record = pendingTopupToResume(pending, deps.keyInUse(), Date.now());
+  if (!record) return null;
+  return { record, status: processingIds.includes(record.invoiceId) ? 'Processing' : 'New' };
+}

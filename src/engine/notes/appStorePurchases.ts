@@ -123,6 +123,10 @@ export const APP_STORE_COPY = {
     tone: 'warning',
     text: "Couldn't connect right now. Check your connection and try again.",
   },
+  storeUnreachable: {
+    tone: 'warning',
+    text: "The App Store didn't answer, so Spruce can't tell whether a purchase is waiting for its credits. Check that you're signed in to the App Store, then try again. If you have a Recovery Key, you can restore it below instead.",
+  },
 } as const satisfies Record<string, AppStoreNotice>;
 
 export type StoreCopy = { readonly [K in keyof typeof APP_STORE_COPY]: AppStoreNotice };
@@ -132,6 +136,10 @@ const GOOGLE_PLAY_COPY: StoreCopy = Object.freeze({
   unverified: {
     tone: 'warning',
     text: "Google Play couldn't verify this purchase, so no credits were added.",
+  },
+  storeUnreachable: {
+    tone: 'warning',
+    text: "Google Play didn't answer, so Spruce can't tell whether a purchase is waiting for its credits. Check that you're signed in to Google Play, then try again. If you have a Recovery Key, you can restore it below instead.",
   },
 });
 
@@ -295,8 +303,27 @@ export function noticeForPurchaseStatus(
   return null;
 }
 
+/** Why no Recovery Key may be made now: it would take a paid purchase's credits before a restore. */
+export type NewKeyBlock = 'purchase_waiting' | 'store_unreachable';
+
+/**
+ * Whether a device with no Recovery Key may make one. Not while a paid purchase waits for a key,
+ * nor while the store cannot say whether one does. Without a store on the device
+ * (`storePresent` false) nothing can be asked, now or later, so that never blocks.
+ */
+export function newKeyBlock(check: {
+  waitingPurchases: number;
+  storeAnswered: boolean;
+  storePresent: boolean;
+}): NewKeyBlock | null {
+  if (check.waitingPurchases > 0) return 'purchase_waiting';
+  return check.storePresent && !check.storeAnswered ? 'store_unreachable' : null;
+}
+
 export interface CreditedBalance {
   balanceMicros: number;
+  /** The wallet change count when the server was asked: a later change makes this balance old. */
+  askedAtSeq?: number;
   balanceUsd?: number;
   creditedMicros?: number;
   amountMicros?: number;

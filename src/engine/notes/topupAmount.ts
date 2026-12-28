@@ -36,6 +36,16 @@ export function parseCustomTopupUsd(text: string, bounds: TopupBounds): CustomTo
   return { status: 'ok', amountUsd };
 }
 
+/** The amount controls set to `amountUsd`: its pack, or the custom field when no pack has it. */
+export function amountSelection(
+  amountUsd: number,
+  packs: readonly number[]
+): { packUsd: number | null; customText: string } {
+  return packs.includes(amountUsd)
+    ? { packUsd: amountUsd, customText: '' }
+    : { packUsd: null, customText: String(amountUsd) };
+}
+
 /** "$1", "$0.50", "$100" — whole dollars without trailing zeros. */
 export function formatTopupLimitUsd(usd: number): string {
   return Number.isInteger(usd) ? `$${usd}` : `$${usd.toFixed(2)}`;

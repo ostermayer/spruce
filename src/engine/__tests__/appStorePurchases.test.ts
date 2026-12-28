@@ -709,6 +709,10 @@ interface ServiceHarness {
   update?: (transaction: AppStoreTransaction) => void;
   /** Replay passes started: each asks StoreKit for its unfinished transactions once. */
   passes: number;
+  /** The store cannot be asked for its unfinished transactions. */
+  queryFails: boolean;
+  /** False: the device has no store app, or payments are off. */
+  storePresent: boolean;
   /** Runs as each pass asks StoreKit, after `passes` counts it. */
   onPass?: () => void;
   /** Optional hook called when a transaction is credited (e.g. SQLite top-up log). */
@@ -738,7 +742,8 @@ function memoryFinishes(initial: string[] = []): MemoryFinishes {
 /** The service with a fake StoreKit and wallet; key creation reports itself like notesService. */
 function serviceHarness(
   walletKey?: string,
-  finishedIds: ReportedFinishesStore = memoryFinishes().store
+  finishedIds: ReportedFinishesStore = memoryFinishes().store,
+  enabled = true
 ): ServiceHarness {
   const h = {
     walletKey,
@@ -756,9 +761,11 @@ function serviceHarness(
     loadProducts: async () => [product(SMALL, 4.99)],
     purchaseResult: null,
     passes: 0,
+    queryFails: false,
+    storePresent: true,
   } as unknown as ServiceHarness;
   const storeKit: AppStoreKit = {
-    isStoreKitAvailable: () => true,
+    isStoreKitAvailable: () => h.storePresent,
     loadProducts: () => h.loadProducts(),
     purchase: async () => {
       h.sheetsOpened += 1;
@@ -776,6 +783,7 @@ function serviceHarness(
     unfinishedTransactions: async () => {
       h.passes += 1;
       h.onPass?.();
+      if (h.queryFails) throw new Error('The store did not answer.');
       return [...h.unfinished];
     },
     addTransactionUpdateListener: (listener) => {
@@ -784,7 +792,7 @@ function serviceHarness(
     },
   };
   h.service = createAppStoreService({
-    enabled: true,
+    enabled,
     storeKit,
     wallet: {
       ensureWalletKey: async () => {
@@ -869,25 +877,113 @@ describe('App Store packs: purchases waiting for a Recovery Key', () => {
     assert.deepEqual(h.announced, [creditedText]);
   });
 
+  /** A Lightning payment that needs only its key. */
+  const lightning = (h: ServiceHarness) => h.service.prepareOtherPayment(async (key) => key);
+
   it('a Lightning payment makes no key while a store purchase waits for one', async () => {
     const h = serviceHarness();
     h.unfinished = [transaction('107')];
     // Not reported yet: the check asks the store itself.
-    assert.equal(await h.service.keyForOtherPayment(), null);
+    assert.deepEqual(await lightning(h), { blocked: 'purchase_waiting' });
     assert.equal(h.keysCreated, 0);
     assert.deepEqual(h.exchanges, []);
 
     h.walletKey = KEY_B;
     h.service.onKeyChanged();
     await h.service.replay();
-    assert.equal(await h.service.keyForOtherPayment(), KEY_B);
+    assert.deepEqual(await lightning(h), { blocked: null, payment: KEY_B });
     assert.deepEqual(h.exchanges, [{ key: KEY_B, id: '107' }]);
   });
 
   it('a Lightning payment with nothing waiting creates the key', async () => {
     const h = serviceHarness();
-    assert.equal(await h.service.keyForOtherPayment(), KEY_NEW);
+    assert.deepEqual(await lightning(h), { blocked: null, payment: KEY_NEW });
     assert.equal(h.keysCreated, 1);
+  });
+
+  it('a failed store query keeps the waiting purchase, and no payment makes a key (build 14: Astra F2)', async () => {
+    const h = serviceHarness();
+    h.unfinished = [transaction('108')];
+    await h.service.replay();
+    h.queryFails = true;
+    assert.equal(await h.service.replay(), false);
+    assert.deepEqual(h.service.state.getState().awaitingKeyIds, ['108'], 'still known to wait');
+    assert.deepEqual(await lightning(h), { blocked: 'purchase_waiting' });
+    await h.service.purchase(SMALL);
+    assert.deepEqual([h.keysCreated, h.sheetsOpened], [0, 0]);
+    assert.deepEqual(h.exchanges, []);
+  });
+
+  it('a store that never answered blocks a new key, says so, and stops blocking once it answers (build 14: Astra F2)', async () => {
+    const h = serviceHarness();
+    h.queryFails = true;
+    h.service.open();
+    assert.deepEqual(await lightning(h), { blocked: 'store_unreachable' });
+    await h.service.purchase(SMALL);
+    assert.deepEqual([h.keysCreated, h.sheetsOpened], [0, 0]);
+    assert.equal(h.service.state.getState().notice?.text, APP_STORE_COPY.storeUnreachable.text);
+
+    // The way on: restore a key (nothing to ask the store then), or try again.
+    h.walletKey = KEY_B;
+    assert.deepEqual(await lightning(h), { blocked: null, payment: KEY_B });
+    h.walletKey = undefined;
+    h.queryFails = false;
+    assert.deepEqual(await lightning(h), { blocked: null, payment: KEY_NEW });
+  });
+
+  it('a device without the store still pays with Lightning on a new key', async () => {
+    const h = serviceHarness();
+    h.queryFails = true;
+    h.storePresent = false;
+    assert.deepEqual(await lightning(h), { blocked: null, payment: KEY_NEW });
+  });
+
+  it('an install without store billing never asks the store for a Lightning payment', async () => {
+    const h = serviceHarness(undefined, undefined, false);
+    h.queryFails = true;
+    assert.deepEqual(await lightning(h), { blocked: null, payment: KEY_NEW });
+    assert.equal(h.passes, 0);
+  });
+
+  it('a purchase that comes to wait while a Lightning payment waits its turn blocks the key', async () => {
+    const h = serviceHarness();
+    h.service.start();
+    await drain();
+    const turn = deferred();
+    const change = h.service.afterCredits(() => turn.promise);
+    const quote = lightning(h);
+    await drain();
+    h.update?.(transaction('109'));
+    h.service.state.setState({ awaitingKeyIds: ['109'] });
+    turn.resolve();
+    await change;
+    assert.deepEqual(await quote, { blocked: 'purchase_waiting' });
+    assert.equal(h.keysCreated, 0);
+  });
+
+  it('a key change waits until a Lightning payment is prepared (build 14: Astra F1)', async () => {
+    const h = serviceHarness(KEY_A);
+    const saved = deferred();
+    const order: string[] = [];
+    const quote = h.service.prepareOtherPayment(async (key) => {
+      await saved.promise;
+      order.push(`saved on ${key === KEY_A ? 'A' : 'another key'}`);
+    });
+    await drain();
+    const change = h.service.afterCredits(async () => {
+      order.push('key change');
+    });
+    await drain();
+    assert.deepEqual(order, []);
+    saved.resolve();
+    await Promise.all([quote, change]);
+    assert.deepEqual(order, ['saved on A', 'key change']);
+  });
+
+  it('a payment that fails to prepare lets the next key change run', async () => {
+    const h = serviceHarness(KEY_A);
+    await assert.rejects(h.service.prepareOtherPayment(() => Promise.reject(new Error('timed out'))), /timed out/);
+    assert.equal(await h.service.afterCredits(async () => 'changed'), 'changed');
   });
 
   it('a purchase delivered during a replay keeps waiting after it', async () => {

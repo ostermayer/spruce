@@ -110,8 +110,8 @@ export default function CreditsSpendingScreen() {
   }, [initialized, initializeNotes]);
 
   useEffect(() => {
-    return appStoreCredits.state.subscribe((next, prev) => {
-      if (next.creditedCount !== prev.creditedCount) {
+    return usePineNotesStore.subscribe((next, prev) => {
+      if (next.topupsLogged !== prev.topupsLogged) {
         reloadLocalHistory().catch(() => {});
       }
     });
