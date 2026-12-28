@@ -80,6 +80,8 @@ The standing device checks are under "Open platform threads".
 ## Google Play: credits by Lightning too (Dan, 2026-12-28)
 
 - [ ] Google Play installs offer Lightning below the Google Play packs, as on iPhone: 1.0.6 build 14 (ADR-037).
+- [ ] A store purchase delivered while a new key's own creation request runs is credited to that new key, because the credit waits on the chain behind it. Fix idea: check for deliveries again before the new key is saved, and drop it unused when one came. (Top-up review round 2: DeepSeek F2.)
+- [ ] A secure store read that never answers holds the wallet queue and the credit chain until a restart, because the read has no time limit. Fix idea: a time limit that throws `WalletUnreadError`, and drops a late answer. (Top-up review round 2: K3.1 F4.)
 - [ ] Open: whether to join Google's alternative billing programs, which ask for enrollment, a choice screen and a report of each such purchase.
 
 ## Next (proposed order)

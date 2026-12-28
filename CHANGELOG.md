@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Your saved Recovery Key is never replaced by accident**: when Spruce cannot read the key saved on your device, it no longer makes, restores or removes one. It says so, and you can try again.
+- **Your saved Recovery Key is never replaced by accident**: when Spruce cannot read the key saved on your device, it no longer makes, restores or removes one. It says so, and you can try again. It also keeps the balance and any unfinished payment of that key, and a device backup no longer replaces a key that was read late.
 - **A waiting store purchase keeps its credits for your own Recovery Key**: with a store purchase waiting for a key, starting a Lightning payment no longer makes a new key that takes it. That also holds when the store does not answer: Spruce says so, and asks you to try again or restore your key. On a device where Google Play purchases cannot work at all, Lightning still works.
 - **Changing your Recovery Key during a Lightning payment**: a restore now waits until the payment is saved, and warns you before it replaces a key that may receive credits. It names the balance and any payment still being confirmed, and asks again if they grew.
 - **The right balance after two payments at once**: a store purchase and a Lightning payment that finish together no longer show the older balance.
