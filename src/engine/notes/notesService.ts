@@ -1475,7 +1475,8 @@ export class WalletChangedCaptureError extends Error {
  * (`verified`) or, offline, without that check (`unverified`); refused by the server
  * (`unrecognized`); not saved, or this device's own key could not be read, so nothing changed
  * (`not_saved`); or left alone because the wallet changed meanwhile, or its key may not be
- * replaced (`superseded`: a key the listener restored or this device read late, a top-up).
+ * replaced (`superseded`: a key the listener restored or this device read late, credits or a
+ * pending top-up on the key in use).
  */
 export type BackupKeyOutcome = 'verified' | 'unverified' | 'unrecognized' | 'not_saved' | 'superseded';
 
@@ -2584,11 +2585,19 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       const valid = normalizeCreditKey(rawKey);
       if (!valid) return 'unrecognized';
       // On the credit chain, right before each switch: any wallet change since the adoption
-      // began wins over the backup, and so does a key it may not replace.
+      // began wins over the backup, and so does a key it may not replace. So do credits on the
+      // key in use, also ones a balance refresh showed meanwhile (that is no counted change), and
+      // a top-up still pending on it: nobody is asked here.
       let startSeq = -1;
       const checkStillWanted = async () => {
         await requireReadWallet();
-        if (walletMutationSeq !== startSeq || !mayReplace(get().wallet.creditKey)) throw new AdoptionSupersededError();
+        const pending = await NotesStorage.loadPendingTopups().catch(() => null);
+        const { wallet } = get();
+        if (walletMutationSeq !== startSeq || !mayReplace(wallet.creditKey)) throw new AdoptionSupersededError();
+        const risk = replacementRiskToConfirm(wallet, valid, pending, null);
+        if (!risk) return;
+        if (risk.balanceMicros > 0 || risk.pendingIds?.length) throw new AdoptionSupersededError();
+        if (risk.pendingIds === null) throw new WalletUnreadError();
       };
       try {
         // Loading sets the wallet and moves `walletMutationSeq`: an adoption begun before it

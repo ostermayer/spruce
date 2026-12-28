@@ -12,6 +12,7 @@
  *  - Running out of credits ($0.00) NEVER deletes or locks any stored note, transcript, or `.md` file.
  */
 
+import { Platform } from 'react-native';
 import * as SQLite from 'expo-sqlite';
 import {
   CreditTopupRecord,
@@ -590,8 +591,8 @@ async function secureKeyMayBeHeld(): Promise<boolean> {
  * A key an earlier build saved leaves a trace beside SecureStore: a Documents copy, or a cached
  * balance row that names a key (a tag, or no tag field at all, as before tags). A row tagged
  * null was saved with no key in use, as a fresh install's pricing is: no trace. Nor is a row
- * from before tags with no balance and no sync time: those builds gave every key's row a sync
- * time, and only a key's removal wrote a row without one.
+ * from before tags with a zero balance and no top-up pending, where it can't hide a key
+ * (`untaggedRowMayBeAKeys`).
  */
 async function hasEarlierKeyTrace(): Promise<boolean> {
   if (hasKeyCopyFile()) return true;
@@ -603,8 +604,20 @@ async function hasEarlierKeyTrace(): Promise<boolean> {
   );
   // A row that can't be parsed says nothing, so it counts as a trace.
   if (!row) return true;
-  if (row.walletTag === undefined) return row.balanceMicros !== 0 || row.lastSyncedAt !== null;
+  if (row.walletTag === undefined) return untaggedRowMayBeAKeys(row);
   return typeof row.walletTag === 'string' && row.walletTag.length > 0;
+}
+
+/**
+ * Builds before tags gave every key's row a sync time, but a pricing refresh with no key wrote
+ * one too. On iOS that refresh also ran before the first unlock, over a funded key's row, so a
+ * synced zero there may hide a key. Android has no such lock, and a device whose SecureStore
+ * never works kept its key in the Documents copy.
+ */
+async function untaggedRowMayBeAKeys(row: { balanceMicros?: unknown; lastSyncedAt?: unknown }): Promise<boolean> {
+  if (row.balanceMicros !== 0) return true;
+  if (row.lastSyncedAt !== null && Platform.OS !== 'android') return true;
+  return (await NotesStorage.loadPendingTopups()).length > 0;
 }
 
 async function setSecureKeyMark(held: boolean): Promise<void> {
