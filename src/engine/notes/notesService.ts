@@ -1444,6 +1444,16 @@ export class WalletSaveError extends Error {
   }
 }
 
+/** A device backup's key is no longer wanted: the wallet changed, or its key may not be replaced. */
+class AdoptionSupersededError extends Error {}
+
+/** Whether adopting a backup's key ends here, rather than going on without the server. */
+function isAdoptionStop(err: unknown): boolean {
+  return (
+    err instanceof AdoptionSupersededError || err instanceof WalletSaveError || err instanceof WalletUnreadError
+  );
+}
+
 /** A restore stopped before it replaced the key in use: the listener has not agreed to `risk`. */
 export class KeyReplacementError extends Error {
   constructor(readonly risk: ReplacementRisk) {
@@ -1463,9 +1473,9 @@ export class WalletChangedCaptureError extends Error {
 /**
  * What became of a device backup's recovery key: put in use after the server knew it
  * (`verified`) or, offline, without that check (`unverified`); refused by the server
- * (`unrecognized`); not saved, so the key in use stays (`not_saved`); or, offline, left
- * alone because the wallet changed meanwhile (`superseded`: a key the listener restored, a
- * top-up).
+ * (`unrecognized`); not saved, or this device's own key could not be read, so nothing changed
+ * (`not_saved`); or left alone because the wallet changed meanwhile, or its key may not be
+ * replaced (`superseded`: a key the listener restored or this device read late, a top-up).
  */
 export type BackupKeyOutcome = 'verified' | 'unverified' | 'unrecognized' | 'not_saved' | 'superseded';
 
@@ -2002,8 +2012,8 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
 
   /**
    * Resolves once memory shows the wallet this device holds; every key made, restored or removed
-   * waits for it. Throws `WalletUnreadError` when it can't be read: a failed startup (each call
-   * tries it again), or a SecureStore that can't be read and may hold a key.
+   * waits for it, and so does every top-up check. Throws `WalletUnreadError` when it can't be read:
+   * a failed startup (each call tries it again), or a key that may be saved but can't be loaded.
    */
   const requireReadWallet = async (): Promise<void> => {
     if (!get().initialized) await get().initializeNotes();
@@ -2014,8 +2024,9 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     const missed = await findMissedCreditKey().catch(() => 'unread' as const);
     if (missed === 'unread') throw new WalletUnreadError();
     if (!missed) return;
-    const wallet = await NotesStorage.loadWalletState();
-    if (!mayStillSaveWallet(seq)) return;
+    const wallet = await NotesStorage.loadWalletState().catch(() => null);
+    if (!mayStillSaveWallet(seq)) return requireReadWallet();
+    if (wallet?.creditKey !== missed) throw new WalletUnreadError();
     walletMutationSeq += 1;
     set({ wallet });
   };
@@ -2085,6 +2096,31 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       ...(nextWallet.balanceMicros <= 0 ? { lastDepletedAt: Date.now() } : {}),
     });
     if (save) await NotesStorage.saveWalletState(nextWallet).catch(() => {});
+  };
+
+  /**
+   * Puts `valid` in use once the server knows it. `check` throws when the switch may not happen;
+   * it runs before the server is asked, and again right before the switch.
+   */
+  const switchToVerifiedKey = async (valid: string, check: () => Promise<void>): Promise<NotesWalletState> => {
+    const settledOffKeyBefore = topupsSettledOffKey;
+    // Never switches keys under a store credit in progress, nor before a Lightning invoice
+    // being made for the key in use is saved (see appStoreService.ts).
+    const verified = await appStoreCredits.afterCredits(async () => {
+      await requireReadWallet();
+      await check();
+      const fresh = await getNotesWalletBalanceApi(valid);
+      // Again: a payment may have settled on the key in use while the server answered.
+      await requireReadWallet();
+      await check();
+      await putRestoredWalletInUse(fresh);
+      return fresh;
+    });
+    const wallet = await reconcileRestoredKey(settledOffKeyBefore);
+    get()
+      .refreshArchiveList()
+      .catch(() => {});
+    return wallet.creditKey === valid ? wallet : verified;
   };
 
   /** The wallet epoch whose Archive list is being fetched, if any. */
@@ -2366,6 +2402,14 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       if (!get().initialized) return NO_TOPUPS;
       if (reconcileTopupsRun) return reconcileTopupsRun;
       if (NotesStorage.hasPendingTopupsHint() === false) return NO_TOPUPS;
+      try {
+        // The same goes for a key that is saved but could not be loaded.
+        await requireReadWallet();
+      } catch {
+        return NO_TOPUPS;
+      }
+      // Another call may have begun its run meanwhile.
+      if (reconcileTopupsRun) return reconcileTopupsRun;
       const run = reconcileAllPendingTopups().catch(() => NO_TOPUPS);
       reconcileTopupsRun = run;
       try {
@@ -2388,6 +2432,14 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
         get()
           .reconcilePendingTopups()
           .catch(() => {});
+      }
+      if (!get().wallet.creditKey) {
+        try {
+          await requireReadWallet();
+        } catch {
+          // A row saved now would name no key, over the saved key's cached balance.
+          return get().wallet;
+        }
       }
       const startSeq = walletMutationSeq;
       const current = get().wallet;
@@ -2523,52 +2575,43 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           "That doesn't look like a valid recovery key. Please paste the full key."
         );
       }
-      const settledOffKeyBefore = topupsSettledOffKey;
-      // Never switches keys under a store credit in progress, nor before a Lightning invoice
-      // being made for the key in use is saved (see appStoreService.ts).
-      const verified = await appStoreCredits.afterCredits(async () => {
-        await requireReadWallet();
+      return switchToVerifiedKey(valid, async () => {
         if (acceptedRisk !== undefined) await checkKeyReplacement(valid, acceptedRisk);
-        const fresh = await getNotesWalletBalanceApi(valid);
-        // Again: a payment may have settled on the key in use while the server answered.
-        if (acceptedRisk !== undefined) await checkKeyReplacement(valid, acceptedRisk);
-        await putRestoredWalletInUse(fresh);
-        return fresh;
       });
-      const wallet = await reconcileRestoredKey(settledOffKeyBefore);
-      get()
-        .refreshArchiveList()
-        .catch(() => {});
-      return wallet.creditKey === valid ? wallet : verified;
     },
 
     async adoptBackupCreditKey(rawKey, mayReplace = () => true) {
-      // Loading sets the wallet and moves `walletMutationSeq`: an adoption begun before it ends
-      // would answer `superseded`, or be overwritten. Nothing is adopted over an unread wallet.
-      if (!get().initialized) await get().initializeNotes();
-      if (!get().initialized) return 'not_saved';
-      // The verification may wait out its timeout while the listener restores a key by hand.
-      const startSeq = walletMutationSeq;
-      try {
-        await get().restoreCreditKey(rawKey);
-        return 'verified';
-      } catch (err) {
-        if (err instanceof NotesApiError && err.code === 'UNAUTHORIZED') return 'unrecognized';
-        // The server knew the key, but this device could not save it: nothing changed.
-        if (err instanceof WalletSaveError || err instanceof WalletUnreadError) return 'not_saved';
-      }
-      // Offline (or the server failed): the key alone, its balance unknown until a refresh.
       const valid = normalizeCreditKey(rawKey);
       if (!valid) return 'unrecognized';
+      // On the credit chain, right before each switch: any wallet change since the adoption
+      // began wins over the backup, and so does a key it may not replace.
+      let startSeq = -1;
+      const checkStillWanted = async () => {
+        await requireReadWallet();
+        if (walletMutationSeq !== startSeq || !mayReplace(get().wallet.creditKey)) throw new AdoptionSupersededError();
+      };
       try {
-        return await appStoreCredits.afterCredits(async () => {
-          // Any wallet change since the restore began wins over a key no server confirmed.
-          if (walletMutationSeq !== startSeq || !mayReplace(get().wallet.creditKey)) return 'superseded';
+        // Loading sets the wallet and moves `walletMutationSeq`: an adoption begun before it
+        // ends would answer `superseded`. Nothing is adopted over an unread wallet.
+        await requireReadWallet();
+        startSeq = walletMutationSeq;
+        try {
+          await switchToVerifiedKey(valid, checkStillWanted);
+          return 'verified';
+        } catch (err) {
+          if (err instanceof NotesApiError && err.code === 'UNAUTHORIZED') return 'unrecognized';
+          if (isAdoptionStop(err)) throw err;
+        }
+        // Offline (or the server failed): the key alone, its balance unknown until a refresh.
+        return await appStoreCredits.afterCredits<BackupKeyOutcome>(async () => {
+          await checkStillWanted();
           await putRestoredWalletInUse(unverifiedWallet(get().wallet, valid));
           return 'unverified';
         });
       } catch (err) {
-        if (err instanceof WalletSaveError) return 'not_saved';
+        if (err instanceof AdoptionSupersededError) return 'superseded';
+        // This device could not save the key, or could not read its own: nothing changed.
+        if (isAdoptionStop(err)) return 'not_saved';
         throw err;
       }
     },

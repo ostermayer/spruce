@@ -75,7 +75,7 @@ import {
   upsertDaiTrackAlignmentRow,
 } from './daiAlignmentRows';
 import { archiveWalletTag, parseWalletTag, WalletTagged } from './walletTag';
-import { hasKeyCopyFile, keepConflictingKey, readKeyCopy, removeKeyCopy, writeKeyCopy } from './creditKeyFiles';
+import { hasKeyCopyFile, keepConflictingKey, readKeyCopy, readKeyCopyState, removeKeyCopy, writeKeyCopy } from './creditKeyFiles';
 import {
   deletePersonalNoteRow,
   safeJsonParse,
@@ -589,14 +589,22 @@ async function secureKeyMayBeHeld(): Promise<boolean> {
 /**
  * A key an earlier build saved leaves a trace beside SecureStore: a Documents copy, or a cached
  * balance row that names a key (a tag, or no tag field at all, as before tags). A row tagged
- * null was saved with no key in use, as a fresh install's pricing is: no trace.
+ * null was saved with no key in use, as a fresh install's pricing is: no trace. Nor is a row
+ * from before tags with no balance and no sync time: those builds gave every key's row a sync
+ * time, and only a key's removal wrote a row without one.
  */
 async function hasEarlierKeyTrace(): Promise<boolean> {
   if (hasKeyCopyFile()) return true;
   const metaValue = await readWalletMeta();
   if (metaValue === null) return false;
-  const tag = safeJsonParse<{ walletTag?: unknown } | null>(metaValue, {})?.walletTag;
-  return tag === undefined || (typeof tag === 'string' && tag.length > 0);
+  const row = safeJsonParse<{ walletTag?: unknown; balanceMicros?: unknown; lastSyncedAt?: unknown } | null>(
+    metaValue,
+    null
+  );
+  // A row that can't be parsed says nothing, so it counts as a trace.
+  if (!row) return true;
+  if (row.walletTag === undefined) return row.balanceMicros !== 0 || row.lastSyncedAt !== null;
+  return typeof row.walletTag === 'string' && row.walletTag.length > 0;
 }
 
 async function setSecureKeyMark(held: boolean): Promise<void> {
@@ -674,14 +682,20 @@ async function repairFallbackCopy(key: string): Promise<void> {
 
 /**
  * For a wallet loaded with no key: a key SecureStore or the Documents copy holds after all, null
- * when there is none, or `unread` while SecureStore can't be read and may hold one (iOS before
- * the first unlock). A key made meanwhile could be saved over it.
+ * when there is none, or `unread` while the copy can't be read, or SecureStore can't and may
+ * hold one (iOS before the first unlock). A key made meanwhile could be saved over it. Each
+ * answer comes from one read: storage may start to work between two.
  */
 export function findMissedCreditKey(): Promise<string | null | 'unread'> {
   return runWalletSerialized(async () => {
     const key = await readCreditKey();
     if (key) return key;
-    return !(await readSecureKey()).readable && (await secureKeyMayBeHeld()) ? 'unread' : null;
+    const copy = await readKeyCopyState();
+    if (!copy.readable) return 'unread';
+    if (copy.value) return copy.value;
+    const secure = await readSecureKey();
+    if (secure.readable) return secure.key;
+    return (await secureKeyMayBeHeld()) ? 'unread' : null;
   });
 }
 
