@@ -4,7 +4,7 @@
  *
  * Strictly zero user-account / listening-history tracking:
  *  - Only sends anonymous `Authorization: Bearer pine_...` + `episodeKey` (and
- *    public `mediaUrl` on cache miss) when user has positive credits.
+ *    `mediaUrl` on cache miss; a private feed's link too, unless skipPrivateFeeds is on) when user has positive credits.
  *  - Automatic notes are opt-in. At `$0.00` balance nothing is queued for a listened
  *    episode; a manual capture without credits is kept locally (`pending_backfill`) with
  *    ZERO server requests and offered for backfill with its exact cost after a top-up.

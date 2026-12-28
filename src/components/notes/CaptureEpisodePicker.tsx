@@ -133,7 +133,7 @@ function CaptureEpisodePickerContent({
       if (block === 'private_feed') {
         Alert.alert(
           'Private Episode',
-          'Notes skip private and password-protected feeds to protect your feed login. To allow them, turn off Skip Private / Authenticated Feeds in Notes settings.'
+          'Skip Private / Authenticated Feeds is on, so this episode was not sent. To make notes for it, turn that off in Notes & Transcripts settings.'
         );
         return;
       }

@@ -9,8 +9,9 @@
  * Privacy Invariants:
  *  - ZERO user accounts, emails, device IDs, IP logs, or server-side listening histories.
  *  - Authentication uses ONLY an anonymous high-entropy bearer credit key (`pine_...`).
- *  - Private / password-protected / query-token RSS feeds & imported local files are
- *    NEVER auto-sent to the server.
+ *  - Imported local files are NEVER sent to the server. A private feed's episode sends its
+ *    media link and hashes, never the feed address or saved login, and nothing at all while
+ *    `skipPrivateFeeds` is on (off by default, ADR-031).
  *  - Stage-1 search runs 100% on-device (offline & forever after $0 balance).
  *  - Stage-2 LLM search sends ONLY `{ query, nowIso }` to `/search-expand` and ONLY
  *    the top matching candidate excerpts (<=12, <=1200 chars each) to `/search-rerank`.
@@ -1198,8 +1199,8 @@ export function computeAudioFingerprintHash(
 
 /**
  * Strict privacy guard: returns true if an episode belongs to a private,
- * authenticated, token-gated, or locally-imported feed that must NEVER be
- * auto-sent to an external transcription/notes server.
+ * authenticated, token-gated, or locally-imported feed. Local files are never sent;
+ * the others are sent under a private key, or not at all while `skipPrivateFeeds` is on.
  */
 export function isPrivateEpisodeForNotes(input: {
   feedUrl?: string;

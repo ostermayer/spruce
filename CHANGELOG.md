@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Add Credits now says how private feeds work**: the screen said private feeds are skipped. In fact Notes and Archive work with them, unless you turn on Skip Private / Authenticated Feeds. Spruce sends the episode's audio link and details, never your feed address or login.
+- **Add Credits now says how private feeds work**: the screen said private feeds are skipped. In fact Notes and Archive work with them, unless you turn on Skip Private / Authenticated Feeds. The screen now says what is sent: the episode's audio or video link, which can include your personal access code, but not your saved password. It also says that the half price for episodes other listeners already have is for public episodes.
 
 ## [1.0.6] - 2026-12-26
 

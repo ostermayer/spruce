@@ -947,7 +947,7 @@ function NotesCreditsModalBody({
               </Text>
               <Text style={styles.balanceMeta}>
                 About {formatUsd(wallet.pricing.estPerHourAudioUsd, { showSubCent: true })} per
-                hour of audio • Episodes other listeners already have cost half
+                hour of audio • Public episodes other listeners already have cost half
               </Text>
             </View>
           </View>
@@ -1099,8 +1099,8 @@ function NotesCreditsModalBody({
                 Add Credits
               </Text>
               <Text style={[styles.panelSubtext, { color: theme.colors.textSecondary }]}>
-                Pay only for what you use. Episodes other listeners already have cost half as
-                much.
+                Pay only for what you use. Public episodes other listeners already have cost
+                half as much.
               </Text>
 
               <View style={styles.packGrid}>
@@ -1520,9 +1520,10 @@ function NotesCreditsModalBody({
                   Private Feeds Work Too
                 </Text>
                 <Text style={[styles.promiseBody, { color: theme.colors.textSecondary }]}>
-                  For Notes and Archive, Spruce sends the episode&apos;s audio link and details, never
-                  your feed address or login. To leave private feeds out, turn on Skip Private /
-                  Authenticated Feeds in Notes &amp; Transcripts settings.
+                  For Notes and Archive, Spruce sends the episode&apos;s audio or video link, which can
+                  include your personal access code, but not your saved password. Files that need
+                  that password can&apos;t be processed. To leave private feeds out, turn on Skip
+                  Private / Authenticated Feeds in Notes &amp; Transcripts settings.
                 </Text>
               </View>
             </View>
