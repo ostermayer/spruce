@@ -104,7 +104,7 @@ export interface TopupRecoveryDeps<T> {
 /**
  * What an opened credits sheet shows of the saved invoices, once they were checked: the one to
  * resume, with the status the server gave, or null. A settled one is reported and does not hide
- * another that is still payable. Never shown over a quote the listener asked for meanwhile.
+ * another that is still payable. One being confirmed comes first. Never shown over a quote the listener asked for meanwhile.
  */
 export async function recoverPendingTopup<T extends PendingTopupLike & { creditKey?: string }>(
   deps: TopupRecoveryDeps<T>
@@ -116,7 +116,10 @@ export async function recoverPendingTopup<T extends PendingTopupLike & { creditK
   if (!mayShow()) return null;
   const pending = await deps.loadPending();
   if (!mayShow()) return null;
-  const record = pendingTopupToResume(pending, deps.keyInUse(), Date.now());
-  if (!record) return null;
-  return { record, status: processingIds.includes(record.invoiceId) ? 'Processing' : 'New' };
+  const keyInUse = deps.keyInUse();
+  // Already paid, so its quote's expiry no longer matters, and no other invoice should be paid.
+  const paid = pending.find((r) => keyInUse && r.creditKey === keyInUse && processingIds.includes(r.invoiceId));
+  if (paid) return { record: paid, status: 'Processing' };
+  const record = pendingTopupToResume(pending, keyInUse, Date.now());
+  return record ? { record, status: 'New' } : null;
 }
