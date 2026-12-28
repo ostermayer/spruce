@@ -1,6 +1,6 @@
-# Google Play Store submission checklist (Android 1.0.2, `versionCode` 8)
+# Google Play Store submission checklist (Android 1.0.6, `versionCode` 13)
 
-The Google Play Console steps are completed by hand. This checklist covers Spruce on Android (`com.spruceapp.player`, `version` `1.0.2`, `android.versionCode` `8` in `app.json`) and stays 100% consistent with [app-store-submission.md](app-store-submission.md) and the [privacy policy](https://spruceapp.fm/privacy/). Background: [decisions.md](decisions.md) ADR-021 (free app; paid Notes & Archive credits), ADR-029 (StoreKit credits), ADR-033 (IAP refunds and stale top-up claims), ADR-036 (cross-platform release sync), and ADR-037 (Google Play Billing & Play-installer Payments Policy gating).
+The Google Play Console steps are completed by hand. This checklist covers Spruce on Android (`com.spruceapp.player`, `version` `1.0.6`, `android.versionCode` `13` in `app.json`) and stays 100% consistent with [app-store-submission.md](app-store-submission.md) and the [privacy policy](https://spruceapp.fm/privacy/). Background: [decisions.md](decisions.md) ADR-021 (free app; paid Notes & Archive credits), ADR-029 (StoreKit credits), ADR-033 (IAP refunds and stale top-up claims), ADR-036 (cross-platform release sync), and ADR-037 (Google Play Billing & Play-installer Payments Policy gating).
 
 ---
 
@@ -147,14 +147,14 @@ Spruce Podcast Player
 Privacy-first podcast player with Smart Speed, Smart Skip, Notes & Sync.
 ```
 
-#### Full description *(3,002 / 4,000 characters)*
+#### Full description *(3,118 / 4,000 characters)*
 
 ```text
 Spruce is a free, open-source, privacy-first audio and video podcast player built for listeners who want complete control — with no accounts, no ads, and no tracking.
 
 JUST YOUR SHOWS
 • Subscribe via public podcast directories, RSS/Atom feed URLs, private authenticated feeds, or OPML import.
-• Fast, clean 6-tab navigation: Podcasts, Playlists, Notes, Add, Downloads, and More.
+• See a show's episodes before you add it, and play or download just one.
 • Customize every show individually: playback speed, Smart Speed, Smart Skip, download limits, sort order, and retention rules.
 • Choose your Default Open Screen and enjoy automatic Now Playing launch when you are mid-episode.
 
@@ -162,13 +162,14 @@ MADE FOR LISTENING
 • Smart Speed (Gentle, Balanced, Strong): smoothly trims dead air and long silences without cutting words, and tracks cumulative Time Saved.
 • Smart Skip (Auto, Manual, Off): detects sponsor reads and ad segments with a 1-tap Undo pill or manual Skip Ad button.
 • 2-Stage Voice Boost & Leveling: makes quiet voices clear and keeps volume steady across episodes.
-• Precision playback controls: 0.5x to 3.0x custom speeds, chapters, bookmarks, sleep timer (including End of Episode and End of Chapter), quick-skip gestures, and progressive tap-to-seek.
+• Precision playback controls: custom speeds from 0.5x to 2x (3x for video), chapters, bookmarks, sleep timer (including End of Episode and End of Chapter), quick-skip gestures, and progressive tap-to-seek.
 • Full Audio & Video Podcasts: MP3, M4A, AAC, MP4, and HLS video playback with Picture-in-Picture, landscape fullscreen, background playback, and seamless Audio/Video switching.
 
 SMARTER PLAYLISTS & OFFLINE DOWNLOADS
 • Built-in smart playlists — Unplayed, Downloaded, In Progress, Recent (7 Days), Starred, and Video Podcasts — plus a custom rule builder with AND/OR filters and priority sorting.
 • Reliable offline downloads with Wi-Fi-only controls, swipe-left to delete downloads, and local audio/video file or direct URL import.
-• Appearance Studio: choose from curated Style Combos, light and dark themes, and accent tints.
+• Appearance Studio: choose from curated Style Combos, light and dark themes, accent tints, and app icons.
+• Text Size from 80% to 200%, for the whole app or just for menus, chapters, notes or transcripts.
 
 DISCOVERY & SUPER SEARCH
 • Browse regional Top Podcasts and categories across Podcast Index and open podcast directories.
@@ -186,32 +187,43 @@ YOUR DATA, EVERYWHERE
 100% free and open source (GPL-3.0). Learn more at https://spruceapp.fm
 ```
 
-#### Release notes — 1.0.2 / `versionCode` 8 *(466 / 500 characters)*
+#### Release notes — 1.0.6 / `versionCode` 13 *(466 / 500 characters)*
 
 ```text
-• Show priority levels (Top to Last) and Unplayed Order in Settings.
-• Smoother Smart Speed with adaptive silence levels so soft word starts stay clear.
-• Continuous Play moves from a show into Unplayed, with better Priority Play, Loop Lists, and Up Next.
-• Fixed duplicate now-playing bars and toolbar layout.
-• Archive episodes resume across relaunches, with a 7-day unpaid grace period.
-• Improved discovery matching, sync, restores, and Google Play credit packs.
+• App icons: five pictures in six colors.
+• Show previews: play or download an episode without adding the show.
+• Text Size: 80% to 200%, for everything or one area.
+• Chapter marks on the progress bar, and chapters inside MP3 files.
+• Smart Skip now works with shows that change their ads in each download.
+• The player follows your theme and shows when a stream is loading.
+• New-episode alerts when Spruce is closed.
+• Faster with large libraries, and many fixes.
 ```
 
-### 4.2 Graphic Assets (Pre-Generated & Verified)
+### 4.2 Graphic Assets
 
-All Google Play graphics are pre-rendered in authentic Apple San Francisco (`SF Pro`) typography and meet Play Console dimension, aspect-ratio (`<= 2:1`), color-depth, and file-size requirements:
+Real screens of the Android 1.0.6 app (2026-12-28), with captions in San Francisco. All are 24-bit PNG without alpha, except the icon (32-bit).
 
-| Play Console slot | Repo file path | Dimensions & format | Play Console limit |
-|---|---|---|---|
-| **App icon** | `assets/google-play/icon-512x512.png` | `512 × 512` px, 32-bit RGBA PNG (`54 KB`) | `512 × 512`, 32-bit PNG, ≤1 MB |
-| **Feature graphic** | `assets/google-play/feature-graphic-1024x500.png` | `1024 × 500` px, 24-bit RGB PNG, no alpha (`453 KB`) | `1024 × 500`, 24-bit PNG/JPG, ≤15 MB |
-| **Phone screenshot 1** | `assets/google-play/screenshots/01-library.png` | `1080 × 1920` px (`9:16`), 24-bit RGB PNG, no alpha (`805 KB`) | 320–3840 px, max ratio `2:1`, ≤8 MB |
-| **Phone screenshot 2** | `assets/google-play/screenshots/02-player.png` | `1080 × 1920` px (`9:16`), 24-bit RGB PNG, no alpha (`671 KB`) | 320–3840 px, max ratio `2:1`, ≤8 MB |
-| **Phone screenshot 3** | `assets/google-play/screenshots/03-top.png` | `1080 × 1920` px (`9:16`), 24-bit RGB PNG, no alpha (`830 KB`) | 320–3840 px, max ratio `2:1`, ≤8 MB |
-| **Phone screenshot 4** | `assets/google-play/screenshots/04-playlists.png` | `1080 × 1920` px (`9:16`), 24-bit RGB PNG, no alpha (`844 KB`) | 320–3840 px, max ratio `2:1`, ≤8 MB |
-| **Phone screenshot 5** | `assets/google-play/screenshots/05-show.png` | `1080 × 1920` px (`9:16`), 24-bit RGB PNG, no alpha (`837 KB`) | 320–3840 px, max ratio `2:1`, ≤8 MB |
+| Play Console slot | Files | Size |
+|---|---|---|
+| **App icon** | `assets/google-play/icon-512x512.png` | 512 × 512 |
+| **Feature graphic** | `assets/google-play/feature-graphic-1024x500.png` | 1024 × 500 |
+| **Phone screenshots** (8, in this order) | `assets/google-play/screenshots/` | 1440 × 2560 (9:16) |
+| **7-inch and 10-inch tablet screenshots** (the same 5 in both slots) | `assets/google-play/screenshots-tablet/` | 1800 × 3200 (9:16) |
 
-> **Why we do NOT upload `assets/app-store/screenshots/iphone-6.3/` directly:** Those files are `1206 × 2622` (`2.17:1`), which exceeds Google Play's strict `2:1` maximum aspect ratio and gets rejected by Play Console. Always upload from `assets/google-play/screenshots/`.
+| Phone file | Caption |
+|---|---|
+| `01-library.png` | Just your shows. |
+| `02-player.png` | Made for listening. |
+| `03-top.png` | Find your next favorite. |
+| `04-playlists.png` | Playlists that fill themselves. |
+| `05-show.png` | Every show, your way. |
+| `06-sound.png` | Hear every word. |
+| `07-appearance.png` | Make it yours. |
+| `08-text-size.png` | Text at your size. |
+
+- Do not upload the App Store screenshots here: they show another platform, and the tall ones are over Google Play's 2:1 limit.
+- To make them again: capture the release build on an emulator, then render `assets/app-store/source/screenshot.html` with `device=play` or `device=playTablet`, and `play-feature.html` for the feature graphic. Each file's header says how.
 
 ---
 
@@ -220,11 +232,19 @@ All Google Play graphics are pre-rendered in authentic Apple San Francisco (`SF 
 ### Prerequisites
 
 1. Complete **Setup → Payments profile** (Google merchant account, tax forms, bank account) in Google Play Console.
-2. Upload at least one signed `.aab` build containing `com.android.vending.BILLING` (merged automatically by `modules/spruce-play-billing` via `com.android.billingclient:billing-ktx:8.0.0`) to the **Internal testing** track. Play Console unlocks **Monetize with Play → Products → In-app products** only after an AAB with `BILLING` permission has been uploaded.
+2. Upload at least one signed `.aab` build containing `com.android.vending.BILLING` (merged automatically by `modules/spruce-play-billing` via `com.android.billingclient:billing-ktx:8.0.0`) to the **Internal testing** track. Play Console unlocks **Monetize with Play → Products → One-time products** only after an AAB with `BILLING` permission has been uploaded.
 
 ### Create Three One-Time Products (Consumable)
 
-Go to **Monetize with Play → Products → In-app products → Create product** and create all three products, then **Activate** each one:
+Go to **Monetize with Play → Products → One-time products → Create one-time product**. For each product:
+
+1. Enter the product ID, name and description from the table. A product ID can never be changed or used again.
+2. Click **Next**. Add one purchase option: ID `buy`, type **Buy**. Do not add offers, and do not choose Rent.
+3. Set the US price from the table, and let Play Console work out the other countries.
+4. Click **Activate**. The app sees a product only when its purchase option is active.
+
+There is no "consumable" setting: Spruce consumes each pack after it adds the credit.
+
 
 | Product ID | Name | Description | Default price (USD) | Wallet credit |
 |---|---|---|---|---|
@@ -274,7 +294,7 @@ Use this text if Play Console prompts for reviewer instructions (no AI vendor na
 
 ### 8.1 Android App Bundle (`.aab`) & Play App Signing
 
-1. Bump `android.versionCode` in `app.json` for every upload to Google Play (currently `8`, `version` `"1.0.2"`).
+1. Bump `android.versionCode` in `app.json` for every upload to Google Play (currently `13`, `version` `"1.0.6"`).
 2. Enroll in **Play App Signing** when creating the app in Play Console and keep your upload keystore backed up safely offline (never commit keystores or passwords to git).
 3. Regenerate the clean Android project and verify zero TypeScript, lint, or test failures before building:
    ```bash

@@ -8,6 +8,9 @@
   device=iphone → 1320×2868 (6.9-inch); device=iphone63 → 1206×2622 (6.3-inch, required slot);
   device=ipad → 2064×2752 (13-inch); device=duoOuter → 1398×2034 (iPhone Duo outer display);
   device=duoInner → 2007×2853 (iPhone Duo inner display, portrait).
+  Google Play (assets/google-play), with captures of the Android app:
+  device=play → 1440×2560 (phone, 1344×2992 capture); device=playTablet → 1800×3200 (7- and
+  10-inch slots, 1600×2560 capture). Play refuses alpha: finish with magick in.png PNG24:out.png.
 -->
 <html><head><meta charset="utf-8"><style>
 :root { --spruce: #0D2B1D; --moss: #2E5E43; }
@@ -48,6 +51,13 @@ const LAYOUTS = {
   duoInner: { W: 2007, H: 2853, screenW: 1612, bezel: 26, screenRadius: 60, top: 480,
             captionTop: 120, titleSize: 112, titleWidth: 1800, subSize: 50, subWidth: 1500,
             gap: 24, shore: 1180, unit: 505 },
+  // Google Play: a plain Android frame (tighter corners); every caption title fits on one line.
+  play:   { W: 1440, H: 2560, screenW: 926, bezel: 18, screenRadius: 64, top: 410,
+            captionTop: 112, titleSize: 96, titleWidth: 1380, subSize: 44, subWidth: 1240,
+            gap: 24, shore: 1030, unit: 430 },
+  playTablet: { W: 1800, H: 3200, screenW: 1540, bezel: 26, screenRadius: 36, top: 590,
+            captionTop: 190, titleSize: 118, titleWidth: 1740, subSize: 54, subWidth: 1560,
+            gap: 30, shore: 1330, unit: 500 },
 };
 const L = LAYOUTS[q.get('device') || 'iphone'];
 document.body.style.width = L.W + 'px'; document.body.style.height = L.H + 'px';
