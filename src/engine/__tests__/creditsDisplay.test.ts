@@ -7,6 +7,7 @@ import {
   keyReplacementRisk,
   LOW_CREDITS_MICROS,
   paidKeyBackInUse,
+  replacementRiskToConfirm,
   shouldShowCreditsBar,
 } from '../notes/creditsDisplay';
 
@@ -125,5 +126,28 @@ describe('the other-key message goes once that key is in use again (1.0.2 review
     assert.equal(paidKeyBackInUse(KEY_A, KEY_B), false);
     assert.equal(paidKeyBackInUse(null, null), false);
     assert.equal(paidKeyBackInUse(null, KEY_A), false);
+  });
+});
+
+describe('a restore asks again when the risk changed since the listener agreed (build 14: Astra F1)', () => {
+  const KEY_A = `pine_${'a'.repeat(64)}`;
+  const KEY_B = `pine_${'b'.repeat(64)}`;
+  const wallet = { creditKey: KEY_A, balanceMicros: 0, lastSyncedAt: 1 };
+  const topup = [{ creditKey: KEY_A }];
+
+  it('asks for a top-up on the key in use, not for one of another key', () => {
+    assert.equal(replacementRiskToConfirm(wallet, KEY_B, topup, null), 'pending_topup');
+    assert.equal(replacementRiskToConfirm(wallet, KEY_B, [{ creditKey: KEY_B }, {}], null), null);
+  });
+
+  it('asks once per risk', () => {
+    assert.equal(replacementRiskToConfirm(wallet, KEY_B, topup, 'pending_topup'), null);
+    assert.equal(replacementRiskToConfirm({ ...wallet, balanceMicros: 1 }, KEY_B, [], 'pending_topup'), 'balance');
+    assert.equal(replacementRiskToConfirm(wallet, KEY_B, topup, 'unknown_balance'), 'pending_topup');
+  });
+
+  it('never for the same key, or with no key', () => {
+    assert.equal(replacementRiskToConfirm(wallet, KEY_A, topup, null), null);
+    assert.equal(replacementRiskToConfirm({ ...wallet, creditKey: null }, KEY_B, topup, null), null);
   });
 });

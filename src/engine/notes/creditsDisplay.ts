@@ -33,6 +33,21 @@ export function keyReplacementRisk(
 }
 
 /**
+ * The risk a restore must still ask about, or null when it may switch keys. One the listener
+ * already accepted (`accepted`) is not asked again; a different one that appeared since is.
+ */
+export function replacementRiskToConfirm(
+  wallet: { creditKey: string | null; balanceMicros: number; lastSyncedAt: number | null },
+  nextKey: string,
+  pending: readonly { creditKey?: string }[],
+  accepted: KeyReplacementRisk | null
+): KeyReplacementRisk | null {
+  if (!wallet.creditKey || wallet.creditKey === nextKey) return null;
+  const risk = keyReplacementRisk(wallet, pending.some((topup) => topup.creditKey === wallet.creditKey));
+  return risk === accepted ? null : risk;
+}
+
+/**
  * What the credits sheet says when a paid top-up's key is not the key in use: the credits
  * went to the key that was removed from this device, or to a different key than the one it
  * uses now. Restoring that key brings them back either way.
