@@ -10,8 +10,9 @@
  *  - ZERO user accounts, emails, device IDs, IP logs, or server-side listening histories.
  *  - Authentication uses ONLY an anonymous high-entropy bearer credit key (`pine_...`).
  *  - Imported local files are NEVER sent to the server. A private feed's episode sends its
- *    media link, titles, date, length and hashes, never the feed address or saved login. No new
- *    Notes or Archive request while `skipPrivateFeeds` is on (off by default, ADR-031).
+ *    media link, titles, date, length and hashes, never the feed address or saved login. While
+ *    `skipPrivateFeeds` is on (off by default, ADR-031), no new capture or Archive upload is
+ *    sent for a feed Spruce recognizes as private (`classifyFeedPrivacy`).
  *  - Stage-1 search runs 100% on-device (offline & forever after $0 balance).
  *  - Stage-2 LLM search sends ONLY `{ query, nowIso }` to `/search-expand` and ONLY
  *    the top matching candidate excerpts (<=12, <=1200 chars each) to `/search-rerank`.

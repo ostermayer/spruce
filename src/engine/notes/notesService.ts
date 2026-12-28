@@ -36,6 +36,7 @@ import { keptQueueFor } from '../playback/queueSelection';
 import { resolveEpisodeArtwork } from '../utils/artwork';
 import {
   ARCHIVED_COPY_CAPTURE_NOTICE,
+  PRIVATE_FEED_CAPTURE_NOTICE,
   getNotesCaptureBlock,
   hasJobInFlight,
   NotesCaptureBlock,
@@ -1621,10 +1622,7 @@ function notesCaptureBlockError(block: NotesCaptureBlock): NotesApiError {
       'Local or imported media files cannot be sent to the remote transcription server.'
     );
   }
-  return new NotesApiError(
-    'INVALID_INPUT',
-    'Skip Private / Authenticated Feeds is on, so this episode was not sent. To make notes for it, turn that off in Notes & Transcripts settings.'
-  );
+  return new NotesApiError('INVALID_INPUT', PRIVATE_FEED_CAPTURE_NOTICE.message);
 }
 
 function hasFreshAdLookupMiss(key: string): boolean {
