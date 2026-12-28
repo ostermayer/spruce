@@ -1064,6 +1064,27 @@ describe('App Store packs: purchases waiting for a Recovery Key', () => {
     assert.deepEqual(h.service.state.getState().awaitingKeyIds, ['112']);
   });
 
+  it('a waiting purchase delivered again during a replay stays, whatever the older list says (review round 2: K3.1 F3)', async () => {
+    const h = serviceHarness();
+    h.service.start();
+    h.unfinished = [transaction('114')];
+    await h.service.replay();
+    assert.deepEqual(h.service.state.getState().awaitingKeyIds, ['114']);
+    const answer = deferred();
+    h.queryGate = answer.promise;
+    h.unfinished = [];
+    const replayed = h.service.replay();
+    await drain();
+    h.update?.(transaction('114'));
+    await drain();
+    answer.resolve();
+    await replayed;
+    assert.deepEqual(h.service.state.getState().awaitingKeyIds, ['114']);
+    // The next list is newer than that delivery.
+    await h.service.replay();
+    assert.deepEqual(h.service.state.getState().awaitingKeyIds, []);
+  });
+
   it('a finish that never answers frees the chain, is sent again, and credits once (review round 1: Carbon F8)', { timeout: 5_000 }, async () => {
     const h = serviceHarness(KEY_A);
     const late = deferred();

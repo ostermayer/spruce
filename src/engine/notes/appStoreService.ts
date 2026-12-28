@@ -168,6 +168,8 @@ export function createAppStoreService(deps: AppStoreServiceDeps): AppStoreServic
   let noticeSeq = 0;
   let loadSeq = 0;
   let listening = false;
+  /** Purchases reported to wait for a key since the store was last asked for its list. */
+  const waitingSinceQuery = new Set<string>();
   /** Deliveries not reported yet: with no key, each may turn out to wait for one. */
   let creditsUnderway = 0;
   let replaying: Promise<StoreAnswer> | null = null;
@@ -192,7 +194,10 @@ export function createAppStoreService(deps: AppStoreServiceDeps): AppStoreServic
     // stays unfinished, and a later delivery (a retried finish, offline, the key removed, a
     // restart) reports it again: it waits for nothing, and is never counted or announced twice.
     const reported = reportedFinishes.has(transactionId);
-    if (outcome.result === 'needs_key' && !reported) waiting.push(transactionId);
+    if (outcome.result === 'needs_key' && !reported) {
+      waiting.push(transactionId);
+      waitingSinceQuery.add(transactionId);
+    }
     state.setState({ awaitingKeyIds: waiting });
     if (reported) return;
     if (outcome.action === 'finish') {
@@ -224,15 +229,16 @@ export function createAppStoreService(deps: AppStoreServiceDeps): AppStoreServic
   };
 
   const replayOnce = async () => {
-    const waitingBefore = new Set(state.getState().awaitingKeyIds);
+    waitingSinceQuery.clear();
     const unfinished = await withTimeLimit(deps.storeKit.unfinishedTransactions(), storeTimeoutMs);
     for (const transaction of unfinished) await credit(transaction);
     // A purchase finished elsewhere (another device) no longer waits for a key here. One that
-    // `Transaction.updates` delivered during this replay is newer than the list, so it stays.
+    // `Transaction.updates` delivered during this replay is newer than the list, so it stays, also
+    // when it was waiting before.
     const stillUnfinished = new Set(unfinished.map((t) => t.transactionId));
     state.setState((s) => ({
       awaitingKeyIds: s.awaitingKeyIds.filter(
-        (id) => stillUnfinished.has(id) || !waitingBefore.has(id)
+        (id) => stillUnfinished.has(id) || waitingSinceQuery.has(id)
       ),
     }));
   };
