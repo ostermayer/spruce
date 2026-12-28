@@ -2,7 +2,7 @@
 
 ## Current state
 
-- **Versions.** The last release is 1.0.4 (2026-12-16). `app.json` on `main` still says 1.0.4 (iOS build `2`, Android `versionCode` `12`). The next release is 1.0.6. There is no 1.0.5 release: finished work that was planned for 1.0.5 ships in 1.0.6. `release/1.0.6` sets version 1.0.6 with iOS build `13` and Android `versionCode` `13`. From 1.0.6 on, the iOS build number equals the Android `versionCode`. Bundle id and package `com.spruceapp.player`.
+- **Versions.** The last release is 1.0.4 (2026-12-16). `app.json` on `main` still says 1.0.4 (iOS build `2`, Android `versionCode` `12`). The next release is 1.0.6. There is no 1.0.5 release: finished work that was planned for 1.0.5 ships in 1.0.6. `release/1.0.6` sets version 1.0.6 with iOS build `14` and Android `versionCode` `14` (build 13 was the first test build). From 1.0.6 on, the iOS build number equals the Android `versionCode`. Bundle id and package `com.spruceapp.player`.
 - **Where 1.0.4 is.** The GitHub release `v1.0.4` carries the Android APK, build 11. It replaced build 10, which closed at launch. Build 2 for iOS and `versionCode` 12 for Android were prepared on 2026-12-17. The Zapstore release record for 1.0.4 still names build 10 (checked on its relay, 2026-12-22). The repo does not show which iOS version after 1.0.0 (build 4) is live on the App Store (unverified).
 - **Platforms.** iOS, the Android APK and Zapstore ship the same version and features together (ADR-036).
 - **SDK.** Expo SDK 58, React Native 0.88, React 19.3, TypeScript 6.0 (`package.json`).
@@ -80,7 +80,7 @@ The standing device checks are under "Open platform threads".
 ## Google Play: credits by Lightning too (Dan, 2026-12-28)
 
 - [ ] Google Play installs offer Lightning below the Google Play packs, as on iPhone: 1.0.6 build 14 (ADR-037).
-- [ ] A store purchase and a Lightning payment credited to one key within seconds can show the older balance until the next refresh (`applyTopupResult`); the server's balance stays right. Fix: refresh after a settlement that overlaps another credit. (Build 14 review: Neon F2.)
+- [ ] A Google Play install with no Recovery Key cannot pay with Lightning while Google Play is installed but never answers (no Google account, an unsupported country). Restoring a key works. To decide: a "Make a New Key Anyway" button with a warning. (Build 14 review: Astra F2.)
 - [ ] Open: whether to join Google's alternative billing programs, which ask for enrollment, a choice screen and a report of each such purchase.
 
 ## Next (proposed order)

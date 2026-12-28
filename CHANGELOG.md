@@ -14,8 +14,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **A waiting store purchase keeps its credits for your own Recovery Key**: with a store purchase waiting for a key, starting a Lightning payment no longer makes a new key that takes it.
-- **Add Credits now says how private feeds work**: the screen said private feeds are skipped. In fact Notes and Archive work with them, unless you turn on Skip Private / Authenticated Feeds. The screen now says what is sent: the episode's audio or video link, which can include your personal access code, but not your saved password. It also says that the half price for episodes other listeners already have is for public episodes.
+- **A waiting store purchase keeps its credits for your own Recovery Key**: with a store purchase waiting for a key, starting a Lightning payment no longer makes a new key that takes it. That also holds when the store does not answer: Spruce says so, and asks you to try again or restore your key.
+- **Changing your Recovery Key during a Lightning payment**: a restore now waits until the payment is saved, and warns you before it replaces a key that may receive credits.
+- **The right balance after two payments at once**: a store purchase and a Lightning payment that finish together no longer show the older balance.
+- **Unfinished Lightning payments**: reopening Add Credits no longer puts an old invoice over the one you just asked for. It keeps the invoice's amount for Try Again, shows a second open invoice after the first is paid, and says when a payment is already being confirmed.
+- **Credits & Spending** shows a Lightning payment as soon as its credits arrive.
+- **Lightning amounts** say which one is selected with VoiceOver and TalkBack, and stay inside their buttons at large Text Size.
+- **Add Credits now says how private feeds work**: the screen said private feeds are skipped. In fact Notes and Archive work with them, unless you turn on Skip Private / Authenticated Feeds, which leaves out the feeds Spruce recognizes as private. The screen now says what is sent: the episode's audio or video link, which can include your personal access code, but not your saved password. The message for a private episode that was not sent no longer promises notes for files that need a password. The screen also says that the half price for episodes other listeners already have is for public episodes.
 
 ## [1.0.6] - 2026-12-26
 
