@@ -67,6 +67,21 @@ The standing device checks are under "Open platform threads".
 8. [ ] **Google Play (unverified).** The console checklist still shows the closed test as open, and nothing in the repo shows an upload. The signed 1.0.1 `.aab` is out of date; any upload needs a new build. This does not hold back 1.0.6.
 9. [ ] Clean up after the release: the `release/1.0.6` worktree and old build artifacts (the older worktrees went on 2026-12-26), and the unmerged `feat/dai-alignment` branch that ADR-049 replaced. Keep `feat/battery` (it holds the battery plan) and `fix/shownotes-glued-times` (see "Deferred findings") until that work is done.
 
+## Planned for 1.0.8: Spruce in 20 languages (Dan, 2026-12-28)
+
+- [ ] **A language setting:** Settings gets a Language row. It follows the phone's language until the listener picks one, and changes the app without a reinstall.
+- [ ] **Every app in the top 20 languages:** iPhone, iPad, CarPlay and Android, all in the same release. Agree on the 20 languages with Dan first.
+- [ ] Move all interface text into translation files, with English as the fallback. A test finds text left in the code and keys missing in a language.
+- [ ] Plurals, dates, numbers and sizes by language. Right-to-left layout if Arabic, Urdu or another such language is among the 20.
+- [ ] Check long translations with large Text Size on small phones, and with VoiceOver and TalkBack.
+- [ ] Texts the server sends (errors, notices), notifications, permission prompts, store pages and screenshots.
+- To decide: whether Notes come in the listener's language or the show's (a model cost), and who checks the translations.
+
+## Google Play: credits by Lightning too (Dan, 2026-12-28)
+
+- [ ] Offer Lightning next to Google Play in the Play version, as on iPhone. ADR-037 stands until this is built. Google allows another payment method only inside its billing programs: enrollment in Play Console, its choice screen, and a report of each such purchase within 24 hours. Users in other countries keep Google Play only.
+- [ ] A Play bundle on a device where Play did not install it shows Lightning outside those rules (deferred finding on Google Play gating). Fix it in the same work.
+
 ## Next (proposed order)
 
 This order is a proposal for the owner. Nothing here is approved for a version yet.
