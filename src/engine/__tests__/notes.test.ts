@@ -8211,6 +8211,51 @@ describe('1.0.2 review round 2: credits reach only the key in use, and a removed
     return store;
   }
 
+  /** A relaunch with a saved invoice of key A, before startup has read the wallet. */
+  async function relaunchBeforeStartup(h: Harness) {
+    await launchWithPendingTopup(h);
+    const next = { ...h, ...h.relaunch() };
+    return { next, store: next.notesService.usePineNotesStore };
+  }
+
+  it('a reconcile asked for before startup read the key credits and logs the paid invoice (build 14: Carbon F1)', { timeout: 5_000 }, () =>
+    withServer(async (h) => {
+      const { next, store } = await relaunchBeforeStartup(h);
+      globalThis.fetch = paidServer(7_000_000);
+      assert.equal(store.getState().initialized, false);
+      // The sheet and a foreground event both ask; startup's own reconcile runs inside.
+      const found = await Promise.all([
+        store.getState().reconcilePendingTopups(),
+        store.getState().reconcilePendingTopups(),
+      ]);
+      assert.deepEqual(found.map((f) => f.settledCount), [1, 1]);
+      await flushAll();
+      assert.equal(store.getState().wallet.balanceMicros, 7_000_000);
+      assert.deepEqual((await next.notesStorage.NotesStorage.loadTopups()).map((t) => t.id), [`ln:${INVOICE}`]);
+      assert.deepEqual(await pendingIds(next), []);
+    }));
+
+  it('a failed startup drops no record, and the next one credits it (build 14: Carbon F1)', { timeout: 5_000 }, () =>
+    withServer(async (h) => {
+      const { next, store } = await relaunchBeforeStartup(h);
+      globalThis.fetch = paidServer(7_000_000);
+      const storage = next.notesStorage.NotesStorage as unknown as { loadWalletState: () => Promise<NotesWalletState> };
+      const load = storage.loadWalletState;
+      storage.loadWalletState = () => Promise.reject(new Error('disk busy'));
+      assert.deepEqual(await store.getState().reconcilePendingTopups(), { settledCount: 0, processingIds: [] });
+      assert.equal(store.getState().initialized, false);
+      assert.deepEqual(await pendingIds(next), [INVOICE]);
+      storage.loadWalletState = load;
+      assert.equal((await store.getState().reconcilePendingTopups()).settledCount, 1);
+    }));
+
+  it('a restore asked for before startup read the key still asks first (build 14: Astra F1, Carbon F1)', () =>
+    withServer(async (h) => {
+      const { store } = await relaunchBeforeStartup(h);
+      await assert.rejects(store.getState().restoreCreditKey(KEY_B, null), { name: 'KeyReplacementError', risk: 'balance' });
+      assert.equal(store.getState().wallet.creditKey, KEY_A);
+    }));
+
   it('a restore during a Lightning quote waits for the saved invoice, then asks first (build 14: Astra F1)', () =>
     withServer(async (h) => {
       const store = await launchWithKey(h, 0);

@@ -1994,6 +1994,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
 
   /** Throws `KeyReplacementError` when putting `nextKey` in use needs an answer from the listener. */
   const checkKeyReplacement = async (nextKey: string, accepted: KeyReplacementRisk | null): Promise<void> => {
+    if (!get().initialized) await get().initializeNotes();
     const pending = await NotesStorage.loadPendingTopups().catch(() => []);
     const { wallet } = get();
     const risk = replacementRiskToConfirm(wallet, nextKey, pending, accepted);
@@ -2342,6 +2343,10 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     },
 
     async reconcilePendingTopups() {
+      // Before startup has read the wallet, every invoice looks like a removed key's, and its record
+      // would go. Startup's own call comes once `initialized` is set, so it never waits on itself.
+      if (!get().initialized) await get().initializeNotes();
+      if (!get().initialized) return NO_TOPUPS;
       if (reconcileTopupsRun) return reconcileTopupsRun;
       if (NotesStorage.hasPendingTopupsHint() === false) return NO_TOPUPS;
       const run = reconcileAllPendingTopups().catch(() => NO_TOPUPS);

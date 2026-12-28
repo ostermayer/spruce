@@ -1380,7 +1380,9 @@ function NotesCreditsModalBody({
                     ? 'Top-Ups Are Almost Ready'
                     : phase === 'other_wallet'
                       ? 'Payment Received on Another Key'
-                      : "Couldn't Load Top-Up"}
+                      : phase === 'purchase_waiting'
+                        ? storeLabels.awaitingKeyTitle
+                        : "Couldn't Load Top-Up"}
               </Text>
               <Text style={[styles.panelSubtext, { color: theme.colors.textSecondary }]}>
                 {phase === 'invoice_expired'

@@ -161,6 +161,7 @@ export interface StoreLabels {
   readonly privacyText: string;
   readonly keyChangeWaitText: string;
   readonly inProgressAlertTitle: string;
+  readonly awaitingKeyTitle: string;
   readonly awaitingKeyText: string;
   readonly newKeyAction: string;
 }
@@ -174,6 +175,7 @@ const APP_STORE_LABELS: StoreLabels = Object.freeze({
   privacyText: APP_STORE_PRIVACY_TEXT,
   keyChangeWaitText: APP_STORE_KEY_CHANGE_WAIT_TEXT,
   inProgressAlertTitle: 'App Store Purchase in Progress',
+  awaitingKeyTitle: 'An App Store Purchase Comes First',
   awaitingKeyText: APP_STORE_AWAITING_KEY_TEXT,
   newKeyAction: APP_STORE_NEW_KEY_ACTION,
 });
@@ -187,6 +189,7 @@ const GOOGLE_PLAY_LABELS: StoreLabels = Object.freeze({
   privacyText: 'Google Play purchases are private. Spruce never sees your name or card.',
   keyChangeWaitText: 'Wait until your Google Play purchase finishes, then try again.',
   inProgressAlertTitle: 'Google Play Purchase in Progress',
+  awaitingKeyTitle: 'A Google Play Purchase Comes First',
   awaitingKeyText:
     'A Google Play purchase is waiting for its credits. Restore your Recovery Key to add them to it, or add them to a new key.',
   newKeyAction: APP_STORE_NEW_KEY_ACTION,
