@@ -18,6 +18,7 @@ import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { DARK_THEME, PINE_MONO_FONT, PINE_TYPOGRAPHY, PineTheme } from '../theme/theme';
+import { useChromeAppFactor } from '../theme/textSizeContext';
 import { PineLogo } from './PineLogo';
 import { horizontalSafePadding } from './layoutMath';
 import { nextSheetPresentation, SHEET_AT_REST, sheetArrived } from './sheetPresentation';
@@ -209,6 +210,7 @@ function NotesCreditsModalBody({
 }) {
   const insets = useSafeAreaInsets();
   const storeLabels = storeLabelsFor(appStoreCredits.provider);
+  const chipFactor = useChromeAppFactor('menus');
 
   const wallet = usePineNotesStore((s) => s.wallet);
   const isRefreshingBalance = usePineNotesStore((s) => s.isRefreshingBalance);
@@ -1100,9 +1102,12 @@ function NotesCreditsModalBody({
                 half as much.
               </Text>
 
-              <View style={styles.packGrid}>
+              <View style={[styles.packGrid, chipFactor > 1 ? styles.packGridRaised : null]}>
                 {packs.map((amt) => {
                   const active = !customUsdText.trim() && selectedUsd === amt;
+                  const rate =
+                    wallet.pricing.estPerHourAudioUsd || DEFAULT_NOTES_PRICING.estPerHourAudioUsd;
+                  const hours = Math.max(1, Math.floor(amt / rate));
                   return (
                     <TouchableOpacity
                       key={amt}
@@ -1112,8 +1117,12 @@ function NotesCreditsModalBody({
                         setCustomUsdText('');
                         hapticSelection();
                       }}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: active }}
+                      accessibilityLabel={`${formatUsd(amt)} in credits, about ${hours} ${hours === 1 ? 'hour' : 'hours'} of notes`}
                       style={[
                         styles.packChip,
+                        chipFactor > 1 ? { flexBasis: PACK_CHIP_MIN_WIDTH * chipFactor } : null,
                         {
                           backgroundColor: active
                             ? theme.colors.accentSubtle
@@ -1123,6 +1132,7 @@ function NotesCreditsModalBody({
                       ]}
                     >
                       <Text
+                        chrome
                         style={[
                           styles.packChipAmount,
                           { color: active ? theme.colors.accent : theme.colors.text },
@@ -1131,16 +1141,10 @@ function NotesCreditsModalBody({
                         ${amt}
                       </Text>
                       <Text
+                        chrome
                         style={[styles.packChipHint, { color: theme.colors.textSecondary }]}
                       >
-                        ~{Math.max(
-                          1,
-                          Math.floor(
-                            amt /
-                              (wallet.pricing.estPerHourAudioUsd ||
-                                DEFAULT_NOTES_PRICING.estPerHourAudioUsd)
-                          )
-                        )}h
+                        ~{hours}h
                       </Text>
                     </TouchableOpacity>
                   );
@@ -1517,8 +1521,9 @@ function NotesCreditsModalBody({
                 <Text style={[styles.promiseBody, { color: theme.colors.textSecondary }]}>
                   For Notes and Archive, Spruce sends the episode&apos;s audio or video link, which can
                   include your personal access code, but not your saved password. Files that need
-                  that password can&apos;t be processed. To leave private feeds out, turn on Skip
-                  Private / Authenticated Feeds in Notes &amp; Transcripts settings.
+                  that password can&apos;t be processed. To leave out the feeds Spruce recognizes as
+                  private, turn on Skip Private / Authenticated Feeds in Notes &amp; Transcripts
+                  settings.
                 </Text>
               </View>
             </View>
@@ -1925,6 +1930,9 @@ function AppStorePackCard({
   );
 }
 
+/** A Lightning amount chip's narrowest width at 100%, enough for "$100"; grows with its text. */
+const PACK_CHIP_MIN_WIDTH = 52;
+
 /** A store card's product name, price and credit never get narrower than this. */
 const STORE_CARD_TEXT_MIN_WIDTH = 140;
 
@@ -2062,6 +2070,8 @@ const styles = StyleSheet.create({
     gap: 8,
     marginTop: 14,
   },
+  // Only while Text Size raises the chips: a chip that no longer fits moves to the next row.
+  packGridRaised: { flexWrap: 'wrap' },
   packChip: {
     flex: 1,
     borderRadius: 10,
