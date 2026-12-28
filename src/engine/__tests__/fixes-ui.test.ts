@@ -2156,6 +2156,16 @@ describe('MiniPlayerBar redesign, TabsLayout WeakMap cache, and RichNotesEditor 
     assert.match(card, /styles\.storeCardCredit[^>]*>\{creditLabel\}</);
   });
 
+  it('names the selected Lightning amount and keeps its labels chrome (build 14: Astra F11, F12)', () => {
+    const paywall = fs.readFileSync(path.join(repoRoot, 'src/components/NotesPaywallModal.tsx'), 'utf8');
+    const start = paywall.indexOf('{packs.map((amt) =>');
+    const chips = paywall.slice(start, paywall.indexOf('styles.customRow', start));
+    assert.match(chips, /accessibilityState=\{\{ selected: active \}\}/);
+    assert.match(chips, /accessibilityLabel=/);
+    assert.equal(chips.match(/<Text\s+chrome/g)?.length, 2);
+    assert.match(chips, /chipFactor > 1 \?/, 'the layout changes only while Text Size raises the chips');
+  });
+
   it('uses DEFAULT_NOTES_PRICING instead of stale hardcoded 0.028 fallback in NotesPaywallModal', () => {
     const paywall = fs.readFileSync(
       path.join(repoRoot, 'src/components/NotesPaywallModal.tsx'),

@@ -89,7 +89,7 @@ Send `publishedAtMs` and `durationMs` when available. Only public episodes can i
 Credits are micro-dollars ($1.00 = 1,000,000 micros) in an anonymous wallet, identified only by its bearer key `pine_<64hex>`.
 
 - Lightning invoices (`/topup/invoice`) support $1 to $100. Poll `/topup/status` to check settlement.
-- iOS supports StoreKit 2 and Lightning. Android supports Play Billing on Google Play installs and Lightning on other installs. Both stores sell the same three credit amounts (ADR-029, ADR-037, ADR-045).
+- iOS supports StoreKit 2 and Lightning. Android supports Lightning on every install, and Play Billing too on Google Play installs. Both stores sell the same three credit amounts (ADR-029, ADR-037, ADR-045).
 - Replaying a purchase does not add credit twice. Finish or consume a credited purchase and final rejections. Keep pending claims, unknown products and temporary errors available for retry. See [store packs](notes.md#store-packs).
 - A refund can remove the credit from the original wallet down to zero. A reversed App Store refund returns the amount removed (ADR-033).
 

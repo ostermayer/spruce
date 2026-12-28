@@ -2,7 +2,7 @@
 
 ## Current state
 
-- **Versions.** The last release is 1.0.4 (2026-12-16). `app.json` on `main` still says 1.0.4 (iOS build `2`, Android `versionCode` `12`). The next release is 1.0.6. There is no 1.0.5 release: finished work that was planned for 1.0.5 ships in 1.0.6. `release/1.0.6` sets version 1.0.6 with iOS build `13` and Android `versionCode` `13`. From 1.0.6 on, the iOS build number equals the Android `versionCode`. Bundle id and package `com.spruceapp.player`.
+- **Versions.** The last release is 1.0.4 (2026-12-16). `app.json` on `main` still says 1.0.4 (iOS build `2`, Android `versionCode` `12`). The next release is 1.0.6. There is no 1.0.5 release: finished work that was planned for 1.0.5 ships in 1.0.6. `release/1.0.6` sets version 1.0.6 with iOS build `14` and Android `versionCode` `14` (build 13 was the first test build). From 1.0.6 on, the iOS build number equals the Android `versionCode`. Bundle id and package `com.spruceapp.player`.
 - **Where 1.0.4 is.** The GitHub release `v1.0.4` carries the Android APK, build 11. It replaced build 10, which closed at launch. Build 2 for iOS and `versionCode` 12 for Android were prepared on 2026-12-17. The Zapstore release record for 1.0.4 still names build 10 (checked on its relay, 2026-12-22). The repo does not show which iOS version after 1.0.0 (build 4) is live on the App Store (unverified).
 - **Platforms.** iOS, the Android APK and Zapstore ship the same version and features together (ADR-036).
 - **SDK.** Expo SDK 58, React Native 0.88, React 19.3, TypeScript 6.0 (`package.json`).
@@ -12,7 +12,7 @@
 
 ## Release 1.0.6
 
-One release on iOS, the Android APK (GitHub) and Zapstore, on the same day. `release/1.0.6` holds the version, the build numbers, the changelog and the store texts on top of `main` at 2ba441b. It is not merged. Build 13 goes to TestFlight for the device checks first. The changelog lists every user-facing change.
+One release on iOS, the Android APK (GitHub) and Zapstore, on the same day. `release/1.0.6` holds the version, the build numbers, the changelog and the store texts on top of `main` at 2ba441b. It is not merged. Build 13 went to TestFlight first, for the device checks. Build 14 adds Lightning on Google Play installs. The changelog lists every user-facing change.
 
 ### Merged on `main`
 
@@ -79,8 +79,10 @@ The standing device checks are under "Open platform threads".
 
 ## Google Play: credits by Lightning too (Dan, 2026-12-28)
 
-- [ ] Offer Lightning next to Google Play in the Play version, as on iPhone. ADR-037 stands until this is built. Google allows another payment method only inside its billing programs: enrollment in Play Console, its choice screen, and a report of each such purchase within 24 hours. Users in other countries keep Google Play only.
-- [ ] A Play bundle on a device where Play did not install it shows Lightning outside those rules (deferred finding on Google Play gating). Fix it in the same work.
+- [ ] Google Play installs offer Lightning below the Google Play packs, as on iPhone: 1.0.6 build 14 (ADR-037).
+- [ ] A store purchase delivered while a new key's own creation request runs is credited to that new key, because the credit waits on the chain behind it. Fix idea: check for deliveries again before the new key is saved, and drop it unused when one came. (Top-up review round 2: DeepSeek F2.)
+- [ ] A secure store read that never answers holds the wallet queue and the credit chain until a restart, because the read has no time limit. Fix idea: a time limit that throws `WalletUnreadError`, and drops a late answer. (Top-up review round 2: K3.1 F4.)
+- [ ] Open: whether to join Google's alternative billing programs, which ask for enrollment, a choice screen and a report of each such purchase.
 
 ## Next (proposed order)
 
@@ -185,7 +187,7 @@ Details are in [CHANGELOG.md](../CHANGELOG.md) and [decisions.md](decisions.md).
 
 - **CarPlay entitlement.** `plugins/withCarPlay.js` adds `com.apple.developer.carplay-audio` only when `enableEntitlement` is true or `SPRUCE_ENABLE_CARPLAY_ENTITLEMENT=1`. `app.json` sets it to `false` until Apple approves the request. See NAT-26 below.
 - **iOS App Store.** 1.0.0 (build 4) is live ([app-store-submission.md](app-store-submission.md), section 9). iOS runs Bare Kit on V8, because Apple refused build 1 for private JavaScriptCore symbols (ADR-028). iOS sells credits through StoreKit 2 consumables as well as Lightning (ADR-029). France waits for its encryption declaration (ADR-030).
-- **Play Billing.** Built in 1.0.2: installs from Google Play buy credits through Google Play Billing, and other Android installs use Lightning (ADR-037). The Play Console steps in [google-play-submission.md](google-play-submission.md) are still open.
+- **Play Billing.** Built in 1.0.2: installs from Google Play buy credits through Google Play Billing, or by Lightning from 1.0.6 build 14, and other Android installs use Lightning (ADR-037). The Play Console steps in [google-play-submission.md](google-play-submission.md) are still open.
 - **Device checks** (no automated test can cover them):
   - iOS tap under AddressSanitizer and ThreadSanitizer while pausing and switching episodes quickly.
   - Voice Boost AGC level stays steady across pauses (the tap now stays installed).
@@ -239,9 +241,10 @@ Details are in [CHANGELOG.md](../CHANGELOG.md) and [decisions.md](decisions.md).
 | Client | Archive alerts (v3 round 2, Astra F4, Carbon F6, DeepSeek F2). A cold check can announce an episode downloaded back before its feed moved from HTTP to HTTPS. Match restored copies across feed address changes. |
 | Client | Archive alerts (v3 round 2, Astra F3, Carbon F6). A restored copy in Imported Media can be announced again when the original show relists it. Check imported archive keys too. |
 | Client | Archive alerts (v3 round 2, GLM F4). A legacy audio-only archive key can hide a genuinely new episode when a publisher reuses one query-free media URL. Distinguish publisher GUIDs in that case. |
+| Client | Private feeds in Notes and Archive (text review, 2026-12-28, Astra F2, F3, F8-F10): AI-Enhanced Search still sends excerpts of private notes made before Skip Private Feeds went on; the first-capture price uses a transcript link that a private capture never sends, so it can quote too little; backfill quotes and bulk Archive count episodes the switch then refuses; a subscriber feed with a plain address is not recognized as private. |
 | Client | Private feeds (cold refresh review, Astra F1). Review cross-host redirects for every feed refresh. Keep credentials and subscriber-specific conditional headers on the original HTTPS origin. |
 | Client | Wi-Fi Only (cold refresh review, Astra F2). Feed refresh checks connectivity before dispatch. Bind requests and redirects to an eligible network or cancel on handoff so a switch to cellular cannot carry the transfer. |
-| Client | Google Play gating is decided at run time from the installer (ADR-037). A build installed without the Play installer (a pre-launch test device, `adb`, `bundletool`) shows Lightning top-ups and hides Google Play Billing, and `isInstalledFromPlayStore()` returns `false` if `reactContext` is not ready when `notesService.ts` loads. Fix: a build-time distribution flag for the Play `.aab`, and no memoized `false` before the context exists. (1.0.2 audit F2.) |
+| Client | Google Play gating is decided at run time from the installer (ADR-037). A build installed without the Play installer (a pre-launch test device, `adb`, `bundletool`) hides Google Play Billing and shows only Lightning, and `isInstalledFromPlayStore()` returns `false` if `reactContext` is not ready when `notesService.ts` loads. Fix: a build-time distribution flag for the Play `.aab`, and no memoized `false` before the context exists. (1.0.2 audit F2.) |
 | Client | `normalizeCreditTopupMethod` (`spending.ts`) maps an unknown stored method to `'lightning'`, so Credits & Spending can label a top-up "Lightning" on iOS or a Google Play install. Fix: a neutral label for unknown methods. (1.0.2 audit F7.) |
 | Client | A stale gPodder removal unsubscribes a show the listener subscribed to again later, and writes a fresh Pear tombstone. The removal path predates ADR-040. |
 | Backend | Check the app’s behavior when billing, Archive or public feed verification is temporarily unavailable. |

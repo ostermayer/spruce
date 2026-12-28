@@ -54,32 +54,37 @@ async function moveTo(from: string, to: string): Promise<void> {
   await source.move(target);
 }
 
-async function readText(name: string): Promise<string | null> {
+/** What a file, or a copy, holds (null: none); not `readable` when it is there but a read failed. */
+export type CopyRead<T> = { readable: true; value: T | null } | { readable: false };
+
+async function readText(name: string): Promise<CopyRead<string>> {
   try {
     const file = documentsFile(name);
-    return file?.exists ? await file.text() : null;
+    return { readable: true, value: file?.exists ? await file.text() : null };
   } catch {
-    return null;
+    return { readable: false };
   }
 }
 
 /** What a whole copy holds, or null for a file that is not one. */
 type Parse<T> = (text: string) => T | null;
 
-async function readWhole<T>(name: string, parse: Parse<T>): Promise<T | null> {
+async function readWhole<T>(name: string, parse: Parse<T>): Promise<CopyRead<T>> {
   const text = await readText(name);
-  return text === null ? null : parse(text);
+  return text.readable && text.value !== null ? { readable: true, value: parse(text.value) } : (text as CopyRead<T>);
 }
 
 /**
  * The last whole copy: the main file, else the one set aside, which then goes back in place
- * (best effort) over a main file that is only part of a copy.
+ * (best effort) over a main file that is only part of a copy. A main file that could not be read
+ * may be the last whole copy, so it is never replaced by the one aside. A file that was read but
+ * is not whole holds nothing: with no whole one beside it there is no copy, for good.
  */
-async function readAside<T>(name: string, parse: Parse<T>): Promise<T | null> {
+async function readAside<T>(name: string, parse: Parse<T>): Promise<CopyRead<T>> {
   const main = await readWhole(name, parse);
-  if (main !== null) return main;
+  if (!main.readable || main.value !== null) return main;
   const aside = await readWhole(name + ASIDE_SUFFIX, parse);
-  if (aside === null) return null;
+  if (!aside.readable || aside.value === null) return aside;
   deleteQuietly(name);
   await moveTo(name + ASIDE_SUFFIX, name).catch(() => {});
   return aside;
@@ -118,7 +123,8 @@ async function replaceAside<T>(name: string, text: string, parse: Parse<T>): Pro
  */
 async function dropLeftover<T>(name: string, parse: Parse<T>): Promise<void> {
   if (!exists(name) || !exists(name + ASIDE_SUFFIX)) return;
-  const mainIsWhole = (await readWhole(name, parse)) !== null;
+  const main = await readWhole(name, parse);
+  const mainIsWhole = main.readable && main.value !== null;
   deleteQuietly(mainIsWhole ? name + ASIDE_SUFFIX : name);
 }
 
@@ -141,7 +147,8 @@ async function takeOutNewCopy(name: string): Promise<void> {
   deleteQuietly(name);
   if (!exists(name)) return;
   try {
-    await documentsFile(name)?.write((await readText(name + ASIDE_SUFFIX)) ?? '');
+    const old = await readText(name + ASIDE_SUFFIX);
+    await documentsFile(name)?.write((old.readable && old.value) || '');
   } catch {
     // Nothing more to try: the caller is told the replace failed.
   }
@@ -151,9 +158,15 @@ function keyOfText(text: string): string | null {
   return normalizeCreditKey(safeJsonParse<{ creditKey?: string }>(text, {}).creditKey ?? text);
 }
 
-/** The key the Documents copy holds, or null when there is none. */
-export function readKeyCopy(): Promise<string | null> {
+/** The Documents copy: its key, none, or not readable now. */
+export function readKeyCopyState(): Promise<CopyRead<string>> {
   return readAside(KEY_COPY_NAME, keyOfText);
+}
+
+/** The key the Documents copy holds, or null when there is none or it can't be read. */
+export async function readKeyCopy(): Promise<string | null> {
+  const copy = await readKeyCopyState();
+  return copy.readable ? copy.value : null;
 }
 
 /** Replaces the Documents copy with `key`; throws, with the old copy back, when it could not. */
@@ -189,7 +202,8 @@ function conflictKeysOfText(text: string): string[] | null {
 /** The keys the conflict file keeps, newest first; null when it is there but can't be read. */
 async function conflictKeys(): Promise<string[] | null> {
   const keys = await readAside(CONFLICT_COPY_NAME, conflictKeysOfText);
-  if (keys !== null) return keys;
+  if (!keys.readable) return null;
+  if (keys.value !== null) return keys.value;
   return exists(CONFLICT_COPY_NAME) || exists(CONFLICT_COPY_NAME + ASIDE_SUFFIX) ? null : [];
 }
 

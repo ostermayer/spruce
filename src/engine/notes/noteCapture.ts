@@ -30,6 +30,13 @@ export const ARCHIVED_COPY_CAPTURE_NOTICE = {
   message: "Notes need the episode from its feed, so they can't be made from your Archive copy.",
 };
 
+/** What a Generate tap says for an episode the Skip Private switch leaves out. */
+export const PRIVATE_FEED_CAPTURE_NOTICE = {
+  title: 'Private Episode',
+  message:
+    "Skip Private / Authenticated Feeds is on, so this episode was not sent. To send private episodes, turn that off in Notes & Transcripts settings. Notes still can't be made for files that need a saved password.",
+};
+
 /**
  * An Archive copy: an episode downloaded back that its feed no longer lists, or a
  * session-only stream whose short-lived private link must never be sent.

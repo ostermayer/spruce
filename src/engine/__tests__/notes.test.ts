@@ -119,14 +119,17 @@ import {
   resolveTopupBounds,
   searchExpandApi,
 } from '../notes/notesModel';
-import { keyReplacementRisk } from '../notes/creditsDisplay';
+import { keyReplacementRisk, ReplacementRisk } from '../notes/creditsDisplay';
 import { HybridSearchScheduler, SchedulerClock } from '../notes/hybridSearchScheduler';
-import { formatTopupLimitUsd, parseCustomTopupUsd } from '../notes/topupAmount';
+import { amountSelection, formatTopupLimitUsd, parseCustomTopupUsd } from '../notes/topupAmount';
+import type { createAppStoreService } from '../notes/appStoreService';
 import {
   mergePendingTopup,
   PENDING_TOPUP_EXPIRY_GRACE_MS,
   PENDING_TOPUP_SOFT_CAP,
   pendingTopupToResume,
+  recoverPendingTopup,
+  TopupReconcile,
 } from '../notes/pendingTopups';
 import {
   countNotesByStatus,
@@ -3963,6 +3966,8 @@ describe('/archive/store sends feed and guid by the rule /queue uses', () => {
 
 interface NotesRuntimeHarness {
   tmpRoot: string;
+  /** The store billing module of this device; a test may replace its functions. */
+  storeKitStub: { unfinishedTransactions: () => Promise<unknown[]> };
   /** A module of the app as the notes service sees it (the same instance), by path from the repo root. */
   loadModule: (relPath: string) => Record<string, unknown>;
   /** Writes a raw `notes_kv` row, as an earlier build stored it. */
@@ -3991,6 +3996,8 @@ interface NotesRuntimeHarness {
   routerPushes: string[];
   bumpPlayIntent: () => void;
   setBeforeMoveHook: (fn: ((srcPath: string, destPath: string) => void) | null) => void;
+  /** Runs before every whole-file read; throw from it to fail the read. */
+  setBeforeReadHook: (fn: ((filePath: string) => void) | null) => void;
   /** Runs before every file write; throw from it to fail the write. */
   setBeforeWriteHook: (fn: ((filePath: string) => void) | null) => void;
   /** Runs before every file delete; throw from it to fail the delete. */
@@ -4020,6 +4027,8 @@ interface NotesRuntimeHarness {
     /** Calls to the native module's cancel and release; `hashFails`: the next hashes fail. */
     audioAlignCancels?: number;
     hashFails?: boolean;
+    /** The app runs on Android, installed from Google Play (read when the app starts). */
+    googlePlayInstall?: boolean;
     audioAlignReleases?: number;
   };
   notesStorage: {
@@ -4057,6 +4066,7 @@ interface NotesRuntimeHarness {
     };
     loadPersistedCreditKey: () => Promise<string | null>;
     savePersistedCreditKey: (key: string) => Promise<void>;
+    findMissedCreditKey: () => Promise<string | null>;
     writeNoteMarkdownFile: (
       note: EpisodeNote,
       bookmarks?: BookmarkLike[],
@@ -4086,7 +4096,8 @@ interface NotesRuntimeHarness {
         archivedEpisodes: { episodeKey: string }[];
         isRefreshingArchive: boolean;
         refreshArchiveList: () => Promise<void>;
-        restoreCreditKey: (rawKey: string) => Promise<NotesWalletState>;
+        restoreCreditKey: (rawKey: string, acceptedRisk?: string | null) => Promise<NotesWalletState>;
+        topupsLogged: number;
         adoptBackupCreditKey: (rawKey: string, mayReplace?: (localKey: string | null) => boolean) => Promise<string>;
         archiveEpisodeNow: (input: Record<string, unknown>) => Promise<unknown>;
         getArchivedMediaUrl: (episodeKey: string, options?: { ownKey?: boolean }) => Promise<{ kind: string }>;
@@ -4101,8 +4112,9 @@ interface NotesRuntimeHarness {
           balanceMicros: number;
           balanceUsd?: number;
           creditedMicros?: number;
+          askedAtSeq?: number;
         }) => Promise<{ applied: boolean; wallet: NotesWalletState }>;
-        reconcilePendingTopups: () => Promise<{ settledCount: number }>;
+        reconcilePendingTopups: () => Promise<{ settledCount: number; processingIds: readonly string[] }>;
         settleTopupInvoice: (
           invoice: { invoiceId: string; creditKey?: string; amountUsd: number },
           status: { status: string; settled: boolean; credited: boolean; balanceMicros?: number; balanceUsd?: number }
@@ -4149,6 +4161,11 @@ interface NotesRuntimeHarness {
       endSec: number,
       options?: { allowResubscribe?: boolean }
     ) => Promise<{ action: string; episodeId?: string; message?: string }>;
+    quoteLightningTopup: (
+      amountUsd: number,
+      stillWanted: () => boolean
+    ) => Promise<{ blocked: string | null; payment?: { invoiceId: string; creditKey?: string } | null }>;
+    appStoreCredits: ReturnType<typeof createAppStoreService>;
     dropUnpaidTopup: (record: { invoiceId: string; expiresAtMs: number }, status: string) => Promise<boolean>;
   };
   mergePersonalSearchHits: (
@@ -4239,6 +4256,7 @@ function createNotesRuntimeHarness(): NotesRuntimeHarness {
     },
   };
   let beforeMoveHook: ((srcPath: string, destPath: string) => void) | null = null;
+  let beforeReadHook: ((filePath: string) => void) | null = null;
   let beforeWriteHook: ((filePath: string) => void) | null = null;
   let beforeDeleteHook: ((filePath: string) => void) | null = null;
 
@@ -4294,6 +4312,7 @@ function createNotesRuntimeHarness(): NotesRuntimeHarness {
       fs.writeFileSync(toFsPath(this.uri), content);
     }
     async text(): Promise<string> {
+      beforeReadHook?.(toFsPath(this.uri));
       return fs.readFileSync(toFsPath(this.uri), 'utf8');
     }
     /** expo-file-system's random-access handle, as the local audio hash reads it. */
@@ -4390,7 +4409,11 @@ function createNotesRuntimeHarness(): NotesRuntimeHarness {
       },
     },
     'react-native': {
-      Platform: { OS: 'ios' },
+      Platform: {
+        get OS() {
+          return pineStoreState.googlePlayInstall ? 'android' : 'ios';
+        },
+      },
       AppState: appState,
       AccessibilityInfo: { announceForAccessibility: () => {} },
       Alert: {
@@ -4438,6 +4461,15 @@ function createNotesRuntimeHarness(): NotesRuntimeHarness {
     },
   };
 
+  const storeKitStub = {
+    isStoreKitAvailable: () => false,
+    loadProducts: async () => [],
+    purchase: async () => ({ status: 'cancelled' }),
+    finishTransaction: async () => true,
+    unfinishedTransactions: async (): Promise<unknown[]> => [],
+    addTransactionUpdateListener: () => null,
+  };
+
   const adTimesServices: import('../notes/adTimesService').AdTimesService[] = [];
   const moduleCache = new Map<string, { exports: Record<string, unknown> }>();
 
@@ -4458,14 +4490,7 @@ function createNotesRuntimeHarness(): NotesRuntimeHarness {
         return stubs[spec];
       }
       if (spec.endsWith('modules/spruce-storekit')) {
-        return {
-          isStoreKitAvailable: () => false,
-          loadProducts: async () => [],
-          purchase: async () => ({ status: 'cancelled' }),
-          finishTransaction: async () => false,
-          unfinishedTransactions: async () => [],
-          addTransactionUpdateListener: () => null,
-        };
+        return storeKitStub;
       }
       if (spec.endsWith('modules/spruce-audio-align')) {
         return {
@@ -4490,7 +4515,7 @@ function createNotesRuntimeHarness(): NotesRuntimeHarness {
       if (spec.endsWith('modules/spruce-play-billing')) {
         return {
           isPlayBillingAvailable: () => false,
-          isInstalledFromGooglePlay: () => false,
+          isInstalledFromGooglePlay: () => Boolean(pineStoreState.googlePlayInstall),
           loadProducts: async () => [],
           purchase: async () => ({ status: 'cancelled' }),
           finishTransaction: async () => false,
@@ -4594,6 +4619,7 @@ function createNotesRuntimeHarness(): NotesRuntimeHarness {
       sqliteDb.exec(sql);
     },
     walletEpoch,
+    storeKitStub,
     docsDir,
     secureStore,
     secureStoreApi,
@@ -4606,6 +4632,9 @@ function createNotesRuntimeHarness(): NotesRuntimeHarness {
     routerPushes,
     bumpPlayIntent: () => {
       playIntentSeq += 1;
+    },
+    setBeforeReadHook: (fn) => {
+      beforeReadHook = fn;
     },
     setBeforeMoveHook: (fn) => {
       beforeMoveHook = fn;
@@ -7843,7 +7872,7 @@ describe('1.0.2 review round 2: credits reach only the key in use, and a removed
       const store = await launchWithPendingTopup(h);
       await store.getState().disconnectCreditKey();
       globalThis.fetch = paidServer();
-      assert.deepEqual(await store.getState().reconcilePendingTopups(), { settledCount: 0 });
+      assert.deepEqual(await store.getState().reconcilePendingTopups(), { settledCount: 0, processingIds: [] });
       assert.equal(store.getState().wallet.creditKey, null);
       // The server keeps the credits on A: nothing applied or logged here, and nothing polled again.
       assert.deepEqual(await pendingIds(h), []);
@@ -7894,7 +7923,7 @@ describe('1.0.2 review round 2: credits reach only the key in use, and a removed
       await flushAll();
       removal.open();
       await disconnect;
-      assert.deepEqual(await reconcile, { settledCount: 0 });
+      assert.deepEqual(await reconcile, { settledCount: 0, processingIds: [] });
       assert.equal(store.getState().wallet.creditKey, null);
       assert.deepEqual(await pendingIds(h), []);
     }));
@@ -7915,17 +7944,32 @@ describe('1.0.2 review round 2: credits reach only the key in use, and a removed
       await flushAll();
       slowSave.open();
       await restore;
-      assert.deepEqual(await reconcile, { settledCount: 0 });
+      assert.deepEqual(await reconcile, { settledCount: 0, processingIds: [] });
       const wallet = store.getState().wallet;
       assert.deepEqual([wallet.creditKey, wallet.balanceMicros], [KEY_B, 2_000_000]);
       assert.deepEqual(await pendingIds(h), []);
+    }));
+
+  it('a Google Play install offers store packs and still credits a paid Lightning invoice', () =>
+    withServer(async (h) => {
+      h.pineStoreState.googlePlayInstall = true;
+      const play = { ...h, ...h.relaunch() };
+      const store = await launchWithPendingTopup(play);
+      const { appStoreCredits } = play.notesService as unknown as {
+        appStoreCredits: { enabled: boolean; provider: string };
+      };
+      assert.deepEqual([appStoreCredits.enabled, appStoreCredits.provider], [true, 'google_play']);
+      globalThis.fetch = paidServer();
+      assert.deepEqual(await store.getState().reconcilePendingTopups(), { settledCount: 1, processingIds: [] });
+      assert.equal(store.getState().wallet.balanceMicros, 7_000_000);
+      assert.deepEqual(await pendingIds(play), []);
     }));
 
   it('a paid top-up and a store purchase still credit the key in use', () =>
     withServer(async (h) => {
       const store = await launchWithPendingTopup(h);
       globalThis.fetch = paidServer();
-      assert.deepEqual(await store.getState().reconcilePendingTopups(), { settledCount: 1 });
+      assert.deepEqual(await store.getState().reconcilePendingTopups(), { settledCount: 1, processingIds: [] });
       assert.equal(store.getState().wallet.balanceMicros, 7_000_000);
       assert.deepEqual(await pendingIds(h), []);
       // A store purchase arrives as `appStoreCredits` passes it on: its key, and the balance.
@@ -7939,7 +7983,7 @@ describe('1.0.2 review round 2: credits reach only the key in use, and a removed
 
   it("an offline backup key starts unchecked at zero, never with the old key's balance (Astra F6, Neon F3, Carbon F3)", () =>
     withServer(async (h) => {
-      await h.notesStorage.NotesStorage.saveWalletState(walletOf(KEY_A, 5_000_000));
+      await h.notesStorage.NotesStorage.saveWalletState(walletOf(KEY_A, 0));
       const store = h.notesService.usePineNotesStore;
       await store.getState().initializeNotes();
       await flushAll();
@@ -8108,13 +8152,15 @@ describe('1.0.2 review round 2: credits reach only the key in use, and a removed
       const store = await launchWithPendingTopup(h);
       await store.getState().disconnectCreditKey();
       const poll = gate();
+      let serverBalance = 2_000_000;
       globalThis.fetch = (async (url: string) => {
         if (String(url).includes('/topup/status/')) {
           await poll.opened;
+          serverBalance = 7_000_000;
           return json(SETTLED);
         }
         if (String(url).endsWith('/wallet/balance')) {
-          return json({ balanceMicros: 2_000_000, balanceUsd: 2, pricing: DEFAULT_NOTES_PRICING });
+          return json({ balanceMicros: serverBalance, balanceUsd: serverBalance / 1_000_000, pricing: DEFAULT_NOTES_PRICING });
         }
         throw new TypeError('Network request failed');
       }) as unknown as typeof fetch;
@@ -8163,6 +8209,662 @@ describe('1.0.2 review round 2: credits reach only the key in use, and a removed
       assert.equal(restored.balanceMicros, 7_000_000);
       assert.equal(store.getState().wallet.balanceMicros, 7_000_000);
     }));
+
+  /** The wallet of key A in use with a checked balance of `balanceMicros`, and no saved invoice. */
+  async function launchWithKey(h: Harness, balanceMicros: number) {
+    await h.notesStorage.NotesStorage.saveWalletState(walletOf(KEY_A, balanceMicros));
+    const store = h.notesService.usePineNotesStore;
+    await store.getState().initializeNotes();
+    await flushAll();
+    return store;
+  }
+
+  /** A relaunch with a saved invoice of key A, before startup has read the wallet. */
+  async function relaunchBeforeStartup(h: Harness) {
+    await launchWithPendingTopup(h);
+    const next = { ...h, ...h.relaunch() };
+    return { next, store: next.notesService.usePineNotesStore };
+  }
+
+  it('a reconcile asked for before startup read the key credits and logs the paid invoice (build 14: Carbon F1)', { timeout: 5_000 }, () =>
+    withServer(async (h) => {
+      const { next, store } = await relaunchBeforeStartup(h);
+      globalThis.fetch = paidServer(7_000_000);
+      assert.equal(store.getState().initialized, false);
+      // The sheet and a foreground event both ask; startup's own reconcile runs inside.
+      const found = await Promise.all([
+        store.getState().reconcilePendingTopups(),
+        store.getState().reconcilePendingTopups(),
+      ]);
+      assert.deepEqual(found.map((f) => f.settledCount), [1, 1]);
+      await flushAll();
+      assert.equal(store.getState().wallet.balanceMicros, 7_000_000);
+      assert.deepEqual((await next.notesStorage.NotesStorage.loadTopups()).map((t) => t.id), [`ln:${INVOICE}`]);
+      assert.deepEqual(await pendingIds(next), []);
+    }));
+
+  /** The restore stopped to ask, and named what is at stake. */
+  function asksAbout(err: unknown, expected: { balance?: boolean; pendingIds?: string[] }): true {
+    const { name, risk } = err as { name: string; risk: ReplacementRisk };
+    assert.equal(name, 'KeyReplacementError');
+    if (expected.balance) assert.ok(risk.balanceMicros > 0);
+    if (expected.pendingIds) assert.deepEqual(risk.pendingIds, expected.pendingIds);
+    return true;
+  }
+
+  const newKeyServer = (async (url: string) => {
+    if (String(url).endsWith('/wallet/create')) return json({ creditKey: KEY_B, balanceMicros: 0, pricing: DEFAULT_NOTES_PRICING });
+    if (String(url).endsWith('/wallet/balance')) return json({ balanceMicros: 0, pricing: DEFAULT_NOTES_PRICING });
+    throw new TypeError('Network request failed');
+  }) as unknown as typeof fetch;
+
+  for (const broken of ['the wallet row', 'SecureStore'] as const) {
+    it(`no key is made, restored or removed while ${broken} cannot be read (review round 1: Carbon F1, F2; Neon F1)`, { timeout: 10_000 }, () =>
+      withServer(async (h) => {
+        await launchWithKey(h, 7_000_000);
+        const next = { ...h, ...h.relaunch() };
+        const store = next.notesService.usePineNotesStore;
+        globalThis.fetch = newKeyServer;
+        const storage = next.notesStorage.NotesStorage as unknown as { loadWalletState: () => Promise<NotesWalletState> };
+        const load = storage.loadWalletState;
+        const read = h.secureStoreApi.getItemAsync;
+        if (broken === 'the wallet row') storage.loadWalletState = () => Promise.reject(new Error('disk busy'));
+        else {
+          h.secureStoreApi.getItemAsync = () => Promise.reject(new Error('locked'));
+          fs.unlinkSync(path.join(h.docsDir, 'pine_notes_credit_key_v1.json'));
+        }
+        const unread = { name: 'WalletUnreadError' };
+        await assert.rejects(store.getState().ensureWalletCreated(), unread);
+        await assert.rejects(store.getState().restoreCreditKey(KEY_B, null), unread);
+        await assert.rejects(store.getState().restoreCreditKey(KEY_B), unread);
+        await assert.rejects(store.getState().disconnectCreditKey(), unread);
+        assert.equal(await store.getState().adoptBackupCreditKey(KEY_B), 'not_saved');
+        await assert.rejects(next.notesService.quoteLightningTopup(5, () => true), unread);
+        assert.equal(h.secureStore.get('pine_notes_credit_key_v1'), KEY_A);
+
+        // Try Again, once the storage works: the saved key is found, and a restore asks first.
+        globalThis.fetch = offline;
+        storage.loadWalletState = load;
+        h.secureStoreApi.getItemAsync = read;
+        assert.equal(await store.getState().ensureWalletCreated(), KEY_A);
+        await assert.rejects(store.getState().restoreCreditKey(KEY_B, null), (err) => asksAbout(err, { balance: true }));
+      }));
+  }
+
+  it('a device whose SecureStore never works still makes its first key', { timeout: 5_000 }, () =>
+    withServer(async (h) => {
+      const locked = () => Promise.reject(new Error('no keystore'));
+      Object.assign(h.secureStoreApi, { getItemAsync: locked, setItemAsync: locked, deleteItemAsync: locked });
+      globalThis.fetch = newKeyServer;
+      assert.equal(await h.notesService.usePineNotesStore.getState().ensureWalletCreated(), KEY_B);
+    }));
+
+  const SECURE_ITEM = 'pine_notes_credit_key_v1';
+  const COPY_FILE = 'pine_notes_credit_key_v1.json';
+  const cannotRead = () => Promise.reject(new Error('locked'));
+
+  /** A launch that finds no key: A is in SecureStore alone, which could not be read. `unlock` ends that. */
+  async function launchLocked(h: Harness, topups: PendingRecord[] = []) {
+    await launchWithKey(h, 7_000_000);
+    for (const topup of topups) await h.notesStorage.NotesStorage.upsertPendingTopup(topup);
+    fs.unlinkSync(path.join(h.docsDir, COPY_FILE));
+    const next = { ...h, ...h.relaunch() };
+    const read = h.secureStoreApi.getItemAsync;
+    h.secureStoreApi.getItemAsync = cannotRead;
+    const store = next.notesService.usePineNotesStore;
+    await store.getState().initializeNotes();
+    await flushAll();
+    assert.deepEqual([store.getState().initialized, store.getState().wallet.creditKey], [true, null]);
+    return { next, store, read, unlock: () => (h.secureStoreApi.getItemAsync = read) };
+  }
+
+  it('a key that only the second read finds is used, never replaced (review round 2: DeepSeek F1, K3.1 F2)', () =>
+    withServer(async (h) => {
+      const { store, read } = await launchLocked(h);
+      globalThis.fetch = newKeyServer;
+      let reads = 0;
+      h.secureStoreApi.getItemAsync = (key) => (++reads === 1 ? cannotRead() : read(key));
+      assert.equal(await store.getState().ensureWalletCreated(), KEY_A);
+      assert.equal(h.secureStore.get(SECURE_ITEM), KEY_A);
+    }));
+
+  it('a wallet that fails to load, or loads without the key found, makes no key (review round 2: Neon F3, DeepSeek F1)', () =>
+    withServer(async (h) => {
+      const { next, store, unlock } = await launchLocked(h);
+      globalThis.fetch = newKeyServer;
+      unlock();
+      const storage = next.notesStorage.NotesStorage as unknown as { loadWalletState: () => Promise<NotesWalletState> };
+      const load = storage.loadWalletState;
+      for (const broken of [() => Promise.reject(new Error('disk busy')), async () => walletOf(null)]) {
+        storage.loadWalletState = broken;
+        await assert.rejects(store.getState().ensureWalletCreated(), { name: 'WalletUnreadError' });
+        assert.equal(await store.getState().adoptBackupCreditKey(KEY_B), 'not_saved');
+      }
+      storage.loadWalletState = load;
+      assert.equal(await store.getState().ensureWalletCreated(), KEY_A);
+    }));
+
+  for (const file of [COPY_FILE, `${COPY_FILE}.prev`]) {
+    it(`${file} that cannot be read is unread, with SecureStore known empty (review round 2: K3.1 F1, Carbon F2)`, () =>
+      withServer(async (h) => {
+        await launchWithKey(h, 7_000_000);
+        // The Documents copy is the only one.
+        h.secureStore.clear();
+        if (file !== COPY_FILE) fs.renameSync(path.join(h.docsDir, COPY_FILE), path.join(h.docsDir, file));
+        const next = { ...h, ...h.relaunch() };
+        const store = next.notesService.usePineNotesStore;
+        globalThis.fetch = newKeyServer;
+        h.setBeforeReadHook((p) => {
+          if (path.basename(p) === file) throw new Error('I/O error');
+        });
+        await assert.rejects(store.getState().ensureWalletCreated(), { name: 'WalletUnreadError' });
+        await assert.rejects(store.getState().restoreCreditKey(KEY_B, null), { name: 'WalletUnreadError' });
+        h.setBeforeReadHook(null);
+        assert.equal(await store.getState().ensureWalletCreated(), KEY_A);
+      }));
+  }
+
+  it('an unreadable main copy is never replaced by an older one set aside (review round 2: K3.1 F1)', () =>
+    withServer(async (h) => {
+      await launchWithKey(h, 7_000_000);
+      h.secureStore.clear();
+      fs.writeFileSync(path.join(h.docsDir, `${COPY_FILE}.prev`), JSON.stringify({ creditKey: KEY_B }));
+      const next = h.relaunch();
+      h.setBeforeReadHook((p) => {
+        if (path.basename(p) === COPY_FILE) throw new Error('I/O error');
+      });
+      assert.equal(await next.notesStorage.loadPersistedCreditKey(), null);
+      h.setBeforeReadHook(null);
+      assert.equal(await next.notesStorage.loadPersistedCreditKey(), KEY_A);
+    }));
+
+  it('a copy with broken content holds no key, so a new one can be made (review round 2: K3.1 F1)', () =>
+    withServer(async (h) => {
+      await launchWithKey(h, 0);
+      h.secureStore.clear();
+      fs.writeFileSync(path.join(h.docsDir, COPY_FILE), '{"creditKey":"pine_aa');
+      const { notesService } = h.relaunch();
+      globalThis.fetch = newKeyServer;
+      assert.equal(await notesService.usePineNotesStore.getState().ensureWalletCreated(), KEY_B);
+    }));
+
+  it('a backup key never replaces a key this device read late, or one put in use meanwhile (review round 2: Neon F1, Carbon F1, DeepSeek F3)', () =>
+    withServer(async (h) => {
+      const { store, unlock } = await launchLocked(h);
+      globalThis.fetch = newKeyServer;
+      const onlyOverNone = (nowKey: string | null) => !nowKey;
+      assert.equal(await store.getState().adoptBackupCreditKey(KEY_B, onlyOverNone), 'not_saved');
+      unlock();
+      assert.equal(await store.getState().adoptBackupCreditKey(KEY_B, onlyOverNone), 'superseded');
+      assert.equal(h.secureStore.get(SECURE_ITEM), KEY_A);
+
+      // Credits land on A while the server is asked about B.
+      const answer = gate();
+      globalThis.fetch = (async (url: string) => {
+        if (String(url).endsWith('/wallet/balance')) await answer.opened;
+        return newKeyServer(url);
+      }) as unknown as typeof fetch;
+      const adopting = store.getState().adoptBackupCreditKey(KEY_B, () => true);
+      await flushAll();
+      await store.getState().applyTopupResult({ creditKey: KEY_A, balanceMicros: 9_000_000 });
+      answer.open();
+      assert.equal(await adopting, 'superseded');
+      assert.equal(store.getState().wallet.creditKey, KEY_A);
+    }));
+
+  it('an unread key drops no top-up and keeps its cached balance; unlocked, both come back (review round 2: Neon F2, Carbon F3, F4)', { timeout: 10_000 }, () =>
+    withServer(async (h) => {
+      const old = Date.now() - 400 * 24 * 60 * 60 * 1000;
+      const { next, store, unlock } = await launchLocked(h, [
+        { invoiceId: 'inv_old', creditKey: KEY_A, expiresAtMs: old, createdAt: old },
+      ]);
+      const NONE = { settledCount: 0, processingIds: [] };
+      assert.deepEqual(await store.getState().reconcilePendingTopups(), NONE);
+      assert.deepEqual(await pendingIds(next), ['inv_old']);
+      globalThis.fetch = (async () => json({ status: 'ok', pricing: DEFAULT_NOTES_PRICING })) as unknown as typeof fetch;
+      await store.getState().refreshWalletBalance();
+      globalThis.fetch = offline;
+      unlock();
+      await store.getState().refreshWalletBalance();
+      assert.deepEqual([store.getState().wallet.creditKey, store.getState().wallet.balanceMicros], [KEY_A, 7_000_000]);
+    }));
+
+  it('with no key and storage that works, pricing still refreshes (review round 2: Carbon F4)', () =>
+    withServer(async (h) => {
+      const store = h.notesService.usePineNotesStore;
+      await store.getState().initializeNotes();
+      await flushAll();
+      const pricing = { ...DEFAULT_NOTES_PRICING, estPerHourAudioUsd: DEFAULT_NOTES_PRICING.estPerHourAudioUsd * 2 };
+      globalThis.fetch = (async () => json({ ok: true, status: 'ok', pricing })) as unknown as typeof fetch;
+      const wallet = await store.getState().refreshWalletBalance();
+      assert.equal(wallet.pricing.estPerHourAudioUsd, pricing.estPerHourAudioUsd);
+      assert.ok(wallet.lastSyncedAt);
+    }));
+
+  it('a row from before tags with no balance and no sync time is no trace of a key (review round 2: DeepSeek F4)', () =>
+    withServer(async (h) => {
+      Object.assign(h.secureStoreApi, { getItemAsync: cannotRead, setItemAsync: cannotRead, deleteItemAsync: cannotRead });
+      globalThis.fetch = newKeyServer;
+      await h.notesStorage.NotesStorage.loadStoredPreferences();
+      const row = { balanceMicros: 0, balanceUsd: 0, pricing: DEFAULT_NOTES_PRICING, lastSyncedAt: null as number | null };
+      h.writeKv(NOTES_WALLET_META_KEY, JSON.stringify(row));
+      const { notesService } = h.relaunch();
+      assert.equal(await notesService.usePineNotesStore.getState().ensureWalletCreated(), KEY_B);
+    }));
+
+  for (const platform of ['Android', 'iOS'] as const) {
+    it(`a synced zero row from before tags, ${platform} (last check: Neon F1)`, () =>
+      withServer(async (h) => {
+        h.pineStoreState.googlePlayInstall = platform === 'Android';
+        const never = { getItemAsync: cannotRead, setItemAsync: cannotRead, deleteItemAsync: cannotRead };
+        const { getItemAsync } = h.secureStoreApi;
+        Object.assign(h.secureStoreApi, never);
+        await h.notesStorage.NotesStorage.loadStoredPreferences();
+        const row = (balanceMicros: number) => JSON.stringify({ balanceMicros, balanceUsd: 0, lastSyncedAt: 1_700_000_000_000 });
+        const found = () => h.relaunch().notesStorage.findMissedCreditKey();
+        const forgetMark = () => h.runSql("DELETE FROM notes_kv WHERE key = 'pine_notes_secure_key_held_v1'");
+        // A balance, a row that can't be parsed, or a pending top-up is a trace on both.
+        for (const text of [row(1), '{broken']) {
+          forgetMark();
+          h.writeKv(NOTES_WALLET_META_KEY, text);
+          assert.equal(await found(), 'unread', text);
+        }
+        h.writeKv(NOTES_WALLET_META_KEY, row(0));
+        await h.notesStorage.NotesStorage.upsertPendingTopup({ invoiceId: 'inv_1', creditKey: KEY_A, expiresAtMs: 1, createdAt: 1 });
+        forgetMark();
+        assert.equal(await found(), 'unread', 'pending top-up');
+        await h.notesStorage.NotesStorage.removePendingTopup('inv_1');
+        forgetMark();
+        if (platform === 'Android') {
+          assert.equal(await found(), null);
+          return;
+        }
+        // An iPhone before its first unlock: the older build's refresh zeroed the row of a funded key.
+        h.secureStore.set(SECURE_ITEM, KEY_A);
+        forgetMark();
+        const next = h.relaunch();
+        const store = next.notesService.usePineNotesStore;
+        globalThis.fetch = newKeyServer;
+        await assert.rejects(store.getState().ensureWalletCreated(), { name: 'WalletUnreadError' });
+        h.secureStoreApi.getItemAsync = getItemAsync;
+        assert.equal(await store.getState().ensureWalletCreated(), KEY_A);
+      }));
+  }
+
+  it('a backup key never replaces a key with credits or a pending top-up (last check: Neon F2)', () =>
+    withServer(async (h) => {
+      const store = await launchWithKey(h, 0);
+      const adopt = () => store.getState().adoptBackupCreditKey(KEY_B, () => true);
+      // A refresh shows credits on A while the server is asked about B.
+      const answer = gate();
+      globalThis.fetch = (async (url: string, init?: RequestInit) => {
+        if (!String(url).endsWith('/wallet/balance')) throw new TypeError('Network request failed');
+        const forB = JSON.stringify(init?.headers ?? {}).includes(KEY_B);
+        if (forB) await answer.opened;
+        return json({ balanceMicros: forB ? 0 : 10_000_000, pricing: DEFAULT_NOTES_PRICING });
+      }) as unknown as typeof fetch;
+      const adopting = adopt();
+      await flushAll();
+      await store.getState().refreshWalletBalance();
+      assert.equal(store.getState().wallet.balanceMicros, 10_000_000);
+      answer.open();
+      assert.equal(await adopting, 'superseded');
+      // Credited before the adoption began.
+      assert.equal(await adopt(), 'superseded');
+
+      globalThis.fetch = newKeyServer;
+      await store.getState().refreshWalletBalance();
+      assert.equal(store.getState().wallet.balanceMicros, 0);
+      const storage = h.notesStorage.NotesStorage as unknown as { loadPendingTopups: () => Promise<unknown[]> };
+      const load = storage.loadPendingTopups;
+      storage.loadPendingTopups = () => Promise.reject(new Error('disk busy'));
+      assert.equal(await adopt(), 'not_saved');
+      storage.loadPendingTopups = load;
+      const soon = Date.now() + 60_000;
+      await h.notesStorage.NotesStorage.upsertPendingTopup({ invoiceId: 'inv_1', creditKey: KEY_A, expiresAtMs: soon, createdAt: soon });
+      assert.equal(await adopt(), 'superseded');
+      assert.equal(store.getState().wallet.creditKey, KEY_A);
+      await h.notesStorage.NotesStorage.removePendingTopup('inv_1');
+      assert.equal(await adopt(), 'verified');
+    }));
+
+  it('a Documents copy that cannot be read is never overwritten or deleted (last check: Carbon F1)', () =>
+    withServer(async (h) => {
+      const copy = path.join(h.docsDir, COPY_FILE);
+      const holdB = () => fs.writeFileSync(copy, JSON.stringify({ creditKey: KEY_B }));
+      const heldKey = () => (JSON.parse(fs.readFileSync(copy, 'utf8')) as { creditKey: string }).creditKey;
+      const failReads = () =>
+        h.setBeforeReadHook((p) => {
+          if (p === copy) throw new Error('I/O error');
+        });
+      await launchWithKey(h, 7_000_000);
+      holdB();
+      const { notesStorage } = h.relaunch();
+      failReads();
+      const loaded = await notesStorage.NotesStorage.loadWalletState();
+      assert.equal(loaded.creditKey, KEY_A);
+      await notesStorage.NotesStorage.saveWalletState({ ...loaded, balanceMicros: 1 });
+      assert.equal(heldKey(), KEY_B, 'a launch and a balance save leave it');
+
+      h.setBeforeWriteHook((p) => {
+        if (p.startsWith(copy)) throw new Error('disk full');
+      });
+      await notesStorage.savePersistedCreditKey(`pine_${'c'.repeat(64)}`);
+      assert.equal(heldKey(), KEY_B, 'a failed copy of a new key leaves it');
+      h.setBeforeWriteHook(null);
+
+      // Readable again: B is kept for the listener before the copy is replaced.
+      h.setBeforeReadHook(null);
+      h.secureStore.set(SECURE_ITEM, KEY_A);
+      assert.equal(await h.relaunch().notesStorage.loadPersistedCreditKey(), KEY_A);
+      assert.equal(heldKey(), KEY_A);
+      const kept = fs.readFileSync(path.join(h.docsDir, 'pine_notes_credit_key_conflict_v1.json'), 'utf8');
+      assert.ok(kept.includes(KEY_B));
+    }));
+
+  it('a device backup keeps its recovery key while the saved one is unread, and is written again once found (last check: Carbon F2)', () =>
+    withServer(async (h) => {
+      const { next, store, unlock } = await launchLocked(h);
+      const { writeCloudBackupSnapshot, readCloudBackupSnapshot } = h.loadModule('src/engine/storage/cloudBackup.ts') as {
+        writeCloudBackupSnapshot: (params: Record<string, unknown>) => Promise<unknown>;
+        readCloudBackupSnapshot: () => Promise<{ notesCreditKey?: string } | null>;
+      };
+      const on = { enabled: true, lastBackedUpAt: null };
+      const settings = { cloudBackup: { settings: on, episodes: on, podcasts: on, playlists: on } };
+      const backUp = async (notesCreditKey: string | null) => {
+        await writeCloudBackupSnapshot({ deviceId: 'd', settings, podcasts: [], episodes: [], playlists: [], notesCreditKey });
+        return (await readCloudBackupSnapshot())?.notesCreditKey;
+      };
+      assert.equal(await backUp(KEY_B), KEY_B);
+      assert.equal(await backUp(null), KEY_B, 'unread: the last backup\'s key stays');
+      unlock();
+      assert.equal(await backUp(null), KEY_A, 'readable: the saved key');
+
+      let backups = 0;
+      const service = next.notesService as unknown as { registerNotesWalletBackupCallback: (cb: () => void) => void };
+      service.registerNotesWalletBackupCallback(() => {
+        backups += 1;
+      });
+      await store.getState().refreshWalletBalance();
+      assert.deepEqual([store.getState().wallet.creditKey, backups], [KEY_A, 1]);
+      await store.getState().disconnectCreditKey();
+      assert.equal(await backUp(null), undefined, 'a removed key leaves the backup');
+    }));
+
+  it('a refresh that finds the key late also credits its paid top-up (last check: Carbon F3)', () =>
+    withServer(async (h) => {
+      const soon = Date.now() + 60_000;
+      const { next, store, unlock } = await launchLocked(h, [
+        { invoiceId: INVOICE, creditKey: KEY_A, expiresAtMs: soon, createdAt: Date.now() },
+      ]);
+      globalThis.fetch = paidServer(7_000_000);
+      unlock();
+      await store.getState().refreshWalletBalance();
+      await flushAll();
+      assert.deepEqual(await pendingIds(next), []);
+      assert.equal(store.getState().topupsLogged, 1);
+    }));
+
+  it('Credits & Spending refreshes with no key loaded too (last check: Carbon F3)', () => {
+    const screen = fs.readFileSync(path.join(process.cwd(), 'src/app/credits.tsx'), 'utf8');
+    assert.equal(screen.match(/refreshWalletBalance\(\)/g)?.length, 2);
+    assert.doesNotMatch(screen, /creditKey/);
+  });
+
+  it('a restore asks when the saved top-ups cannot be read (review round 1: Neon F1, Carbon F2)', () =>
+    withServer(async (h) => {
+      const store = await launchWithKey(h, 0);
+      await store.getState().applyTopupResult({ creditKey: KEY_A, balanceMicros: 0 });
+      globalThis.fetch = newKeyServer;
+      await store.getState().refreshWalletBalance();
+      const storage = h.notesStorage.NotesStorage as unknown as { loadPendingTopups: () => Promise<unknown[]> };
+      const load = storage.loadPendingTopups;
+      storage.loadPendingTopups = () => Promise.reject(new Error('disk busy'));
+      const asked = await store.getState().restoreCreditKey(KEY_B, null).then(() => null, (err) => err);
+      storage.loadPendingTopups = load;
+      asksAbout(asked, {});
+      assert.equal(asked.risk.pendingIds, null);
+      assert.equal(store.getState().wallet.creditKey, KEY_A);
+      await store.getState().restoreCreditKey(KEY_B, asked.risk);
+      assert.equal(store.getState().wallet.creditKey, KEY_B);
+    }));
+
+  it('a failed startup drops no record, and the next one credits it (build 14: Carbon F1)', { timeout: 5_000 }, () =>
+    withServer(async (h) => {
+      const { next, store } = await relaunchBeforeStartup(h);
+      globalThis.fetch = paidServer(7_000_000);
+      const storage = next.notesStorage.NotesStorage as unknown as { loadWalletState: () => Promise<NotesWalletState> };
+      const load = storage.loadWalletState;
+      storage.loadWalletState = () => Promise.reject(new Error('disk busy'));
+      assert.deepEqual(await store.getState().reconcilePendingTopups(), { settledCount: 0, processingIds: [] });
+      assert.equal(store.getState().initialized, false);
+      assert.deepEqual(await pendingIds(next), [INVOICE]);
+      storage.loadWalletState = load;
+      assert.equal((await store.getState().reconcilePendingTopups()).settledCount, 1);
+    }));
+
+  it('a restore asked for before startup read the key still asks first (build 14: Astra F1, Carbon F1)', () =>
+    withServer(async (h) => {
+      const { store } = await relaunchBeforeStartup(h);
+      await assert.rejects(store.getState().restoreCreditKey(KEY_B, null), (err) => asksAbout(err, { balance: true }));
+      assert.equal(store.getState().wallet.creditKey, KEY_A);
+    }));
+
+  it('a restore during a Lightning quote waits for the saved invoice, then asks first (build 14: Astra F1)', () =>
+    withServer(async (h) => {
+      const store = await launchWithKey(h, 0);
+      const answer = gate();
+      globalThis.fetch = (async (url: string) => {
+        if (String(url).endsWith('/topup/invoice')) {
+          await answer.opened;
+          return json({ invoiceId: 'inv_quote_a', bolt11: 'lnbc1quote', amountSats: 5000, amountUsd: 5 });
+        }
+        if (String(url).endsWith('/wallet/balance')) return json({ balanceMicros: 0, pricing: DEFAULT_NOTES_PRICING });
+        throw new TypeError('Network request failed');
+      }) as unknown as typeof fetch;
+      const quote = h.notesService.quoteLightningTopup(5, () => true);
+      await flushAll();
+      const restore = store.getState().restoreCreditKey(KEY_B, null);
+      restore.catch(() => {});
+      await flushAll();
+      assert.equal(store.getState().wallet.creditKey, KEY_A, 'the key stays while the invoice is made');
+      answer.open();
+      assert.equal((await quote).payment?.creditKey, KEY_A);
+      const asked = await restore.then(() => null, (err) => err);
+      asksAbout(asked, { pendingIds: ['inv_quote_a'] });
+      assert.equal(store.getState().wallet.creditKey, KEY_A);
+      assert.deepEqual(await pendingIds(h), ['inv_quote_a']);
+      await store.getState().restoreCreditKey(KEY_B, asked.risk);
+      assert.equal(store.getState().wallet.creditKey, KEY_B, 'agreed to: the key changes');
+    }));
+
+  it('credits that land while a restore asks the server stop the switch (build 14: Astra F1)', () =>
+    withServer(async (h) => {
+      const store = await launchWithKey(h, 0);
+      const answer = gate();
+      globalThis.fetch = (async (url: string) => {
+        if (!String(url).endsWith('/wallet/balance')) throw new TypeError('Network request failed');
+        await answer.opened;
+        return json({ balanceMicros: 0, pricing: DEFAULT_NOTES_PRICING });
+      }) as unknown as typeof fetch;
+      const restore = store.getState().restoreCreditKey(KEY_B, null);
+      restore.catch(() => {});
+      await flushAll();
+      await store.getState().applyTopupResult({ creditKey: KEY_A, balanceMicros: 5_000_000 });
+      answer.open();
+      await assert.rejects(restore, (err) => asksAbout(err, { balance: true }));
+      assert.equal(store.getState().wallet.creditKey, KEY_A);
+    }));
+
+  it('a quote no longer wanted asks for no invoice', () =>
+    withServer(async (h) => {
+      await launchWithKey(h, 0);
+      assert.deepEqual(await h.notesService.quoteLightningTopup(5, () => false), { blocked: null, payment: null });
+      assert.deepEqual(await pendingIds(h), []);
+    }));
+
+  for (const lightningFirst of [true, false]) {
+    it(`overlapping settlements end on the server's balance, ${lightningFirst ? 'Lightning' : 'the store'} answering first (build 14: Astra F3)`, () =>
+      withServer(async (h) => {
+        const store = await launchWithPendingTopup(h);
+        const poll = gate();
+        const exchange = gate();
+        let balanceReads = 0;
+        // $3 held, $5 by Lightning counted first, then $10 from the store.
+        globalThis.fetch = (async (url: string) => {
+          if (String(url).includes('/topup/status/')) {
+            await poll.opened;
+            return json({ ...SETTLED, balanceMicros: 8_000_000, balanceUsd: 8 });
+          }
+          if (String(url).endsWith('/topup/iap')) {
+            await exchange.opened;
+            return json({ credited: true, balanceMicros: 18_000_000, balanceUsd: 18 });
+          }
+          if (String(url).endsWith('/wallet/balance')) {
+            balanceReads += 1;
+            return json({ balanceMicros: 18_000_000, balanceUsd: 18, pricing: DEFAULT_NOTES_PRICING });
+          }
+          throw new TypeError('Network request failed');
+        }) as unknown as typeof fetch;
+        const { appStoreCredits } = h.notesService;
+        const tx = { transactionId: 'overlap-1', productId: 'com.spruceapp.player.credits.medium', jws: 'jws' };
+        h.storeKitStub.unfinishedTransactions = async () => [tx];
+        const replay = appStoreCredits.replay();
+        const reconcile = store.getState().reconcilePendingTopups();
+        await flushAll();
+        const [first, second] = lightningFirst ? [poll, exchange] : [exchange, poll];
+        first.open();
+        await flushAll();
+        h.storeKitStub.unfinishedTransactions = async () => [];
+        second.open();
+        await Promise.all([replay, reconcile]);
+        await flushAll();
+        assert.equal(store.getState().wallet.balanceMicros, 18_000_000);
+        assert.equal(balanceReads, 1, 'one refresh, no polling');
+        const loaded = await h.relaunch().notesStorage.NotesStorage.loadWalletState();
+        assert.equal(loaded.balanceMicros, 18_000_000);
+        assert.equal(store.getState().topupsLogged, 2, 'both payments reach the history (Astra F8)');
+      }));
+  }
+
+  it('an old answer never lowers the balance while the refresh is offline (build 14: Astra F3)', () =>
+    withServer(async (h) => {
+      const store = await launchWithKey(h, 18_000_000);
+      await store.getState().applyTopupResult({ creditKey: KEY_A, balanceMicros: 8_000_000, askedAtSeq: -1 });
+      await flushAll();
+      assert.deepEqual([store.getState().wallet.balanceMicros, store.getState().wallet.balanceUsd], [18_000_000, 18]);
+    }));
+
+  it('a reconcile names the invoices still being confirmed, also to a call that joins it (build 14: Astra F7)', () =>
+    withServer(async (h) => {
+      const store = await launchWithPendingTopup(h);
+      const polls: string[] = [];
+      globalThis.fetch = statusServer(() => 'Processing', polls);
+      const found = await Promise.all([
+        store.getState().reconcilePendingTopups(),
+        store.getState().reconcilePendingTopups(),
+      ]);
+      const expected = { settledCount: 0, processingIds: [INVOICE] };
+      assert.deepEqual(found, [expected, expected]);
+      assert.equal(polls.length, 1);
+    }));
+
+  describe('the credits sheet recovers a saved invoice (build 14: Astra F4-F7)', () => {
+    const saved = (invoiceId: string) => ({
+      invoiceId,
+      creditKey: KEY_A,
+      expiresAtMs: Date.now() + 60_000,
+      createdAt: Date.now(),
+    });
+    const sheet = (found: TopupReconcile, records = [saved('inv_saved')]) => {
+      const s = {
+        seq: 1,
+        open: true,
+        settled: 0,
+        checked: gate(),
+        loaded: gate(),
+        recover: () =>
+          recoverPendingTopup({
+            reconcile: () => s.checked.opened.then(() => found),
+            loadPending: () => s.loaded.opened.then(() => records),
+            keyInUse: () => KEY_A,
+            sheetOpen: () => s.open,
+            quoteSeq: () => s.seq,
+            onSettled: () => {
+              s.settled += 1;
+            },
+          }),
+      };
+      return s;
+    };
+    const NOTHING: TopupReconcile = { settledCount: 0, processingIds: [] };
+
+    it('F4: never over a quote asked for while the check or the read ran', async () => {
+      for (const slow of ['checked', 'loaded'] as const) {
+        const s = sheet(NOTHING);
+        const recovering = s.recover();
+        if (slow === 'loaded') s.checked.open();
+        await flushAll();
+        s.seq += 1;
+        s.checked.open();
+        s.loaded.open();
+        assert.equal(await recovering, null, slow);
+      }
+    });
+
+    it('F6: a settled invoice is reported, and another payable one still resumes', async () => {
+      const s = sheet({ settledCount: 1, processingIds: [] }, [saved('inv_second')]);
+      s.checked.open();
+      s.loaded.open();
+      const found = await s.recover();
+      assert.equal(s.settled, 1);
+      assert.deepEqual([found?.record.invoiceId, found?.status], ['inv_second', 'New']);
+    });
+
+    it('F7: a payment being confirmed resumes as Processing', async () => {
+      const s = sheet({ settledCount: 0, processingIds: ['inv_saved'] });
+      s.checked.open();
+      s.loaded.open();
+      assert.equal((await s.recover())?.status, 'Processing');
+    });
+
+    it('one being confirmed comes first, also past its expiry (review round 1: Neon F4, Carbon F5)', async () => {
+      const paid = { ...saved('inv_paid'), expiresAtMs: Date.now() - 60_000 };
+      const s = sheet({ settledCount: 0, processingIds: ['inv_paid'] }, [saved('inv_new'), paid]);
+      s.checked.open();
+      s.loaded.open();
+      const found = await s.recover();
+      assert.deepEqual([found?.record.invoiceId, found?.status], ['inv_paid', 'Processing']);
+
+      const other = { ...paid, creditKey: KEY_B };
+      const t = sheet({ settledCount: 0, processingIds: ['inv_paid'] }, [other]);
+      t.checked.open();
+      t.loaded.open();
+      assert.equal(await t.recover(), null, 'never one of another key');
+    });
+
+    it('a sheet closed meanwhile shows and reports nothing', async () => {
+      const s = sheet({ settledCount: 1, processingIds: [] });
+      s.open = false;
+      s.checked.open();
+      s.loaded.open();
+      assert.equal(await s.recover(), null);
+      assert.equal(s.settled, 0);
+    });
+
+    it('F5: the amount controls take the invoice amount, a pack or a custom one', () => {
+      assert.deepEqual(amountSelection(2, [2, 5, 10, 25]), { packUsd: 2, customText: '' });
+      // Sats at a quote's rate come back as dollars with a tail (review round 1: GLM F1).
+      assert.deepEqual(amountSelection(4.999999, [2, 5, 10, 25]), { packUsd: 5, customText: '' });
+      assert.deepEqual(amountSelection(7.1300000001, [2, 5, 10, 25]), { packUsd: null, customText: '7.13' });
+      const custom = amountSelection(15.5, [2, 5, 10, 25]);
+      assert.equal(custom.packUsd, null);
+      assert.deepEqual(parseCustomTopupUsd(custom.customText, { minUsd: 1, maxUsd: 100 }), {
+        status: 'ok',
+        amountUsd: 15.5,
+      });
+    });
+  });
 
   for (const keyInUse of [true, false]) {
     const label = keyInUse ? 'with a key in use' : 'with no key in use';

@@ -4,7 +4,7 @@
  *
  * Strictly zero user-account / listening-history tracking:
  *  - Only sends anonymous `Authorization: Bearer pine_...` + `episodeKey` (and
- *    public `mediaUrl` on cache miss) when user has positive credits.
+ *    `mediaUrl` on cache miss; a private feed's link too, unless skipPrivateFeeds is on) when user has positive credits.
  *  - Automatic notes are opt-in. At `$0.00` balance nothing is queued for a listened
  *    episode; a manual capture without credits is kept locally (`pending_backfill`) with
  *    ZERO server requests and offered for backfill with its exact cost after a top-up.
@@ -36,6 +36,7 @@ import { keptQueueFor } from '../playback/queueSelection';
 import { resolveEpisodeArtwork } from '../utils/artwork';
 import {
   ARCHIVED_COPY_CAPTURE_NOTICE,
+  PRIVATE_FEED_CAPTURE_NOTICE,
   getNotesCaptureBlock,
   hasJobInFlight,
   NotesCaptureBlock,
@@ -56,8 +57,8 @@ import { buildClipQuoteShareMessage, resolveExportMarkdown } from './noteSharing
 import { keepLocalArchiveDetails } from './archiveShows';
 import { archiveLibrary } from './archiveLibrary';
 import { captureEpisodeKey, libraryEpisodeKey } from './archiveIdentity';
-import { AppStoreCreditsState, AppStoreKit, createAppStoreService } from './appStoreService';
-import { nominalCreditUsd, shouldShowLightningTopups, StoreProvider } from './appStorePurchases';
+import { AppStoreCreditsState, AppStoreKit, createAppStoreService, OtherPayment } from './appStoreService';
+import { nominalCreditUsd, StoreProvider, WalletUnreadError } from './appStorePurchases';
 import {
   AdTimestampsLookupResult,
   applyServerNoteToLocal,
@@ -72,6 +73,7 @@ import {
   checkNotesHealthApi,
   createLocalEpisodeNoteStub,
   createNotesWalletApi,
+  createTopupInvoiceApi,
   DEFAULT_ARCHIVE_PREFERENCES,
   DEFAULT_NOTES_PREFERENCES,
   EMPTY_NOTES_WALLET,
@@ -119,12 +121,14 @@ import {
   resolveStoredNotesPreferences,
   shouldAutoQueueEpisodeForNotes,
   toggleExcludedFeedUrl,
+  TopupInvoice,
   TopupStatusResult,
   validateClipWindow,
 } from './notesModel';
 import {
   computeLocalFileAudioHash,
   ensureNoteMarkdownFile,
+  findMissedCreditKey,
   moveLegacyNoteFiles,
   NotesStorage,
   PendingTopupRecord,
@@ -138,7 +142,9 @@ import { isPublicWebMediaUrl } from '../utils/mediaAccess';
 import { ArchiveLinkResult, archiveLinkFailure } from './archiveLink';
 import { walletEpoch } from './walletEpoch';
 import { archiveWalletTag, itemsForWallet } from './walletTag';
-import { isFinalUnpaidTopup, mayStopPolling } from './pendingTopups';
+import { isFinalUnpaidTopup, mayStopPolling, TopupReconcile } from './pendingTopups';
+import { ReplacementRisk, replacementRiskToConfirm } from './creditsDisplay';
+import { CreditTopupRecord } from './spending';
 import { classifyLookup } from './adTimesMaps';
 import { adAudienceChanged } from './adTimesPolling';
 import { AdTimesEpisode } from './adTimesService';
@@ -1139,8 +1145,8 @@ export async function exportAllNotesMarkdown(notes: EpisodeNote[]): Promise<{
 let walletBackupCallback: (() => void) | null = null;
 
 /**
- * Registers a callback fired whenever the credits wallet key is created, restored, or
- * disconnected so the app can immediately refresh its iCloud / Google device backup.
+ * Registers a callback fired whenever the credits wallet key is created, restored, found
+ * late, or disconnected so the app can immediately refresh its iCloud / Google device backup.
  */
 export function registerNotesWalletBackupCallback(cb: () => void): void {
   walletBackupCallback = cb;
@@ -1225,19 +1231,28 @@ export interface PineNotesStoreState {
   isPollingJobs: boolean;
   lastError: string | null;
   lastDepletedAt: number | null;
+  /** Grows with every top-up written to the history, however it was paid. */
+  topupsLogged: number;
 
   initializeNotes: () => Promise<void>;
   refreshWalletBalance: () => Promise<NotesWalletState>;
-  reconcilePendingTopups: () => Promise<{ settledCount: number }>;
+  /** Polls every saved invoice once; a call during a run shares it. */
+  reconcilePendingTopups: () => Promise<TopupReconcile>;
+  /** Resolves once the wallet saved on this device was read; throws `WalletUnreadError` if it can't be. */
+  requireReadWallet: () => Promise<void>;
+  /** The key in use, or a new one, saved. Throws `WalletUnreadError` rather than replace an unread one. */
   ensureWalletCreated: () => Promise<string>;
   /**
    * A balance the server credited to `creditKey` (the key in use when it is absent): applied
-   * only while that key is the one in use, once any key change saving now has finished.
+   * only while that key is the one in use, once any key change saving now has finished. When the
+   * wallet changed after the server was asked (`askedAtSeq`), the balance may be older than the
+   * one shown: the larger one shows until the server's own, read again once, replaces it.
    */
   applyTopupResult: (params: {
     creditKey?: string;
     balanceMicros: number;
     balanceUsd?: number;
+    askedAtSeq?: number;
   }) => Promise<TopupOutcome>;
   /**
    * A paid top-up invoice: credited to its key while that key is in use, and logged. Its pending
@@ -1246,14 +1261,19 @@ export interface PineNotesStoreState {
    */
   settleTopupInvoice: (
     invoice: Pick<PendingTopupRecord, 'invoiceId' | 'creditKey' | 'amountUsd'>,
-    status: TopupStatusResult
+    status: AskedTopupStatus
   ) => Promise<TopupOutcome>;
   /**
    * A balance the server sent in answer to `request` (`walletRequest`): shown while its wallet
    * is the one in use, and saved only if no wallet change came since it was sent.
    */
   applyRequestBalance: (request: WalletRequest, balanceMicros: number, balanceUsd?: number) => Promise<void>;
-  restoreCreditKey: (rawKey: string) => Promise<NotesWalletState>;
+  /**
+   * Puts a key the server knows in use. With `acceptedRisk` (what the listener agreed to, null
+   * for nothing yet), throws `KeyReplacementError` instead when the switch could strand other
+   * credits: checked first, and again right before the switch. Without it, never asks.
+   */
+  restoreCreditKey: (rawKey: string, acceptedRisk?: ReplacementRisk | null) => Promise<NotesWalletState>;
   /**
    * A device backup's key: `restoreCreditKey`, or offline the key alone (`unverifiedWallet`),
    * only while the wallet is as it was and `mayReplace(the key in use)` still holds.
@@ -1310,7 +1330,7 @@ export interface PineNotesStoreState {
    * Called automatically when a user listens to / finishes an episode.
    * - Automatic notes on + active credits: dedup cache lookup, then a transcription job.
    * - Automatic notes off, or zero credits: nothing is queued (ZERO server traffic).
-   * - Private feeds & excluded shows: skipped automatically.
+   * - Excluded shows, and private feeds while Skip Private Feeds is on (off by default): nothing is queued.
    */
   onEpisodeListened: (
     input: EpisodeCaptureInput,
@@ -1396,7 +1416,8 @@ let jobPollTimer: ReturnType<typeof setTimeout> | null = null;
 let jobPollInFlight = false;
 let jobPollNoProgressStreak = 0;
 /** The reconcile of pending top-ups running now, if any: one at a time. */
-let reconcileTopupsRun: Promise<{ settledCount: number }> | null = null;
+let reconcileTopupsRun: Promise<TopupReconcile> | null = null;
+const NO_TOPUPS: TopupReconcile = { settledCount: 0, processingIds: [] };
 /** Paid top-ups settled for a key not in use: a restore that saw one read its balance again. */
 let topupsSettledOffKey = 0;
 let ensureWalletInFlight: Promise<string> | null = null;
@@ -1423,6 +1444,24 @@ export class WalletSaveError extends Error {
   }
 }
 
+/** A device backup's key is no longer wanted: the wallet changed, or its key may not be replaced. */
+class AdoptionSupersededError extends Error {}
+
+/** Whether adopting a backup's key ends here, rather than going on without the server. */
+function isAdoptionStop(err: unknown): boolean {
+  return (
+    err instanceof AdoptionSupersededError || err instanceof WalletSaveError || err instanceof WalletUnreadError
+  );
+}
+
+/** A restore stopped before it replaced the key in use: the listener has not agreed to `risk`. */
+export class KeyReplacementError extends Error {
+  constructor(readonly risk: ReplacementRisk) {
+    super('Restoring this key would replace the credits on this device.');
+    this.name = 'KeyReplacementError';
+  }
+}
+
 /** A manual capture was aborted before any billable request because the credits wallet changed. */
 export class WalletChangedCaptureError extends Error {
   constructor() {
@@ -1434,9 +1473,10 @@ export class WalletChangedCaptureError extends Error {
 /**
  * What became of a device backup's recovery key: put in use after the server knew it
  * (`verified`) or, offline, without that check (`unverified`); refused by the server
- * (`unrecognized`); not saved, so the key in use stays (`not_saved`); or, offline, left
- * alone because the wallet changed meanwhile (`superseded`: a key the listener restored, a
- * top-up).
+ * (`unrecognized`); not saved, or this device's own key could not be read, so nothing changed
+ * (`not_saved`); or left alone because the wallet changed meanwhile, or its key may not be
+ * replaced (`superseded`: a key the listener restored or this device read late, credits or a
+ * pending top-up on the key in use).
  */
 export type BackupKeyOutcome = 'verified' | 'unverified' | 'unrecognized' | 'not_saved' | 'superseded';
 
@@ -1454,6 +1494,15 @@ export interface WalletRequest {
 
 function walletRequest(creditKey: string | null | undefined): WalletRequest {
   return { creditKey, seq: walletMutationSeq };
+}
+
+/** A top-up's status, with the wallet change count when it was asked for. */
+export type AskedTopupStatus = TopupStatusResult & { askedAtSeq?: number };
+
+/** Polls one invoice. Its answer knows whether the wallet changed meanwhile (`applyTopupResult`). */
+export async function pollTopupStatus(params: { invoiceId: string; creditKey?: string }): Promise<AskedTopupStatus> {
+  const askedAtSeq = walletMutationSeq;
+  return { ...(await pollTopupInvoiceStatusApi(params)), askedAtSeq };
 }
 
 /**
@@ -1481,12 +1530,18 @@ export async function dropUnpaidTopup(
   return true;
 }
 
+/** Writes a credited top-up to the history, and tells the screens that show it. */
+async function logTopup(topup: CreditTopupRecord): Promise<void> {
+  await NotesStorage.recordTopup(topup);
+  usePineNotesStore.setState((s) => ({ topupsLogged: s.topupsLogged + 1 }));
+}
+
 /** The top-up log's entry for a paid Lightning invoice; best effort. */
 function recordLightningTopup(
   invoice: Pick<PendingTopupRecord, 'invoiceId' | 'amountUsd'>,
   status: TopupStatusResult
 ): Promise<void> {
-  return NotesStorage.recordTopup({
+  return logTopup({
     id: `ln:${invoice.invoiceId}`,
     amountMicros: Math.round((status.amountUsd ?? invoice.amountUsd) * 1_000_000),
     method: 'lightning',
@@ -1621,10 +1676,7 @@ function notesCaptureBlockError(block: NotesCaptureBlock): NotesApiError {
       'Local or imported media files cannot be sent to the remote transcription server.'
     );
   }
-  return new NotesApiError(
-    'INVALID_INPUT',
-    'Private, password-protected, or local media episodes are skipped by default to protect your feed credentials.'
-  );
+  return new NotesApiError('INVALID_INPUT', PRIVATE_FEED_CAPTURE_NOTICE.message);
 }
 
 function hasFreshAdLookupMiss(key: string): boolean {
@@ -1907,40 +1959,79 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     return isTopupForKeyInUse(wallet, creditKey) ? { applied: true, wallet } : { applied: false, wallet };
   };
 
-  /** Polls every pending top-up once: how many were credited to the key in use. */
-  const reconcileAllPendingTopups = async (): Promise<{ settledCount: number }> => {
+  /** Polls every pending top-up once. */
+  const reconcileAllPendingTopups = async (): Promise<TopupReconcile> => {
     const pending: PendingTopupRecord[] = await NotesStorage.loadPendingTopups();
     let settledCount = 0;
-    for (const rec of pending) if (await reconcilePendingTopup(rec)) settledCount++;
-    return { settledCount };
+    const processingIds: string[] = [];
+    for (const rec of pending) {
+      const found = await reconcilePendingTopup(rec);
+      if (found === 'credited') settledCount++;
+      if (found === 'processing') processingIds.push(rec.invoiceId);
+    }
+    return { settledCount, processingIds };
   };
 
   /**
    * Polls one pending top-up, always with the key it was created for (one that names no key,
-   * with the key in use, and credited only to it). True once credited to the key in use.
+   * with the key in use, and credited only to it): `credited` is to the key in use.
    */
-  const reconcilePendingTopup = async (rec: PendingTopupRecord): Promise<boolean> => {
+  const reconcilePendingTopup = async (rec: PendingTopupRecord): Promise<'credited' | 'processing' | null> => {
     const key = rec.creditKey ?? get().wallet.creditKey;
     if (!key) return dropUnanswered(rec);
     try {
-      const res = await pollTopupInvoiceStatusApi({ invoiceId: rec.invoiceId, creditKey: key });
+      const res = await pollTopupStatus({ invoiceId: rec.invoiceId, creditKey: key });
       // Final for any key: one no longer in use keeps the credits on the server.
-      if (res.settled || res.credited) return (await get().settleTopupInvoice({ ...rec, creditKey: key }, res)).applied;
+      if (res.settled || res.credited) {
+        const { applied } = await get().settleTopupInvoice({ ...rec, creditKey: key }, res);
+        return applied ? 'credited' : null;
+      }
+      if (res.status === 'Processing') return 'processing';
       await dropUnpaidTopup(rec, res.status);
     } catch (err) {
       // A refunded top-up never credits: stop asking.
       if (isRefundedTopupError(err)) await NotesStorage.removePendingTopup(rec.invoiceId).catch(() => {});
       else await dropUnanswered(rec);
     }
-    return false;
+    return null;
   };
 
   /** Not answered: asked again at the next foreground or launch, until it may stop (`mayStopPolling`). */
-  const dropUnanswered = async (rec: PendingTopupRecord): Promise<false> => {
+  const dropUnanswered = async (rec: PendingTopupRecord): Promise<null> => {
     if (mayStopPolling(rec, get().wallet.creditKey, Date.now())) {
       await NotesStorage.removePendingTopup(rec.invoiceId).catch(() => {});
     }
-    return false;
+    return null;
+  };
+
+  /** Throws `KeyReplacementError` when putting `nextKey` in use needs an answer from the listener. */
+  const checkKeyReplacement = async (nextKey: string, accepted: ReplacementRisk | null): Promise<void> => {
+    const pending = await NotesStorage.loadPendingTopups().catch(() => null);
+    const risk = replacementRiskToConfirm(get().wallet, nextKey, pending, accepted);
+    if (risk) throw new KeyReplacementError(risk);
+  };
+
+  /**
+   * Resolves once memory shows the wallet this device holds; every key made, restored or removed
+   * waits for it, and so does every top-up check. Throws `WalletUnreadError` when it can't be read:
+   * a failed startup (each call tries it again), or a key that may be saved but can't be loaded.
+   */
+  const requireReadWallet = async (): Promise<void> => {
+    if (!get().initialized) await get().initializeNotes();
+    if (!get().initialized) throw new WalletUnreadError();
+    while (keySaveInFlight) await keySaveInFlight.catch(() => {});
+    if (get().wallet.creditKey) return;
+    const seq = walletMutationSeq;
+    const missed = await findMissedCreditKey().catch(() => 'unread' as const);
+    if (missed === 'unread') throw new WalletUnreadError();
+    if (!missed) return;
+    const wallet = await NotesStorage.loadWalletState().catch(() => null);
+    if (!mayStillSaveWallet(seq)) return requireReadWallet();
+    if (wallet?.creditKey !== missed) throw new WalletUnreadError();
+    walletMutationSeq += 1;
+    set({ wallet });
+    // A backup written meanwhile may lack this key.
+    notifyWalletBackupChanged();
   };
 
   /**
@@ -2008,6 +2099,31 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       ...(nextWallet.balanceMicros <= 0 ? { lastDepletedAt: Date.now() } : {}),
     });
     if (save) await NotesStorage.saveWalletState(nextWallet).catch(() => {});
+  };
+
+  /**
+   * Puts `valid` in use once the server knows it. `check` throws when the switch may not happen;
+   * it runs before the server is asked, and again right before the switch.
+   */
+  const switchToVerifiedKey = async (valid: string, check: () => Promise<void>): Promise<NotesWalletState> => {
+    const settledOffKeyBefore = topupsSettledOffKey;
+    // Never switches keys under a store credit in progress, nor before a Lightning invoice
+    // being made for the key in use is saved (see appStoreService.ts).
+    const verified = await appStoreCredits.afterCredits(async () => {
+      await requireReadWallet();
+      await check();
+      const fresh = await getNotesWalletBalanceApi(valid);
+      // Again: a payment may have settled on the key in use while the server answered.
+      await requireReadWallet();
+      await check();
+      await putRestoredWalletInUse(fresh);
+      return fresh;
+    });
+    const wallet = await reconcileRestoredKey(settledOffKeyBefore);
+    get()
+      .refreshArchiveList()
+      .catch(() => {});
+    return wallet.creditKey === valid ? wallet : verified;
   };
 
   /** The wallet epoch whose Archive list is being fetched, if any. */
@@ -2142,6 +2258,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     isPollingJobs: false,
     lastError: null,
     lastDepletedAt: null,
+    topupsLogged: 0,
 
     async initializeNotes() {
       watchNetworkRecovery();
@@ -2282,10 +2399,21 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     },
 
     async reconcilePendingTopups() {
-      if (!showLightningCreditTopups()) return { settledCount: 0 };
-      if (reconcileTopupsRun) return { settledCount: 0 };
-      if (NotesStorage.hasPendingTopupsHint() === false) return { settledCount: 0 };
-      const run = reconcileAllPendingTopups().catch(() => ({ settledCount: 0 }));
+      // Before startup has read the wallet, every invoice looks like a removed key's, and its record
+      // would go. Startup's own call comes once `initialized` is set, so it never waits on itself.
+      if (!get().initialized) await get().initializeNotes();
+      if (!get().initialized) return NO_TOPUPS;
+      if (reconcileTopupsRun) return reconcileTopupsRun;
+      if (NotesStorage.hasPendingTopupsHint() === false) return NO_TOPUPS;
+      try {
+        // The same goes for a key that is saved but could not be loaded.
+        await requireReadWallet();
+      } catch {
+        return NO_TOPUPS;
+      }
+      // Another call may have begun its run meanwhile.
+      if (reconcileTopupsRun) return reconcileTopupsRun;
+      const run = reconcileAllPendingTopups().catch(() => NO_TOPUPS);
       reconcileTopupsRun = run;
       try {
         return await run;
@@ -2303,7 +2431,16 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       if (appStoreCredits.enabled) {
         appStoreCredits.replay().catch(() => {});
       }
-      if (NotesStorage.hasPendingTopupsHint() === true) {
+      if (!get().wallet.creditKey) {
+        try {
+          await requireReadWallet();
+        } catch {
+          // A row saved now would name no key, over the saved key's cached balance.
+          return get().wallet;
+        }
+      }
+      // Unknown (null) after a launch that could not read the key: startup's check stopped early.
+      if (NotesStorage.hasPendingTopupsHint() !== false) {
         get()
           .reconcilePendingTopups()
           .catch(() => {});
@@ -2353,10 +2490,11 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       }
     },
 
+    requireReadWallet,
+
     async ensureWalletCreated() {
-      if (!get().initialized) {
-        await get().initializeNotes();
-      }
+      // Never over a key that could not be read: saving the new one would lose it.
+      await requireReadWallet();
       const existingKey = get().wallet.creditKey;
       if (existingKey) return existingKey;
       // In-flight lock: concurrent callers share one creation so we never mint duplicate wallets.
@@ -2387,29 +2525,34 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       while (keySaveInFlight) await keySaveInFlight.catch(() => {});
       const prev = get().wallet;
       if (!isTopupForKeyInUse(prev, params.creditKey)) return { applied: false, wallet: prev };
+      const overlapped = params.askedAtSeq !== undefined && params.askedAtSeq !== walletMutationSeq;
       walletMutationSeq += 1;
-      const safeMicros = Math.max(0, Math.round(params.balanceMicros));
+      const answerMicros = Math.max(0, Math.round(params.balanceMicros));
+      const keepShown = overlapped && prev.balanceMicros > answerMicros;
+      const safeMicros = keepShown ? prev.balanceMicros : answerMicros;
       const nextWallet: NotesWalletState = {
         ...prev,
         balanceMicros: safeMicros,
         balanceUsd:
-          params.balanceUsd !== undefined
+          params.balanceUsd !== undefined && !keepShown
             ? Math.max(0, params.balanceUsd)
             : microsToUsd(safeMicros),
         lastSyncedAt: Date.now(),
       };
       set({ wallet: nextWallet, walletInvalid: false, lastError: null });
+      // Not waited for: a store credit applies its balance on the chain that key changes wait on.
+      if (overlapped) get().refreshWalletBalance().catch(() => {});
       await NotesStorage.saveWalletState(nextWallet);
       syncJobPollingTimer();
       return { applied: true, wallet: nextWallet };
     },
 
     async settleTopupInvoice(invoice, status) {
-      const { balanceMicros, balanceUsd } = status;
+      const { balanceMicros, balanceUsd, askedAtSeq } = status;
       const outcome =
         balanceMicros === undefined
           ? await topupKeyOutcome(invoice.creditKey)
-          : await get().applyTopupResult({ creditKey: invoice.creditKey, balanceMicros, balanceUsd });
+          : await get().applyTopupResult({ creditKey: invoice.creditKey, balanceMicros, balanceUsd, askedAtSeq });
       if (outcome.applied) await recordLightningTopup(invoice, status);
       // A record left by a failed delete is polled again: the server credits an invoice once.
       await NotesStorage.removePendingTopup(invoice.invoiceId).catch(() => {});
@@ -2428,7 +2571,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     applyRequestBalance: (request, balanceMicros, balanceUsd) =>
       persistBalanceUpdate(request, balanceMicros, balanceUsd),
 
-    async restoreCreditKey(rawKey) {
+    async restoreCreditKey(rawKey, acceptedRisk) {
       const valid = normalizeCreditKey(rawKey);
       if (!valid) {
         throw new NotesApiError(
@@ -2436,47 +2579,51 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
           "That doesn't look like a valid recovery key. Please paste the full key."
         );
       }
-      const settledOffKeyBefore = topupsSettledOffKey;
-      // Never switches keys under a store credit in progress (see appStoreService.ts).
-      const verified = await appStoreCredits.afterCredits(async () => {
-        const fresh = await getNotesWalletBalanceApi(valid);
-        await putRestoredWalletInUse(fresh);
-        return fresh;
+      return switchToVerifiedKey(valid, async () => {
+        if (acceptedRisk !== undefined) await checkKeyReplacement(valid, acceptedRisk);
       });
-      const wallet = await reconcileRestoredKey(settledOffKeyBefore);
-      get()
-        .refreshArchiveList()
-        .catch(() => {});
-      return wallet.creditKey === valid ? wallet : verified;
     },
 
     async adoptBackupCreditKey(rawKey, mayReplace = () => true) {
-      // Loading sets the wallet and moves `walletMutationSeq`: an adoption begun before it ends
-      // would answer `superseded`, or be overwritten. Nothing is adopted over an unread wallet.
-      if (!get().initialized) await get().initializeNotes();
-      if (!get().initialized) return 'not_saved';
-      // The verification may wait out its timeout while the listener restores a key by hand.
-      const startSeq = walletMutationSeq;
-      try {
-        await get().restoreCreditKey(rawKey);
-        return 'verified';
-      } catch (err) {
-        if (err instanceof NotesApiError && err.code === 'UNAUTHORIZED') return 'unrecognized';
-        // The server knew the key, but this device could not save it: nothing changed.
-        if (err instanceof WalletSaveError) return 'not_saved';
-      }
-      // Offline (or the server failed): the key alone, its balance unknown until a refresh.
       const valid = normalizeCreditKey(rawKey);
       if (!valid) return 'unrecognized';
+      // On the credit chain, right before each switch: any wallet change since the adoption
+      // began wins over the backup, and so does a key it may not replace. So do credits on the
+      // key in use, also ones a balance refresh showed meanwhile (that is no counted change), and
+      // a top-up still pending on it: nobody is asked here.
+      let startSeq = -1;
+      const checkStillWanted = async () => {
+        await requireReadWallet();
+        const pending = await NotesStorage.loadPendingTopups().catch(() => null);
+        const { wallet } = get();
+        if (walletMutationSeq !== startSeq || !mayReplace(wallet.creditKey)) throw new AdoptionSupersededError();
+        const risk = replacementRiskToConfirm(wallet, valid, pending, null);
+        if (!risk) return;
+        if (risk.balanceMicros > 0 || risk.pendingIds?.length) throw new AdoptionSupersededError();
+        if (risk.pendingIds === null) throw new WalletUnreadError();
+      };
       try {
-        return await appStoreCredits.afterCredits(async () => {
-          // Any wallet change since the restore began wins over a key no server confirmed.
-          if (walletMutationSeq !== startSeq || !mayReplace(get().wallet.creditKey)) return 'superseded';
+        // Loading sets the wallet and moves `walletMutationSeq`: an adoption begun before it
+        // ends would answer `superseded`. Nothing is adopted over an unread wallet.
+        await requireReadWallet();
+        startSeq = walletMutationSeq;
+        try {
+          await switchToVerifiedKey(valid, checkStillWanted);
+          return 'verified';
+        } catch (err) {
+          if (err instanceof NotesApiError && err.code === 'UNAUTHORIZED') return 'unrecognized';
+          if (isAdoptionStop(err)) throw err;
+        }
+        // Offline (or the server failed): the key alone, its balance unknown until a refresh.
+        return await appStoreCredits.afterCredits<BackupKeyOutcome>(async () => {
+          await checkStillWanted();
           await putRestoredWalletInUse(unverifiedWallet(get().wallet, valid));
           return 'unverified';
         });
       } catch (err) {
-        if (err instanceof WalletSaveError) return 'not_saved';
+        if (err instanceof AdoptionSupersededError) return 'superseded';
+        // This device could not save the key, or could not read its own: nothing changed.
+        if (isAdoptionStop(err)) return 'not_saved';
         throw err;
       }
     },
@@ -2485,6 +2632,7 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
       // NEVER deletes or locks any stored notes, transcripts, or `.md` files!
       clearAutoCaptureHolds();
       await appStoreCredits.afterCredits(async () => {
+        await requireReadWallet();
         walletMutationSeq += 1;
         const nextWallet: NotesWalletState = {
           ...EMPTY_NOTES_WALLET,
@@ -3855,24 +4003,12 @@ const storeProvider: StoreProvider = isAndroid ? 'google_play' : 'app_store';
 const storePlatform: 'ios' | 'android' = isAndroid ? 'android' : 'ios';
 const storeTopupMethod = isAndroid ? 'google_play' : 'app_store';
 // On Android, enable Play Billing ONLY on Google Play installs (`com.android.vending`):
-// sideloaded / GitHub / Zapstore APKs do not carry Play App Signing keys and show clean Lightning-only.
+// sideloaded / GitHub / Zapstore APKs do not carry Play App Signing keys and offer Lightning only.
 const storeBillingEnabled = isIos ? true : isAndroid ? IS_GOOGLE_PLAY_INSTALL : false;
 
 /** True only when this Android build was installed from Google Play (`com.android.vending`). */
 export function isGooglePlayInstall(): boolean {
   return IS_GOOGLE_PLAY_INSTALL;
-}
-
-/**
- * Whether Lightning credit top-ups are offered in the Credits sheet.
- * Hidden on Google Play Android installs for Google Play Payments Policy compliance;
- * kept enabled on iOS and direct-APK / Zapstore / F-Droid / GrapheneOS Android installs.
- */
-export function showLightningCreditTopups(): boolean {
-  return shouldShowLightningTopups({
-    platform: Platform.OS,
-    isGooglePlayInstall: IS_GOOGLE_PLAY_INSTALL,
-  });
 }
 
 /** Store credit packs (App Store on iOS, Google Play on Android): same wallet as Lightning. */
@@ -3881,19 +4017,23 @@ export const appStoreCredits = createAppStoreService({
   provider: storeProvider,
   storeKit: isAndroid ? playBillingKit : StoreKit,
   wallet: {
+    ready: () => usePineNotesStore.getState().requireReadWallet(),
     ensureWalletKey: () => usePineNotesStore.getState().ensureWalletCreated(),
     activeWalletKey: () => usePineNotesStore.getState().wallet.creditKey,
     applyBalance: (creditKey, balance) =>
       usePineNotesStore.getState().applyTopupResult({ creditKey, ...balance }),
   },
-  exchange: (creditKey, transaction) =>
-    exchangeIapTopupApi({
+  exchange: async (creditKey, transaction) => {
+    const askedAtSeq = walletMutationSeq;
+    const balance = await exchangeIapTopupApi({
       creditKey,
       platform: storePlatform,
       productId: transaction.productId,
       receipt: transaction.jws,
       amountUsd: nominalCreditUsd(transaction.productId),
-    }),
+    });
+    return { ...balance, askedAtSeq };
+  },
   announce: (text) => AccessibilityInfo.announceForAccessibility(text),
   finishedIds: {
     load: () => NotesStorage.loadReportedAppStoreFinishes(),
@@ -3910,7 +4050,7 @@ export const appStoreCredits = createAppStoreService({
             balance.amountMicros > 0
           ? Math.round(balance.amountMicros)
           : Math.round(nominalCreditUsd(transaction.productId) * 1_000_000);
-    return NotesStorage.recordTopup({
+    return logTopup({
       id: `iap:${storePlatform}:${transaction.transactionId}`,
       amountMicros: serverMicros,
       method: storeTopupMethod,
@@ -3918,6 +4058,46 @@ export const appStoreCredits = createAppStoreService({
     });
   },
 });
+
+/**
+ * A Lightning invoice for `amountUsd` on the key in use, saved before anyone can pay it: closing
+ * or restarting the app after paying never strands the credits. Made and saved on the credit
+ * chain (`prepareOtherPayment`), so a key change waits for it, then sees it and warns. The chain
+ * is held for two requests at most, each limited by `NOTES_FETCH_TIMEOUT_MS`. The payment is null
+ * when `stillWanted` turned false before the invoice was asked for.
+ */
+export function quoteLightningTopup(
+  amountUsd: number,
+  stillWanted: () => boolean
+): Promise<OtherPayment<TopupInvoice | null>> {
+  return appStoreCredits.prepareOtherPayment(async (creditKey) => {
+    if (!stillWanted()) return null;
+    const { pricing } = usePineNotesStore.getState().wallet;
+    const created = await createTopupInvoiceApi({ creditKey, amountUsd, pricing });
+    const invoice: TopupInvoice = { ...created, creditKey };
+    try {
+      await NotesStorage.upsertPendingTopup(pendingTopupOf(invoice, creditKey));
+    } catch {
+      throw new Error(TOPUP_NOT_SAVED_MESSAGE);
+    }
+    return invoice;
+  });
+}
+
+const TOPUP_NOT_SAVED_MESSAGE =
+  "We couldn't safely save this payment on your device, so nothing was charged. Please try again.";
+
+function pendingTopupOf(invoice: TopupInvoice, creditKey: string): PendingTopupRecord {
+  const { invoiceId, amountUsd, amountSats, bolt11, checkoutLink, expiresAtMs } = invoice;
+  return { invoiceId, creditKey, amountUsd, amountSats, bolt11, checkoutLink, expiresAtMs, createdAt: Date.now() };
+}
+
+/** A saved invoice as the credits sheet shows it. */
+export function invoiceOfPendingTopup(record: PendingTopupRecord): TopupInvoice {
+  const { invoiceId, creditKey, amountUsd, amountSats, bolt11, checkoutLink, expiresAtMs } = record;
+  const expiresAt = new Date(expiresAtMs).toISOString();
+  return { invoiceId, creditKey, amountUsd, amountSats, bolt11, checkoutLink, expiresAtMs, expiresAt };
+}
 
 export function useAppStoreCredits<T>(selector: (state: AppStoreCreditsState) => T): T {
   return useStore(appStoreCredits.state, selector);

@@ -25,7 +25,7 @@ import {
   shouldScheduleCloudBackupForSettingsChange,
 } from './cloudBackupModel';
 import { Episode, GlobalSettings, Playlist, Podcast } from '../../models/types';
-import { loadPersistedCreditKey } from '../notes/notesStorage';
+import { findMissedCreditKey } from '../notes/notesStorage';
 
 export {
   buildCloudBackupSnapshot,
@@ -90,6 +90,15 @@ async function replaceSnapshotFile(payload: string): Promise<void> {
   deleteQuietly(new File(Paths.document, PREVIOUS_SNAPSHOT_NAME));
 }
 
+/**
+ * The recovery key a backup keeps when the app has none loaded: the one saved on this device,
+ * or, while that can't be read, the one the last backup holds.
+ */
+async function savedCreditKey(): Promise<string | null> {
+  const found = await findMissedCreditKey().catch(() => 'unread' as const);
+  return found === 'unread' ? ((await readCloudBackupSnapshot())?.notesCreditKey ?? null) : found;
+}
+
 export async function writeCloudBackupSnapshot(params: {
   deviceId: string;
   settings: GlobalSettings;
@@ -109,14 +118,9 @@ export async function writeCloudBackupSnapshot(params: {
     return { backedUpAt: now, sizeBytes: 0, written: false };
   }
 
-  const resolvedCreditKey =
-    params.notesCreditKey !== undefined
-      ? params.notesCreditKey
-      : await loadPersistedCreditKey().catch(() => null);
-
   const snapshot = buildCloudBackupSnapshot({
     ...params,
-    notesCreditKey: resolvedCreditKey,
+    notesCreditKey: params.notesCreditKey ?? (await savedCreditKey()),
     nowMs: now,
   });
   const payload = serializeCloudBackupSnapshot(snapshot);

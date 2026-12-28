@@ -60,7 +60,7 @@ Spruce pairs a modular open-source podcast engine with a utilitarian power-user 
 - **Native AirPlay (`modules/pine-system-volume/`)**: native `AVRoutePickerView` AirPlay route picker. The player has no volume slider since 1.0.6: the phone's own buttons set the volume (the module's system-volume functions remain, unused by the player).
 
 ### Notes & Transcripts (`src/engine/notes/`, `src/app/(tabs)/notes.tsx`, `src/app/note/[id].tsx`, `src/app/settings/notes.tsx`)
-- **Optional pay-as-you-go service.** Notes uses `EXPO_PUBLIC_NOTES_API_URL` (default `https://spruceapp.fm/api/notes`). Add Credits funds the same anonymous wallet via the App Store or Lightning on iOS, Google Play Billing on Play installs, and Lightning on other Android installs. See [Store packs](modules/notes.md#store-packs).
+- **Optional pay-as-you-go service.** Notes uses `EXPO_PUBLIC_NOTES_API_URL` (default `https://spruceapp.fm/api/notes`). Add Credits funds the same anonymous wallet via the App Store or Lightning on iOS, Google Play Billing or Lightning on Play installs, and Lightning on other Android installs. See [Store packs](modules/notes.md#store-packs).
 - **Per-Podcast Exclusions (`/settings/notes` & `/podcast/[id]/settings`)**: Toggle `Transcribe Episodes` off for any podcast you never want transcribed; excluded shows are never auto-transcribed or queued while keeping already-completed notes.
 - **Permanent On-Device Ownership & Markdown Export**: Generated notes & transcripts stay on-device forever even at `$0.00` balance, with `/note/[id]` segmented `Notes | Transcript` views, tappable `[MM:SS]` clip playback (`playEpisodeClip`), audio clip export, **Redownload MP3**, **Share `.md`**, and **Copy Markdown** (with remote image beacons stripped).
 

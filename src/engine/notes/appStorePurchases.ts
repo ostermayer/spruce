@@ -123,6 +123,14 @@ export const APP_STORE_COPY = {
     tone: 'warning',
     text: "Couldn't connect right now. Check your connection and try again.",
   },
+  walletUnread: {
+    tone: 'warning',
+    text: "Spruce couldn't read the Recovery Key saved on this device, so nothing was changed. Please try again. If this keeps happening, restart your device.",
+  },
+  storeUnreachable: {
+    tone: 'warning',
+    text: "The App Store didn't answer, so Spruce can't tell whether a purchase is waiting for its credits. Check that you're signed in to the App Store, then try again. If you have a Recovery Key, you can restore it below instead.",
+  },
 } as const satisfies Record<string, AppStoreNotice>;
 
 export type StoreCopy = { readonly [K in keyof typeof APP_STORE_COPY]: AppStoreNotice };
@@ -132,6 +140,10 @@ const GOOGLE_PLAY_COPY: StoreCopy = Object.freeze({
   unverified: {
     tone: 'warning',
     text: "Google Play couldn't verify this purchase, so no credits were added.",
+  },
+  storeUnreachable: {
+    tone: 'warning',
+    text: "Google Play didn't answer, so Spruce can't tell whether a purchase is waiting for its credits. Check that you're signed in to Google Play, then try again. If you have a Recovery Key, you can restore it below instead.",
   },
 });
 
@@ -153,6 +165,7 @@ export interface StoreLabels {
   readonly privacyText: string;
   readonly keyChangeWaitText: string;
   readonly inProgressAlertTitle: string;
+  readonly awaitingKeyTitle: string;
   readonly awaitingKeyText: string;
   readonly newKeyAction: string;
 }
@@ -166,6 +179,7 @@ const APP_STORE_LABELS: StoreLabels = Object.freeze({
   privacyText: APP_STORE_PRIVACY_TEXT,
   keyChangeWaitText: APP_STORE_KEY_CHANGE_WAIT_TEXT,
   inProgressAlertTitle: 'App Store Purchase in Progress',
+  awaitingKeyTitle: 'An App Store Purchase Comes First',
   awaitingKeyText: APP_STORE_AWAITING_KEY_TEXT,
   newKeyAction: APP_STORE_NEW_KEY_ACTION,
 });
@@ -179,6 +193,7 @@ const GOOGLE_PLAY_LABELS: StoreLabels = Object.freeze({
   privacyText: 'Google Play purchases are private. Spruce never sees your name or card.',
   keyChangeWaitText: 'Wait until your Google Play purchase finishes, then try again.',
   inProgressAlertTitle: 'Google Play Purchase in Progress',
+  awaitingKeyTitle: 'A Google Play Purchase Comes First',
   awaitingKeyText:
     'A Google Play purchase is waiting for its credits. Restore your Recovery Key to add them to it, or add them to a new key.',
   newKeyAction: APP_STORE_NEW_KEY_ACTION,
@@ -190,22 +205,6 @@ export function storeCopyFor(provider: StoreProvider = 'app_store'): StoreCopy {
 
 export function storeLabelsFor(provider: StoreProvider = 'app_store'): StoreLabels {
   return provider === 'google_play' ? GOOGLE_PLAY_LABELS : APP_STORE_LABELS;
-}
-
-/**
- * Google Play Payments Policy compliance: builds installed from Google Play MUST use Google Play
- * Billing exclusively for digital credit packs. Direct APK / Zapstore / F-Droid / GrapheneOS
- * Android builds and iOS keep Lightning top-ups available.
- */
-export function shouldShowLightningTopups({
-  platform,
-  isGooglePlayInstall,
-}: {
-  platform: string;
-  isGooglePlayInstall: boolean;
-}): boolean {
-  if (platform === 'android' && isGooglePlayInstall) return false;
-  return true;
 }
 
 /** True for any Spruce credit pack, so a pending purchase still finishes. */
@@ -311,8 +310,55 @@ export function noticeForPurchaseStatus(
   return null;
 }
 
+/** Why no Recovery Key may be made now: it would take a paid purchase's credits before a restore. */
+export type NewKeyBlock = 'purchase_waiting' | 'store_unreachable';
+
+/** What the store said when asked for its purchases; `unavailable`: it can never be asked here. */
+export type StoreAnswer = 'answered' | 'no_answer' | 'unavailable';
+
+/** The code of a store error on a device whose store billing cannot work at all. */
+const STORE_UNAVAILABLE_CODE = 'ERR_BILLING_UNAVAILABLE';
+
+export function storeAnswerForError(err: unknown): StoreAnswer {
+  const code = (err as { code?: unknown } | null | undefined)?.code;
+  return code === STORE_UNAVAILABLE_CODE ? 'unavailable' : 'no_answer';
+}
+
+/**
+ * Whether a device with no Recovery Key may make one. Not while a paid purchase waits for a key,
+ * nor while the store cannot say whether one does. A store that can never be asked here (none on
+ * the device, or `unavailable`) does not block.
+ */
+export function newKeyBlock(check: {
+  waitingPurchases: number;
+  answer: StoreAnswer;
+  storePresent: boolean;
+}): NewKeyBlock | null {
+  if (check.waitingPurchases > 0) return 'purchase_waiting';
+  return check.storePresent && check.answer === 'no_answer' ? 'store_unreachable' : null;
+}
+
+/**
+ * The wallet saved on this device could not be read. No key is made, restored or removed then: a
+ * saved key, with its credits, would be lost.
+ */
+export class WalletUnreadError extends Error {
+  constructor() {
+    super(APP_STORE_COPY.walletUnread.text);
+    this.name = 'WalletUnreadError';
+  }
+}
+
+/** The message when a purchase could not get its Recovery Key. */
+export function noticeForKeyError(err: unknown, provider: StoreProvider): AppStoreNotice {
+  const copy = storeCopyFor(provider);
+  return err instanceof WalletUnreadError ? copy.walletUnread : copy.offline;
+}
+
 export interface CreditedBalance {
   balanceMicros: number;
+  /** The wallet change count when the server was asked: a later change makes this balance old. */
+  askedAtSeq?: number;
   balanceUsd?: number;
   creditedMicros?: number;
   amountMicros?: number;

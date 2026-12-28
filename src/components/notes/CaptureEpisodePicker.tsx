@@ -21,7 +21,11 @@ import {
   NotesApiError,
   usePineNotesStore,
 } from '../../engine/notes/notesService';
-import { ARCHIVED_COPY_CAPTURE_NOTICE, getNotesCaptureBlock } from '../../engine/notes/noteCapture';
+import {
+  ARCHIVED_COPY_CAPTURE_NOTICE,
+  getNotesCaptureBlock,
+  PRIVATE_FEED_CAPTURE_NOTICE,
+} from '../../engine/notes/noteCapture';
 import { selectTopCaptureEpisodes } from '../../engine/notes/capturePickerModel';
 import { hapticNotification } from '../../engine/utils/haptics';
 import { PineTheme } from '../../theme/theme';
@@ -131,10 +135,7 @@ function CaptureEpisodePickerContent({
         return;
       }
       if (block === 'private_feed') {
-        Alert.alert(
-          'Private Episode',
-          'Notes skip private and password-protected feeds to protect your feed login. To allow them, turn off Skip Private / Authenticated Feeds in Notes settings.'
-        );
+        Alert.alert(PRIVATE_FEED_CAPTURE_NOTICE.title, PRIVATE_FEED_CAPTURE_NOTICE.message);
         return;
       }
       if (!(await confirmNotesCaptureCost(input))) return;

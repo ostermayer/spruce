@@ -7,7 +7,7 @@ Spruce combines a clean, utilitarian power-user mobile interface with **Smart Sp
 - **Website**: [https://spruceapp.fm](https://spruceapp.fm)
 - **Source**: [https://github.com/ostermayer/spruce](https://github.com/ostermayer/spruce)
 - **Android FOSS Release (Zapstore)**: [Zapstore](https://zapstore.dev) (`zapstore.yaml`)
-- **Pricing.** Spruce is free and open source on iOS, Google Play and Zapstore, with no upfront fee, unlock, subscriptions, ads or tracking. Only **Notes & Transcripts** and **Archive Mode** use prepaid credits. Add credits through the App Store or Lightning on iOS, Google Play Billing on Play installs, or Lightning on other Android installs. Your existing notes remain available at a zero balance.
+- **Pricing.** Spruce is free and open source on iOS, Google Play and Zapstore, with no upfront fee, unlock, subscriptions, ads or tracking. Only **Notes & Transcripts** and **Archive Mode** use prepaid credits. Add credits through the App Store or Lightning on iOS, Google Play Billing or Lightning on Play installs, or Lightning on other Android installs. Your existing notes remain available at a zero balance.
 - **Changelog**: [`CHANGELOG.md`](./CHANGELOG.md)
 
 ---
@@ -25,7 +25,7 @@ Spruce combines a clean, utilitarian power-user mobile interface with **Smart Sp
 ### 2. Automatic Notes & Transcripts
 - **Never Forget What You Learned While Listening**: Optional pay-as-you-go service (`spruceapp.fm`) that generates ad-free searchable transcripts and structured Markdown notes for your episodes — with zero user accounts, zero tracking, and zero listening logs.
 - **Permanent On-Device Ownership**: All generated notes and transcripts are stored permanently on your device (and included in iCloud / Google Device Backup). **Notes never disappear if your balance reaches `$0.00`** — existing notes, transcripts, offline local search, and Markdown `.md` exports stay available forever.
-- **Per-Podcast Controls**: Dedicated top-level **Notes & Transcripts** settings screen (`More → Notes & Transcripts` and `Settings → Notes & Transcripts`) plus a per-podcast **Transcribe Episodes** toggle so you can exclude any show you never want transcribed. Private/authenticated feeds are skipped automatically.
+- **Per-Podcast Controls**: Dedicated top-level **Notes & Transcripts** settings screen (`More → Notes & Transcripts` and `Settings → Notes & Transcripts`) plus a per-podcast **Transcribe Episodes** toggle so you can exclude any show you never want transcribed. Private feeds work too when the episode's file opens without a saved password: Spruce sends its audio or video link, which can include your personal access code, but not the feed address or saved login. **Skip Private / Authenticated Feeds** (off by default) leaves out the feeds Spruce recognizes as private.
 - **Portable Markdown `.md` Exports**: Structured YAML frontmatter (`generator: "Spruce"`, `tags: [podcast, spruce-notes, ...]`), `## My Notes`, `## TL;DR`, timestamped `## Key Highlights`, `## Books, Tools & People Mentioned`, `## Important Links & Resources`, `## Figures, Stats & Notable Quotes`, and ad-free `## Full Transcript` (with remote image tracking beacons stripped). Export via Share `.md`, Export All, or Copy Markdown.
 - **Natural-Language Search ("Ask Your Notes") & Audio Clips**: Ask natural-language questions via keyboard or private on-device **Voice Search**, jump straight to `[MM:SS]` timestamps, export short audio clips, correlate Bookmarks to Notes, and redownload deleted MP3s in one tap.
 

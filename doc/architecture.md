@@ -167,7 +167,7 @@ Every text in `src/` uses `Text` and `TextInput` from `src/components/ScaledText
 
 ```
 usePineStore (120 s listened, or finished) ──> usePineNotesStore.onEpisodeListened()
-   │ shouldAutoQueueEpisodeForNotes: Automatic Notes on, credits, not private, not excluded
+   │ shouldAutoQueueEpisodeForNotes: Automatic Notes on, credits, not excluded, not private while Skip Private Feeds is on
    ▼
 lookupEpisodeNoteApi / queueEpisodeNoteApi ──HTTPS──> notes server /api/notes/lookup, /queue
    ▼

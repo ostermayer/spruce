@@ -1,6 +1,6 @@
-# Google Play Store submission checklist (Android 1.0.6, `versionCode` 13)
+# Google Play Store submission checklist (Android 1.0.6, `versionCode` 15)
 
-The Google Play Console steps are completed by hand. This checklist covers Spruce on Android (`com.spruceapp.player`, `version` `1.0.6`, `android.versionCode` `13` in `app.json`) and stays 100% consistent with [app-store-submission.md](app-store-submission.md) and the [privacy policy](https://spruceapp.fm/privacy/). Background: [decisions.md](decisions.md) ADR-021 (free app; paid Notes & Archive credits), ADR-029 (StoreKit credits), ADR-033 (IAP refunds and stale top-up claims), ADR-036 (cross-platform release sync), and ADR-037 (Google Play Billing & Play-installer Payments Policy gating).
+The Google Play Console steps are completed by hand. This checklist covers Spruce on Android (`com.spruceapp.player`, `version` `1.0.6`, `android.versionCode` `15` in `app.json`) and stays 100% consistent with [app-store-submission.md](app-store-submission.md) and the [privacy policy](https://spruceapp.fm/privacy/). Background: [decisions.md](decisions.md) ADR-021 (free app; paid Notes & Archive credits), ADR-029 (StoreKit credits), ADR-033 (IAP refunds and stale top-up claims), ADR-036 (cross-platform release sync), and ADR-037 (Google Play Billing & Play-installer Payments Policy gating).
 
 ---
 
@@ -9,7 +9,7 @@ The Google Play Console steps are completed by hand. This checklist covers Spruc
 Follow these rules across the Main store listing, release notes, graphic assets, and Play Console review notes (mirroring [app-store-submission.md](app-store-submission.md) §7):
 
 - **Never name any AI vendor or model** anywhere in public copy, screenshots, What's New, or Play Console review notes. Say `"a third-party AI service"` or describe the user-facing feature.
-- **Never mention Lightning, Bitcoin, Nostr, or alternative payment rails** in Google Play public listing copy, screenshots, or Play Console review notes. Android builds installed from Google Play (`com.android.vending`) strictly use Google Play Billing for credit packs and hide Lightning top-ups in accordance with Google Play's Payments Policy (ADR-037).
+- **Never mention Lightning, Bitcoin, Nostr, or alternative payment rails** in Google Play public listing copy or screenshots. In the app, Google Play installs offer Google Play Billing and, below it, Lightning (ADR-037, owner's decision of 2026-12-28). Never tell Google that Google Play Billing is the only way to pay: if a form or a reviewer asks, answer truthfully.
 - **Never put currency symbols (`$`) or dollar amounts** inside In-App Product display names or descriptions.
 - **Avoid competitor / third-party platform trademarks** (no Apple, iOS, iPhone, YouTube, etc.) in Google Play public listing copy.
 - **Search feature name:** Always call the online search augmentation feature **Super Search**.
@@ -33,7 +33,7 @@ Complete every item under **Dashboard → Set up your app** (and **Policy and pr
 - **Selection:** **All functionality in my app is available without any access restrictions.**
 - **Why (no credentials needed):** Spruce requires no user account, sign-in, or demo credentials. Core podcast playback, offline downloads, smart playlists, OPML import/export, personal My Notes, and Super Search work immediately out of the box.
 - **If Play Console asks about login screens found during automated review** (copy/paste note):
-  > Spruce requires no Spruce account or sign-in. All core podcast features work immediately on launch. Two optional settings screens accept credentials strictly for external, user-chosen third-party services: (1) **More → Device Sync → gPodder / Nextcloud** lets users connect to their own self-hosted gPodder or Nextcloud server, and (2) **Add → Add Feed by URL** optionally accepts HTTP Basic Auth credentials for private subscriber RSS feeds hosted by third-party podcast publishers. Neither is a Spruce account wall. Optional **Notes & Transcripts** and **Archive** credits use an automatic anonymous recovery key with Google Play Billing (no sign-in required).
+  > Spruce requires no Spruce account or sign-in. All core podcast features work immediately on launch. Two optional settings screens accept credentials strictly for external, user-chosen third-party services: (1) **More → Device Sync → gPodder / Nextcloud** lets users connect to their own self-hosted gPodder or Nextcloud server, and (2) **Add → Add Feed by URL** optionally accepts HTTP Basic Auth credentials for private subscriber RSS feeds hosted by third-party podcast publishers. Neither is a Spruce account wall. Optional **Notes & Transcripts** and **Archive** credits use an automatic anonymous recovery key (no sign-in required).
 
 ### 2.3 Ads
 
@@ -51,7 +51,7 @@ Complete every item under **Dashboard → Set up your app** (and **Policy and pr
 | Violence, Fear, Sexuality, Simulated Gambling, Controlled Substances, Crude Humor, Profanity (built-in app content) | **No** | Spruce ships zero built-in editorial content; listeners subscribe to third-party public RSS feeds. |
 | User interaction (users interactively exchange content/messages with other users inside the app) | **No** | No social feed, comments, chat, or hosted user-generated content. Device Sync is encrypted private P2P between the user's own devices. |
 | Shares users' current physical location with other users | **No** | Location is never requested or collected. |
-| Allows users to purchase digital goods | **Yes** | Optional consumable credit packs for Notes & Transcripts and Archive via Google Play Billing. |
+| Allows users to purchase digital goods | **Yes** | Optional consumable credit packs for Notes & Transcripts and Archive via Google Play Billing; Lightning is offered below them. |
 | Web browser / search engine | **No** | Dedicated RSS/Atom podcast client and directory search, not a general-purpose web browser. |
 | Primarily a streaming/aggregator app providing access to unrestricted third-party online media | **Yes** *(if asked by IARC)* | Podcast directories and user-added RSS feeds can include shows with mature/explicit language; answering **Yes** ensures IARC assigns an accurate rating (typically Teen / PEGI 12 / Parental Guidance) rather than under-rating explicit third-party podcasts. |
 
@@ -69,7 +69,7 @@ Complete every item under **Dashboard → Set up your app** (and **Policy and pr
 | **COVID-19 contact tracing and status apps** | **My app is not a publicly available COVID-19 contact tracing or status app** | N/A. |
 | **Government apps** | **No** | Independent open-source app (`GPL-3.0`), not affiliated with any government entity. |
 | **Health apps** | **My app does not have any health features** | Audio/video podcast player only. |
-| **Financial features** | **My app doesn't provide any financial features** | Spruce holds no user funds and offers no banking, lending, exchange, or payment-processing service. Optional credit packs are standard Google Play Billing in-app purchases for app functionality. |
+| **Financial features** | **My app doesn't provide any financial features** | Spruce holds no user funds and offers no banking, lending, exchange, or payment-processing service. Optional credits pay for app features only, and are bought with Google Play Billing or from the listener's own Lightning wallet app. |
 | **Advertising ID** | **No** | Spruce does not declare `com.google.android.gms.permission.AD_ID` and uses zero ad or analytics SDKs. |
 | **Foreground service permissions** *(Android 14+ / API 34+)* | `FOREGROUND_SERVICE_MEDIA_PLAYBACK` — **Media playback** | Required solely to play audio and video podcasts in the background with system media notification and lock-screen controls (`app.json` `android.permissions`). If Play Console requests a video link, record a 10-second clip showing an episode playing, returning to the Android home screen, and pausing/resuming from the media notification. |
 
@@ -187,7 +187,7 @@ YOUR DATA, EVERYWHERE
 100% free and open source (GPL-3.0). Learn more at https://spruceapp.fm
 ```
 
-#### Release notes — 1.0.6 / `versionCode` 13 *(466 / 500 characters)*
+#### Release notes — 1.0.6 / `versionCode` 15 *(466 / 500 characters)*
 
 ```text
 • App icons: five pictures in six colors.
@@ -263,7 +263,7 @@ There is no "consumable" setting: Spruce consumes each pack after it adds the cr
 
 ## 6. Google Play Billing readiness
 
-Before review, use a license tester to complete the purchase and refund checks in section 8.2. Check that a Play install offers only Google Play for credits. Install the direct APK separately and confirm that it offers Lightning only (ADR-037).
+Before review, use a license tester to complete the purchase and refund checks in section 8.2. Check that a Play install offers the Google Play packs and, below them, Lightning. Install the direct APK separately and confirm that it offers Lightning only (ADR-037).
 
 Coordinate the test window with the service owner. Close it after review.
 
@@ -271,11 +271,11 @@ Coordinate the test window with the service owner. Close it after review.
 
 ## 7. Play Console Review Notes (Draft)
 
-Use this text if Play Console prompts for reviewer instructions (no AI vendor names, no dollar amounts in pack names, no alternative payment mentions):
+Use this text if Play Console prompts for reviewer instructions (no AI vendor names, no dollar amounts in pack names):
 
 > Spruce is a free, open-source podcast player. No account, login, demo credentials, or special hardware are required. Core podcast playback, offline downloads, smart playlists, personal My Notes, OPML import/export, and Super Search work immediately with no purchase required.
 >
-> Notes & Transcripts is an optional paid feature that creates an episode transcript and structured notes (via our server and a third-party AI service) and stores them permanently on the device. The same credits pay for optional Archive Mode, which keeps a private copy of downloaded episodes. Credits are consumable Google Play In-App Purchases tied to an anonymous recovery key created automatically on first purchase (removable at any time in More → Notes & Transcripts → Add Credits).
+> Notes & Transcripts is an optional paid feature that creates an episode transcript and structured notes (via our server and a third-party AI service) and stores them permanently on the device. The same credits pay for optional Archive Mode, which keeps a private copy of downloaded episodes. Credits can be bought as consumable Google Play In-App Purchases and are tied to an anonymous recovery key created automatically on first purchase (removable at any time in More → Notes & Transcripts → Add Credits).
 >
 > To test purchasing credits:
 > 1. Open the More tab → Notes & Transcripts → Add Credits.
@@ -294,7 +294,7 @@ Use this text if Play Console prompts for reviewer instructions (no AI vendor na
 
 ### 8.1 Android App Bundle (`.aab`) & Play App Signing
 
-1. Bump `android.versionCode` in `app.json` for every upload to Google Play (currently `13`, `version` `"1.0.6"`).
+1. Bump `android.versionCode` in `app.json` for every upload to Google Play (currently `15`, `version` `"1.0.6"`).
 2. Enroll in **Play App Signing** when creating the app in Play Console and keep your upload keystore backed up safely offline (never commit keystores or passwords to git).
 3. Regenerate the clean Android project and verify zero TypeScript, lint, or test failures before building:
    ```bash

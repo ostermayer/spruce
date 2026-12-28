@@ -118,15 +118,16 @@ export async function finishTransaction(transactionId: string): Promise<boolean>
   }
 }
 
-/** Verified transactions that were paid for but not finished yet. */
+/**
+ * Verified transactions that were paid for but not finished yet. Empty without the native
+ * module. Rejects when StoreKit could not be asked: that is never an empty list, as a paid
+ * purchase may be waiting.
+ */
 export async function unfinishedTransactions(): Promise<StoreTransaction[]> {
   if (!nativeModule) return [];
-  try {
-    const raw = await nativeModule.unfinishedTransactions();
-    return raw.map(toStoreTransaction).filter((t): t is StoreTransaction => t !== null);
-  } catch {
-    return [];
-  }
+  const raw = await nativeModule.unfinishedTransactions();
+  if (!Array.isArray(raw)) throw new Error('StoreKit gave no list of purchases.');
+  return raw.map(toStoreTransaction).filter((t): t is StoreTransaction => t !== null);
 }
 
 /**
