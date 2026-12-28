@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Better ad times for episodes you already have**: when you next play or download an episode whose ads Spruce found earlier, it checks once for more exact times. Until they arrive, Smart Skip keeps using the times it has.
 
+### Fixed
+
+- **Add Credits now says how private feeds work**: the screen said private feeds are skipped. In fact Notes and Archive work with them, unless you turn on Skip Private / Authenticated Feeds. Spruce sends the episode's audio link and details, never your feed address or login.
+
 ## [1.0.6] - 2026-12-26
 
 ### Added

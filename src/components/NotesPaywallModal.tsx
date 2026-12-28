@@ -1508,8 +1508,21 @@ function NotesCreditsModalBody({
                   No Accounts, No Tracking
                 </Text>
                 <Text style={[styles.promiseBody, { color: theme.colors.textSecondary }]}>
-                  No email and no login. Private and subscriber feeds are skipped automatically.
-                  Your balance is tied only to a private Recovery Key.
+                  No email and no login. Your balance is tied only to a private Recovery Key.
+                </Text>
+              </View>
+            </View>
+
+            <View style={[styles.promiseRow, { marginTop: 12 }]}>
+              <Ionicons name="lock-closed-outline" size={18} color={theme.colors.accent} />
+              <View style={{ flex: 1 }}>
+                <Text style={[styles.promiseTitle, { color: theme.colors.text }]}>
+                  Private Feeds Work Too
+                </Text>
+                <Text style={[styles.promiseBody, { color: theme.colors.textSecondary }]}>
+                  For Notes and Archive, Spruce sends the episode&apos;s audio link and details, never
+                  your feed address or login. To leave private feeds out, turn on Skip Private /
+                  Authenticated Feeds in Notes &amp; Transcripts settings.
                 </Text>
               </View>
             </View>

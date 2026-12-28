@@ -1310,7 +1310,7 @@ export interface PineNotesStoreState {
    * Called automatically when a user listens to / finishes an episode.
    * - Automatic notes on + active credits: dedup cache lookup, then a transcription job.
    * - Automatic notes off, or zero credits: nothing is queued (ZERO server traffic).
-   * - Private feeds & excluded shows: skipped automatically.
+   * - Excluded shows, and private feeds while Skip Private Feeds is on (off by default): nothing is queued.
    */
   onEpisodeListened: (
     input: EpisodeCaptureInput,
@@ -1623,7 +1623,7 @@ function notesCaptureBlockError(block: NotesCaptureBlock): NotesApiError {
   }
   return new NotesApiError(
     'INVALID_INPUT',
-    'Private, password-protected, or local media episodes are skipped by default to protect your feed credentials.'
+    'Skip Private / Authenticated Feeds is on, so this episode was not sent. To make notes for it, turn that off in Notes & Transcripts settings.'
   );
 }
 
