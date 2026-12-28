@@ -388,7 +388,7 @@ Date: 2026-12-05.
 
 **Context.** A listener should be able to spend credits on Notes & Transcripts and Archive regardless of how they added them.
 
-**Decision.** On iOS, Add Credits offers StoreKit 2 consumables and Lightning for the same anonymous wallet. The app shows the store’s localized price alongside the credit amount. The three products `com.spruceapp.player.credits.small`, `.medium` and `.large` add US$5, US$10 and US$25 respectively. Android installs from Google Play offer Play Billing only. Other Android installs offer Lightning only.
+**Decision.** On iOS, Add Credits offers StoreKit 2 consumables and Lightning for the same anonymous wallet. The app shows the store’s localized price alongside the credit amount. The three products `com.spruceapp.player.credits.small`, `.medium` and `.large` add US$5, US$10 and US$25 respectively. Android installs from Google Play offer Play Billing and Lightning. Other Android installs offer Lightning only.
 
 **Consequences.** The app submits the signed iOS transaction to `/topup/iap`. It finishes a credited transaction or a final rejection (refunded, claimed elsewhere or failed verification). It keeps an unknown product, a pending claim or a temporary failure unfinished for retry. Without an active Recovery Key, the purchase waits for the listener to restore a key or choose a new one.
 
@@ -498,11 +498,13 @@ Date: 2026-12-09.
 
 Date: 2026-12-11.
 
+**Status.** Updated 2026-12-28 (owner's decision): Google Play installs offer Lightning next to Play Billing, as iOS does (ADR-029). Until 1.0.6 build 13 they hid it.
+
 **Context.** Android users install Spruce from Google Play, direct APKs and other stores. The installer determines the available payment method. This replaces the Android behavior described in the original ADR-029.
 
 **Decision.** The local `modules/spruce-play-billing` module uses Google Play Billing Library 8.0.0 and implements the same purchase, update, replay and finish interface as `modules/spruce-storekit`. `notesService.ts` checks `PlayBilling.isInstalledFromGooglePlay()` once at startup.
 
-- Google Play (`com.android.vending`) installs enable Play Billing, record purchases as `google_play` and hide Lightning top-ups. The app skips Lightning invoice reconciliation on those installs.
+- Google Play (`com.android.vending`) installs enable Play Billing, record its purchases as `google_play`, and offer Lightning below the packs.
 - Other Android installs, including direct APKs and Zapstore, offer Lightning top-ups only. Having Google Play Services installed does not select Play Billing.
 
 **Consequences.** One Android build supports both paths. A Play purchase credits the same anonymous wallet as the other payment methods. Consumption follows the finish rules in ADR-029. Pending purchases stay unconsumed for retry. See [Google Play submission](google-play-submission.md) for release checks and ADR-045 for pack values.

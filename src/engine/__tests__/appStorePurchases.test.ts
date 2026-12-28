@@ -21,7 +21,6 @@ import {
   noticeForPurchaseStatus,
   orderAppStoreProducts,
   outcomeForCreditError,
-  shouldShowLightningTopups,
   storeCopyFor,
   storeLabelsFor,
   StoreProvider,
@@ -1496,15 +1495,6 @@ describe('Google Play Billing: copy, labels, policy gating, and service flow', (
     for (const text of [...Object.values(iosCopy).map((n) => n.text), ...Object.values(iosLabels)]) {
       assert.doesNotMatch(text, /google play/i, `unexpected Google Play copy in iOS text: ${text}`);
     }
-  });
-
-  it('shouldShowLightningTopups enforces Google Play Payments Policy while keeping iOS and sideload APKs intact', () => {
-    assert.equal(shouldShowLightningTopups({ platform: 'android', isGooglePlayInstall: true }), false);
-    assert.equal(shouldShowLightningTopups({ platform: 'android', isGooglePlayInstall: false }), true);
-    assert.equal(shouldShowLightningTopups({ platform: 'ios', isGooglePlayInstall: false }), true);
-    assert.equal(shouldShowLightningTopups({ platform: 'ios', isGooglePlayInstall: true }), true);
-    assert.equal(shouldShowLightningTopups({ platform: 'web', isGooglePlayInstall: false }), true);
-    assert.equal(shouldShowLightningTopups({ platform: 'web', isGooglePlayInstall: true }), true);
   });
 
   it('runs the full Google Play purchase -> server credit -> consume -> replay -> refund -> claimed-elsewhere lifecycle', async () => {

@@ -192,22 +192,6 @@ export function storeLabelsFor(provider: StoreProvider = 'app_store'): StoreLabe
   return provider === 'google_play' ? GOOGLE_PLAY_LABELS : APP_STORE_LABELS;
 }
 
-/**
- * Google Play Payments Policy compliance: builds installed from Google Play MUST use Google Play
- * Billing exclusively for digital credit packs. Direct APK / Zapstore / F-Droid / GrapheneOS
- * Android builds and iOS keep Lightning top-ups available.
- */
-export function shouldShowLightningTopups({
-  platform,
-  isGooglePlayInstall,
-}: {
-  platform: string;
-  isGooglePlayInstall: boolean;
-}): boolean {
-  if (platform === 'android' && isGooglePlayInstall) return false;
-  return true;
-}
-
 /** True for any Spruce credit pack, so a pending purchase still finishes. */
 export function isAppStoreCreditProduct(productId: string): boolean {
   return Object.prototype.hasOwnProperty.call(NOMINAL_CREDIT_USD, productId);

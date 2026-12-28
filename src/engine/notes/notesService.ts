@@ -57,7 +57,7 @@ import { keepLocalArchiveDetails } from './archiveShows';
 import { archiveLibrary } from './archiveLibrary';
 import { captureEpisodeKey, libraryEpisodeKey } from './archiveIdentity';
 import { AppStoreCreditsState, AppStoreKit, createAppStoreService } from './appStoreService';
-import { nominalCreditUsd, shouldShowLightningTopups, StoreProvider } from './appStorePurchases';
+import { nominalCreditUsd, StoreProvider } from './appStorePurchases';
 import {
   AdTimestampsLookupResult,
   applyServerNoteToLocal,
@@ -2282,7 +2282,6 @@ export const usePineNotesStore = create<PineNotesStoreState>((set, get) => {
     },
 
     async reconcilePendingTopups() {
-      if (!showLightningCreditTopups()) return { settledCount: 0 };
       if (reconcileTopupsRun) return { settledCount: 0 };
       if (NotesStorage.hasPendingTopupsHint() === false) return { settledCount: 0 };
       const run = reconcileAllPendingTopups().catch(() => ({ settledCount: 0 }));
@@ -3855,24 +3854,12 @@ const storeProvider: StoreProvider = isAndroid ? 'google_play' : 'app_store';
 const storePlatform: 'ios' | 'android' = isAndroid ? 'android' : 'ios';
 const storeTopupMethod = isAndroid ? 'google_play' : 'app_store';
 // On Android, enable Play Billing ONLY on Google Play installs (`com.android.vending`):
-// sideloaded / GitHub / Zapstore APKs do not carry Play App Signing keys and show clean Lightning-only.
+// sideloaded / GitHub / Zapstore APKs do not carry Play App Signing keys and offer Lightning only.
 const storeBillingEnabled = isIos ? true : isAndroid ? IS_GOOGLE_PLAY_INSTALL : false;
 
 /** True only when this Android build was installed from Google Play (`com.android.vending`). */
 export function isGooglePlayInstall(): boolean {
   return IS_GOOGLE_PLAY_INSTALL;
-}
-
-/**
- * Whether Lightning credit top-ups are offered in the Credits sheet.
- * Hidden on Google Play Android installs for Google Play Payments Policy compliance;
- * kept enabled on iOS and direct-APK / Zapstore / F-Droid / GrapheneOS Android installs.
- */
-export function showLightningCreditTopups(): boolean {
-  return shouldShowLightningTopups({
-    platform: Platform.OS,
-    isGooglePlayInstall: IS_GOOGLE_PLAY_INSTALL,
-  });
 }
 
 /** Store credit packs (App Store on iOS, Google Play on Android): same wallet as Lightning. */

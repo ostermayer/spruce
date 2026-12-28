@@ -45,7 +45,6 @@ import {
   TopupInvoice,
   TopupInvoiceStatus,
   appStoreCredits,
-  showLightningCreditTopups,
   useAppStoreCredits,
   usePineNotesStore,
 } from '../engine/notes/notesService';
@@ -210,7 +209,6 @@ function NotesCreditsModalBody({
 }) {
   const insets = useSafeAreaInsets();
   const storeLabels = storeLabelsFor(appStoreCredits.provider);
-  const canUseLightningTopups = showLightningCreditTopups();
 
   const wallet = usePineNotesStore((s) => s.wallet);
   const isRefreshingBalance = usePineNotesStore((s) => s.isRefreshingBalance);
@@ -336,48 +334,46 @@ function NotesCreditsModalBody({
     if (!justOpened) return;
 
     const store = usePineNotesStore.getState();
-    if (canUseLightningTopups) {
-      store
-        .reconcilePendingTopups()
-        .then(async (rec) => {
-          if (!mountedRef.current || !visibleRef.current) return;
-          if (rec.settledCount > 0) {
-            onTopupCompletedRef.current?.(usePineNotesStore.getState().wallet);
-            return;
+    store
+      .reconcilePendingTopups()
+      .then(async (rec) => {
+        if (!mountedRef.current || !visibleRef.current) return;
+        if (rec.settledCount > 0) {
+          onTopupCompletedRef.current?.(usePineNotesStore.getState().wallet);
+          return;
+        }
+        // Restore any still-active pending Lightning invoice across app restarts!
+        if (!invoiceRef.current) {
+          const pending = await NotesStorage.loadPendingTopups().catch(() => []);
+          if (!mountedRef.current || !visibleRef.current || invoiceRef.current) return;
+          const activePending = pendingTopupToResume(
+            pending,
+            usePineNotesStore.getState().wallet.creditKey,
+            Date.now()
+          );
+          if (activePending) {
+            const restoredInv: TopupInvoice = {
+              invoiceId: activePending.invoiceId,
+              bolt11: activePending.bolt11,
+              amountSats: activePending.amountSats,
+              amountUsd: activePending.amountUsd,
+              expiresAt: new Date(activePending.expiresAtMs).toISOString(),
+              expiresAtMs: activePending.expiresAtMs,
+              checkoutLink: activePending.checkoutLink,
+              creditKey: activePending.creditKey,
+            };
+            invoiceRef.current = restoredInv;
+            setInvoice(restoredInv);
+            setInvoiceStatus('New');
+            setRemainingMs(Math.max(0, restoredInv.expiresAtMs - Date.now()));
+            setPhase('invoice_ready');
           }
-          // Restore any still-active pending Lightning invoice across app restarts!
-          if (!invoiceRef.current) {
-            const pending = await NotesStorage.loadPendingTopups().catch(() => []);
-            if (!mountedRef.current || !visibleRef.current || invoiceRef.current) return;
-            const activePending = pendingTopupToResume(
-              pending,
-              usePineNotesStore.getState().wallet.creditKey,
-              Date.now()
-            );
-            if (activePending) {
-              const restoredInv: TopupInvoice = {
-                invoiceId: activePending.invoiceId,
-                bolt11: activePending.bolt11,
-                amountSats: activePending.amountSats,
-                amountUsd: activePending.amountUsd,
-                expiresAt: new Date(activePending.expiresAtMs).toISOString(),
-                expiresAtMs: activePending.expiresAtMs,
-                checkoutLink: activePending.checkoutLink,
-                creditKey: activePending.creditKey,
-              };
-              invoiceRef.current = restoredInv;
-              setInvoice(restoredInv);
-              setInvoiceStatus('New');
-              setRemainingMs(Math.max(0, restoredInv.expiresAtMs - Date.now()));
-              setPhase('invoice_ready');
-            }
-          }
-        })
-        .catch(() => {});
-    }
+        }
+      })
+      .catch(() => {});
 
     store.refreshWalletBalance().catch(() => {});
-  }, [visible, canUseLightningTopups]);
+  }, [visible]);
 
   // Each App Store purchase credited to this key counts once, wherever it came from (the
   // purchase, the replay on open, an Ask to Buy approval). Only the sheet on screen reports it.
@@ -452,7 +448,7 @@ function NotesCreditsModalBody({
   const effectiveAmountUsd = customAmount.status === 'ok' ? customAmount.amountUsd : selectedUsd;
 
   const startLightningTopup = useCallback(async () => {
-    if (!canUseLightningTopups || customAmountError) return;
+    if (customAmountError) return;
     const amount = effectiveAmountUsd;
     const { minUsd, maxUsd } = topupBounds;
     if (!Number.isFinite(amount) || amount < minUsd || amount > maxUsd) {
@@ -546,12 +542,12 @@ function NotesCreditsModalBody({
       );
       setPhase('error');
     }
-  }, [canUseLightningTopups, customAmountError, effectiveAmountUsd, topupBounds, topupRangeLabel]);
+  }, [customAmountError, effectiveAmountUsd, topupBounds, topupRangeLabel]);
 
   const checkInvoiceStatus = useCallback(
     async (manual = false, expireIfUnsettled = false) => {
       const activeInv = invoiceRef.current;
-      if (!canUseLightningTopups || !activeInv || pollInFlightRef.current) return;
+      if (!activeInv || pollInFlightRef.current) return;
 
       // Checked after every await: a key change or a new quote takes the invoice off the sheet,
       // and an answer for it then changes nothing (the sheet's own reset says why). A close
@@ -638,11 +634,11 @@ function NotesCreditsModalBody({
         }
       }
     },
-    [settleTopupInvoice, canUseLightningTopups]
+    [settleTopupInvoice]
   );
 
   useEffect(() => {
-    if (!canUseLightningTopups || !visible || phase !== 'invoice_ready' || !invoice) return;
+    if (!visible || phase !== 'invoice_ready' || !invoice) return;
 
     let pollTimer: ReturnType<typeof setInterval> | null = null;
     let countdownTimer: ReturnType<typeof setInterval> | null = null;
@@ -702,7 +698,7 @@ function NotesCreditsModalBody({
       stopTimers();
       appSub.remove();
     };
-  }, [canUseLightningTopups, visible, phase, invoice, checkInvoiceStatus]);
+  }, [visible, phase, invoice, checkInvoiceStatus]);
 
   const handlePayWithWallet = useCallback(async () => {
     if (!invoice) return;
@@ -779,9 +775,7 @@ function NotesCreditsModalBody({
 
     const current = usePineNotesStore.getState().wallet;
     if (current.creditKey && current.creditKey !== normalized) {
-      const pending = canUseLightningTopups
-        ? await NotesStorage.loadPendingTopups().catch(() => [])
-        : [];
+      const pending = await NotesStorage.loadPendingTopups().catch(() => []);
       const hasPendingForCurrent = pending.some((p) => p.creditKey === current.creditKey);
       const risk = keyReplacementRisk(current, hasPendingForCurrent);
       if (risk) {
@@ -810,7 +804,7 @@ function NotesCreditsModalBody({
       }
     }
     await performRestore(normalized);
-  }, [restoreKeyInput, performRestore, copyTextSafe, storeLabels, canUseLightningTopups]);
+  }, [restoreKeyInput, performRestore, copyTextSafe, storeLabels]);
 
   const handleDisconnectKey = useCallback(() => {
     if (appStoreCredits.isPurchaseInFlight()) {
@@ -980,16 +974,14 @@ function NotesCreditsModalBody({
             />
           ) : null}
 
-          {canUseLightningTopups ? (
-            <>
-              {appStoreCredits.enabled ? (
-                <Text
-                  style={[styles.paymentHeading, { color: theme.colors.text }]}
-                  accessibilityRole="header"
-                >
-                  Pay with Lightning
-                </Text>
-              ) : null}
+          {appStoreCredits.enabled ? (
+            <Text
+              style={[styles.paymentHeading, { color: theme.colors.text }]}
+              accessibilityRole="header"
+            >
+              Pay with Lightning
+            </Text>
+          ) : null}
 
               {/* SETTLED CONFIRMATION */}
               {phase === 'settled' ? (
@@ -1473,8 +1465,6 @@ function NotesCreditsModalBody({
                 </TouchableOpacity>
               </View>
             </View>
-          ) : null}
-            </>
           ) : null}
 
           {/* PERMANENT OWNERSHIP & PRIVACY PROMISE */}

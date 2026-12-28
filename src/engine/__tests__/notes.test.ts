@@ -4020,6 +4020,8 @@ interface NotesRuntimeHarness {
     /** Calls to the native module's cancel and release; `hashFails`: the next hashes fail. */
     audioAlignCancels?: number;
     hashFails?: boolean;
+    /** The app runs on Android, installed from Google Play (read when the app starts). */
+    googlePlayInstall?: boolean;
     audioAlignReleases?: number;
   };
   notesStorage: {
@@ -4390,7 +4392,7 @@ function createNotesRuntimeHarness(): NotesRuntimeHarness {
       },
     },
     'react-native': {
-      Platform: { OS: 'ios' },
+      Platform: { OS: pineStoreState.googlePlayInstall ? 'android' : 'ios' },
       AppState: appState,
       AccessibilityInfo: { announceForAccessibility: () => {} },
       Alert: {
@@ -4490,7 +4492,7 @@ function createNotesRuntimeHarness(): NotesRuntimeHarness {
       if (spec.endsWith('modules/spruce-play-billing')) {
         return {
           isPlayBillingAvailable: () => false,
-          isInstalledFromGooglePlay: () => false,
+          isInstalledFromGooglePlay: () => Boolean(pineStoreState.googlePlayInstall),
           loadProducts: async () => [],
           purchase: async () => ({ status: 'cancelled' }),
           finishTransaction: async () => false,
@@ -7918,6 +7920,20 @@ describe('1.0.2 review round 2: credits reach only the key in use, and a removed
       assert.deepEqual(await reconcile, { settledCount: 0 });
       const wallet = store.getState().wallet;
       assert.deepEqual([wallet.creditKey, wallet.balanceMicros], [KEY_B, 2_000_000]);
+      assert.deepEqual(await pendingIds(h), []);
+    }));
+
+  it('a Google Play install offers store packs and still credits a paid Lightning invoice', () =>
+    withServer(async (h) => {
+      h.pineStoreState.googlePlayInstall = true;
+      const store = await launchWithPendingTopup(h);
+      const { appStoreCredits } = h.notesService as unknown as {
+        appStoreCredits: { enabled: boolean; provider: string };
+      };
+      assert.deepEqual([appStoreCredits.enabled, appStoreCredits.provider], [true, 'google_play']);
+      globalThis.fetch = paidServer();
+      assert.deepEqual(await store.getState().reconcilePendingTopups(), { settledCount: 1 });
+      assert.equal(store.getState().wallet.balanceMicros, 7_000_000);
       assert.deepEqual(await pendingIds(h), []);
     }));
 

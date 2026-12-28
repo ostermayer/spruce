@@ -66,7 +66,7 @@ function estimateArchiveNextRenewalLabel(
 
 /**
  * Credits & Spending screen:
- *  1. Current balance & Add Credits (App Store on iOS, Google Play on Play installs, Lightning where available)
+ *  1. Current balance & Add Credits (App Store on iOS, Google Play on Play installs, Lightning everywhere)
  *  2. Notes spending by calendar month (tap a month to inspect episodes)
  *  3. Archive plan summary (hidden when there is no Archive plan)
  *  4. Top-ups history from 1.0.1 onward
