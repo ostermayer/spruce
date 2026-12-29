@@ -66,28 +66,33 @@ The main disk fills up fast. Put every worktree and all large scratch work on th
 
 ## Adversarial Multi-Model Review Pipeline
 
-All code written and systems developed across Spruce — app features, native modules, config plugins, sync/storage/playback engines, and backend/deploy changes — MUST pass a parallel, read-only adversarial multi-model review before merging or shipping.
+All code written and systems developed across Spruce — app features, native modules, config plugins, sync/storage/playback engines, and backend/deploy changes — MUST pass a read-only adversarial multi-model review before merging or shipping.
 
-### Required adversarial reviewers (in parallel)
+### Review order (MANDATORY)
+
+The open Flash models are no longer used for reviews, to save DeepInfra cost (Dan, 2026-12-29).
+
+1. Claude, GPT-6.3-Astra, Gemini 4 Carbon and Gemini 4 Neon (`gemini-4-neon-high`) do their checks, in parallel.
+2. When a closed model refuses, GLM 5.4 reviews in its place right away (see below).
+3. Verify the findings, fix the real ones, and run typecheck, lint and tests.
+4. One short second round checks only the fixes.
+
+### Required adversarial reviewers
 
 1. **Gemini 4 Carbon (`gemini-4-carbon-high`)** — native swarm adversarial reviewer (spawn via swarm `add` with `model: "gemini-4-carbon-high"` and `workspace: "inherit"`, or interactively via Herdr `hc` template `pi-carbon` with explicit read-only instructions).
 2. **GPT-6.3-Astra (`gpt-6.3-astra`, `xhigh`) via Codex CLI** — read-only Codex adversarial reviewer:
    - Model & effort: `-m gpt-6.3-astra -c model_reasoning_effort="xhigh"`
    - Enforce read-only full-repo access via `-s read-only -C "$REPO" --ephemeral -o "$SCRATCH/astra/answer.md"`, piping the review brief on stdin (`- < "$SCRATCH/brief/review-brief.md"`). Never pass `--add-dir` on read-only reviews (it grants write access).
-3. **DeepSeek V4.1 Flash via `pi-durable`** — open-source flash reviewer:
-   - Primary route: `--route deepinfra/deepseek-ai/DeepSeek-V4.1-Flash-1214`
-   - Optional fallback route: `--route fireworks/accounts/fireworks/models/deepseek-v4p1-flash-1214`
-4. **`zai-org/GLM-5.3-Flash` via DeepInfra via `pi-durable`** — open-source flash reviewer:
-   - Route: `--route deepinfra/zai-org/GLM-5.3-Flash`
-   - `durable/provider.mjs` matches model IDs strictly against `<agent-dir>/models.json` (no alias resolution). Until `zai-org/GLM-5.3-Flash` is registered directly in `~/.pi/agent/models.json`, pass `--agent-dir /Volumes/WT/scratch/spruce/<task>/agent` pointing to a scratch overlay that symlinks `~/.pi/agent/auth.json` and `~/.pi/agent/bin` and provides a `models.json` registering `zai-org/GLM-5.3-Flash` under `deepinfra` (reusing the provider's existing `baseUrl` and Keychain `apiKey` command reference — never copy raw API keys).
+3. **Gemini 4 Neon (`gemini-4-neon-high`)** — run like Carbon, read-only.
 
-### When Astra refuses
+### When a closed model refuses
 
-If OpenAI's safety filter refuses the `gpt-6.3-astra` review, run **Kimi K3.1 Pro** in its place, on the same scope, via `pi-durable` with the same flags as the flash reviewers: `--route deepinfra/moonshotai/Kimi-K3.1-Pro --thinking max`. Do not soften the brief to get past the filter. When Astra gives a verdict, do not run K3.1.
+If OpenAI's safety filter refuses the `gpt-6.3-astra` review, or agy refuses, run **GLM 5.4** in its place right away, on the same scope, via `pi-durable`: `--route deepinfra/zai-org/GLM-5.4 --thinking max`. Do not soften the brief to get past the filter. A usage limit is not a refusal. When the closed models give a verdict, do not run GLM 5.4.
 
 ### Cost & model guardrail
 
-- **Never use `qwen4max` (`Qwen/Qwen4-Max`)** or other expensive frontier third-party models on `pi-durable`. Stick strictly to the approved reviewers above (`gemini-4-carbon-high`, Codex `gpt-6.3-astra` `xhigh`, and the open-source flash models on `pi-durable`; Kimi K3.1 Pro only when Astra refuses).
+- **Never use GLM 5.3 Flash, DeepSeek, Kimi, `qwen4max` (`Qwen/Qwen4-Max`) or Tencent Hy4** for reviews. Stick strictly to the approved reviewers above; GLM 5.4 only when a closed model refuses.
+- `review.mjs` stops a review that costs more than $5 or repeats one tool call more than 20 times. Do not raise these limits without Dan.
 
 ### Full codebase access rule (MANDATORY)
 
@@ -99,7 +104,7 @@ Every external reviewer (Codex CLI and `pi-durable`) MUST be run with read/searc
 - **Thinking levels:** Use `--thinking high` (or `--thinking max`) on `pi-durable` (`durable/review.mjs` exits `64` if the requested level is not mapped in the model's `thinkingLevelMap`), and `-c model_reasoning_effort="xhigh"` on Codex `gpt-6.3-astra`.
 - **Session & scratch placement:** Keep `--session` and `--out` / `-o` under `/Volumes/WT/scratch/spruce/<task>/` **outside** every `--root` directory (so tools cannot read session SQLite logs, git never sees them, and the main disk does not fill up). Use a fresh `--session` directory per `pi-durable` review job.
 - **Secrets & context hygiene:** `pi-durable`'s `read` and `ls` tools do not apply `.gitignore` — keep `.env` and secret files out of every `--root`. `pi-durable` does not load Pi extensions, skills, or `AGENTS.md`, so put any required review context directly in the brief.
-- **Background execution:** For long parallel runs, launch `codex exec` and `node ~/.pi/agent/durable/run.mjs` in parallel (or inside background Herdr terminals `hc run --bg --name <name> --cwd "<repo-root>" ...`) so you stay reachable while all four reviewers work in parallel.
+- **Background execution:** Launch the reviewers in parallel (or inside background Herdr terminals `hc run --bg --name <name> --cwd "<repo-root>" ...`) so you stay reachable while they work.
 
 ### Verified CLI invocation examples
 
@@ -117,33 +122,22 @@ codex exec \
   -o "$SCRATCH/astra/answer.md" \
   - < "$SCRATCH/brief/review-brief.md"
 
-# DeepSeek V4.1 Flash (DeepInfra primary, Fireworks fallback)
+# GLM 5.4, ONLY when a closed model refused
 node ~/.pi/agent/durable/run.mjs \
   --prompt "$SCRATCH/brief/review-brief.md" \
-  --out "$SCRATCH/deepseek/answer.json" \
-  --session "$SCRATCH/deepseek/session" \
-  --route deepinfra/deepseek-ai/DeepSeek-V4.1-Flash-1214 \
-  --route fireworks/accounts/fireworks/models/deepseek-v4p1-flash-1214 \
+  --out "$SCRATCH/glm54/answer.json" \
+  --session "$SCRATCH/glm54/session" \
+  --route deepinfra/zai-org/GLM-5.4 \
   --tools read,grep,find,ls \
   --root "$REPO" --root "$SCRATCH/brief" \
-  --thinking high
-
-# zai-org/GLM-5.3-Flash via DeepInfra (add --agent-dir "$SCRATCH/glm/agent" if not yet in ~/.pi/agent/models.json)
-node ~/.pi/agent/durable/run.mjs \
-  --prompt "$SCRATCH/brief/review-brief.md" \
-  --out "$SCRATCH/glm/answer.json" \
-  --session "$SCRATCH/glm/session" \
-  --route deepinfra/zai-org/GLM-5.3-Flash \
-  --tools read,grep,find,ls \
-  --root "$REPO" --root "$SCRATCH/brief" \
-  --thinking high
+  --thinking max
 ```
 
 ### Review discipline & verification
 
 - All reviewers run **read-only** and adversarially, hunting for concrete bugs, race conditions, data loss, security/privacy leaks, merge regressions, and App Store Review traps — every finding must include exact `file:line` citations and a severity level (`CRITICAL`, `HIGH`, `MEDIUM`, `LOW`).
 - Verify every reported finding directly against source files before acting; fix every confirmed issue cleanly and discard false positives.
-- **Tie-breaker rule:** If there is ever a continuing disagreement between the external reviewers (`GPT-6.3-Astra`, `DeepSeek V4.1 Flash`, `zai-org/GLM-5.3-Flash`) and Neon (`gemini-4-neon-*`), **Gemini 4 Carbon (`gemini-4-carbon-high`) breaks the tie** (give Carbon both positions and the exact `file:line` context, and follow Carbon's ruling).
+- **Tie-breaker rule:** If there is ever a continuing disagreement between the external reviewers (`GPT-6.3-Astra`, or GLM 5.4 in its place) and Neon (`gemini-4-neon-*`), **Gemini 4 Carbon (`gemini-4-carbon-high`) breaks the tie** (give Carbon both positions and the exact `file:line` context, and follow Carbon's ruling).
 - Verify fixes before declaring any task done:
 
 ```bash
