@@ -36,6 +36,8 @@ const SAME_WORDS = 32;
 const SAME_STEP = SAME_WORDS / 2;
 const SAME_MAX_BER = 0.28;
 const SAME_MIN_COMPARED = SAME_WORDS / 4;
+/** Windows in a row without proof: a silence of about 2 s between two spots. */
+const SAME_MAX_UNPROVEN = 1;
 /** Integer half-hop units matching `1.5 * H` (3 half-hops = 96 ms), immune to float drift at large k. */
 const SHIFT_SLOP_HALF_HOPS = 3;
 /**
@@ -56,8 +58,9 @@ export interface Hit {
 }
 
 export const shift = (h: Hit) => (h.k + h.p / 2 - h.r) * H;
-export const sameOffset = (a: Hit, b: Hit) =>
-  Math.abs(2 * (a.k - b.k) + (a.p - b.p) - 2 * (a.r - b.r)) <= SHIFT_SLOP_HALF_HOPS;
+export const halfWordOffset = (h: Hit) => 2 * (h.k - h.r) + h.p;
+export const sameHalfWordOffset = (a: number, b: number) => Math.abs(a - b) <= SHIFT_SLOP_HALF_HOPS;
+export const sameOffset = (a: Hit, b: Hit) => sameHalfWordOffset(halfWordOffset(a), halfWordOffset(b));
 export const overlaps = (spans: readonly Span[], from: number, to: number) =>
   spans.some(s => s.startSec < to && s.endSec > from);
 
@@ -417,20 +420,31 @@ function follows(reader: TrackReader, a: Hit, b: Hit) {
   return totalWords > 0 && totalCompared >= totalWords * MIN_BRIDGE_COMPARED_SHARE;
 }
 
-/** Every two-second window of server words `[from, to)` agrees at the probe's offset; both-quiet words are neutral. */
+/**
+ * The listener's audio is the server's over all of server words `[from, to)`, at the probe's offset.
+ * Every two-second window must agree. Silence and drones prove nothing, so only a short one between
+ * agreeing windows is let through. Audio that is not there or not decoded is never the same.
+ */
 export function sameThroughout(reader: TrackReader, hit: Hit, from: number, to: number): boolean {
-  const { ref, phases, quiet } = reader;
+  const { ref, phases, quiet, ready } = reader;
   const offset = hit.k - hit.r;
+  if (from < 0 || to - from < SAME_WORDS || to > ref.words.length) return false;
+  if (from + offset < 0 || to + offset > ready.length || ready.subarray(from + offset, to + offset).includes(0)) return false;
+  let unproven = 0;
   for (let start = from; start < to; start += SAME_STEP) {
-    const first = Math.max(from, Math.min(start, to - SAME_WORDS));
+    const first = Math.min(start, to - SAME_WORDS);
+    const values = new Set<number>();
     let errors = 0;
     let compared = 0;
-    for (let r = first; r < Math.min(to, first + SAME_WORDS); r += 1) {
+    for (let r = first; r < first + SAME_WORDS; r += 1) {
       if (ref.quiet[r] && quiet[hit.p][r + offset]) continue;
       errors += wordErrors(ref.words[r], phases[hit.p][r + offset]);
       compared += 1;
+      values.add(ref.words[r]);
     }
     if (compared >= SAME_MIN_COMPARED && errors > compared * DAI_FP_BITS_PER_FRAME * SAME_MAX_BER) return false;
+    unproven = values.size >= SAME_MIN_COMPARED ? 0 : unproven + 1;
+    if (unproven > SAME_MAX_UNPROVEN) return false;
   }
   return true;
 }
@@ -557,10 +571,9 @@ function confirmBetween(reader: TrackReader, coarse: readonly number[], hits: Ma
       continue;
     }
     if (left && missed.length > 0 && !inspect(reader, left, right)) {
-      for (const at of missed) {
-        const hit = agreesAt(reader, at, left);
-        if (hit) hits.set(at, hit);
-      }
+      // All or none: a partly confirmed stretch would end a run on a probe too quiet to verify.
+      const found = missed.map(at => agreesAt(reader, at, left as Hit));
+      if (found.every(hit => hit !== undefined)) for (const hit of found) hits.set(hit.k, hit);
     }
     left = right;
     missed = [];

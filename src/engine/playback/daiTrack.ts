@@ -7,7 +7,7 @@ import { DAI_FP_BITS_PER_FRAME as BITS, DAI_FP_HOP_SEC as H, wordErrors } from '
 import { DaiAlignStop, DaiFailReason } from './daiSearch';
 import { ShowRun, showRun } from './daiTrackEdges';
 import { tailRun } from './daiTrackTail';
-import { Hit, interiorVeto, findRuns, MANUAL_SEC, overlaps, sameThroughout } from './daiTrackProbes';
+import { findRuns, halfWordOffset, Hit, interiorVeto, MANUAL_SEC, overlaps, sameHalfWordOffset, sameThroughout, shift } from './daiTrackProbes';
 import { ReferenceTrack, ServerAdSpan, Span, TrackInput, TrackReader } from './daiTrackReader';
 
 export type { TrackInput, ReferenceTrack, ServerAdSpan, InsertionEvidenceInput } from './daiTrackReader';
@@ -46,6 +46,8 @@ const CLOCK_SEC = 1;
 const MIN_INTERIOR_SEC = 60;
 const FURNITURE_EDGE_SEC = 2;
 const SLOT_EPSILON_SEC = 0.002;
+/** Clock slack for a slot shared end to end: two edges, or the file's end, dated on other tiles. */
+const SHARED_CLOCK_SEC = 0.5;
 const SAME_AD_SPONSOR_SEC = 3;
 const TENTHS = 10;
 const SLOT_AD_MATCH_WORDS = DAI_ANCHOR_WORDS;
@@ -69,6 +71,8 @@ interface SlotAdMatch {
   locEndSec: number;
   refStartSec: number;
   refEndSec: number;
+  /** Listener offset in half words, as `halfWordOffset` gives it for a probe. */
+  offset: number;
 }
 
 /**
@@ -258,7 +262,7 @@ async function matchServerSlotAdWords(
       const refStartSec = Math.max(slot.startSec, (subS + d) * H);
       const refEndSec = Math.min(slot.endSec, (subE + d) * H);
       if (locEndSec - locStartSec >= DAI_MIN_AD_SEC) {
-        matches.push({ locStartSec, locEndSec, refStartSec, refEndSec });
+        matches.push({ locStartSec, locEndSec, refStartSec, refEndSec, offset: bestP - 2 * d });
         minRefW = subE + d;
         k = subE;
         acceptedAny = true;
@@ -314,6 +318,22 @@ async function classifyUnaccountedSpan(
   return [{ ...base, startSec: start, endSec: end, kind, action: auto ? 'auto' : 'button' }];
 }
 
+/** The listener has the server's audio over the whole slot, so its cues are as right here as there. */
+function sharedEndToEnd(reader: TrackReader, raw: Span, slot: ServerAdSpan, hit: Hit | undefined): boolean {
+  if (!hit) return false;
+  const moved = shift(hit) + reader.clockOffset(hit.k);
+  if (Math.abs(raw.startSec - slot.startSec - moved) > SHARED_CLOCK_SEC) return false;
+  if (Math.abs(raw.endSec - slot.endSec - moved) > SHARED_CLOCK_SEC) return false;
+  const last = Math.min(reader.ref.words.length, reader.ready.length - hit.k + hit.r);
+  return sameThroughout(reader, hit, Math.ceil(slot.startSec / H), Math.min(last, Math.floor(slot.endSec / H)));
+}
+
+/** All but `DAI_V2_SLOT_SLACK_SEC` of the server's slot is in the listener's file, whatever was added to it. */
+function holdsWholeSlot(matches: readonly SlotAdMatch[], slot: ServerAdSpan): boolean {
+  const held = matches.reduce((sum, m) => sum + m.refEndSec - m.refStartSec, 0);
+  return size(slot) - held <= DAI_V2_SLOT_SLACK_SEC;
+}
+
 /**
  * Authorizes a reliable known server ad slot strictly under the Round 2 owner rule
  * (Astra F1–F5, F13; GLM F1; DeepSeek F2):
@@ -326,6 +346,9 @@ async function classifyUnaccountedSpan(
  *   (slack applied AT MOST ONCE per slot). Everything else gets the Skip Ad button (or nothing if < 10 s).
  * - Adjacent authorized auto pieces merge ONLY when their underlying raw intervals touch (`<= 1 hop`)
  *   and the merged duration stays `<= DAI_MAX_AUTO_AD_SEC` (Astra F4, F13).
+ * - Audio that both cuts share past a cue may be show the cue cut into. Unless the listener
+ *   has the server's whole slot, nothing that continues it is skipped automatically: no match at its offset, and no
+ *   unmatched audio beside it. A match at another offset was spliced in, so it is an ad (ADR-062).
  */
 async function authorizeKnownSlot(
   reader: TrackReader,
@@ -339,13 +362,18 @@ async function authorizeKnownSlot(
   const { startSec: start, endSec: end } = trimmed;
   const length = size(raw);
   const slotLen = size(slot);
+  const sharedHit = sharedPastCue.start ?? sharedPastCue.end;
+  if (length <= DAI_MAX_AUTO_AD_SEC && slotLen >= DAI_MIN_AD_SEC && sharedEndToEnd(reader, raw, slot, sharedHit)) {
+    const sponsor = sponsorFor(slot, length);
+    return [{ ...base, startSec: start, endSec: end, kind: 'knownSlotAd', action: 'auto', ...(sponsor ? { sponsor } : {}) }];
+  }
   const matches = await matchServerSlotAdWords(reader, raw, slot);
+  const doubtful: typeof sharedPastCue = holdsWholeSlot(matches, slot) ? {} : sharedPastCue;
+  const sharedHits = [doubtful.start, doubtful.end].filter((hit): hit is Hit => hit !== undefined);
 
   if (matches.length === 0) {
-    // Both cuts share audio past the cue, yet the ads differ: the cue may have cut into the show.
     const auto =
-      !sharedPastCue.start &&
-      !sharedPastCue.end &&
+      sharedHits.length === 0 &&
       slotLen >= DAI_MIN_AD_SEC &&
       length <= DAI_MAX_AUTO_AD_SEC &&
       length <= slotLen + DAI_V2_SLOT_SLACK_SEC;
@@ -372,11 +400,11 @@ async function authorizeKnownSlot(
     uRefE: number;
     isLeadingOuter: boolean;
     isTrailingOuter: boolean;
-    /** It touches a cue that both cuts share audio past, and is not the server's ad: it may begin or end with show. */
+    /** It touches audio that both cuts share past a cue, so it may begin or end with show. */
     mayHoldShow: boolean;
   }
-  const differs = (hit: Hit | undefined, fromSec: number, toSec: number) =>
-    hit !== undefined && !sameThroughout(reader, hit, Math.ceil(fromSec / H), Math.floor(toSec / H));
+  const continuesShared = (m: SlotAdMatch | undefined) =>
+    m !== undefined && sharedHits.some(hit => sameHalfWordOffset(m.offset, halfWordOffset(hit)));
   const unmatchedBySlot: (UnmatchedCandidate | null)[] = [];
   let totalUnmatchedLoc = 0;
   let totalUnmatchedRef = 0;
@@ -396,7 +424,7 @@ async function authorizeKnownSlot(
         uRefE: m.refStartSec,
         isLeadingOuter: i === 0 && outer,
         isTrailingOuter: false,
-        mayHoldShow: i === 0 && differs(sharedPastCue.start, scanRef, m.refStartSec),
+        mayHoldShow: (i === 0 && doubtful.start !== undefined) || continuesShared(matches[i - 1]) || continuesShared(m),
       });
     } else {
       unmatchedBySlot.push(null);
@@ -417,7 +445,7 @@ async function authorizeKnownSlot(
       uRefE: slot.endSec,
       isLeadingOuter: false,
       isTrailingOuter: outer,
-      mayHoldShow: differs(sharedPastCue.end, scanRef, slot.endSec),
+      mayHoldShow: doubtful.end !== undefined || continuesShared(matches[matches.length - 1]),
     };
   }
   const slotUnmatchedWithinBudget = totalUnmatchedLoc <= totalUnmatchedRef + DAI_V2_SLOT_SLACK_SEC;
@@ -468,12 +496,15 @@ async function authorizeKnownSlot(
       pieces.push({
         startSec: mStart,
         endSec: mEnd,
-        action: mEnd - mStart <= DAI_MAX_AUTO_AD_SEC ? 'auto' : 'button',
+        action: mEnd - mStart <= DAI_MAX_AUTO_AD_SEC && !continuesShared(m) ? 'auto' : 'button',
         raw: { startSec: m.locStartSec, endSec: m.locEndSec },
       });
     }
   }
   pushUnmatched(trailingUnmatched);
+  if (sharedHits.length > 0 && pieces.every(p => p.action === 'button')) {
+    return classifyUnaccountedSpan(reader, base, 'knownSlotAd', raw, trimmed);
+  }
 
   // Merge adjacent auto pieces ONLY when their underlying authorized raw intervals touch (<= 1 hop)
   // AND the merged span remains within `DAI_MAX_AUTO_AD_SEC` (Round 2, Astra F4 & F13).

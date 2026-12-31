@@ -53,7 +53,10 @@ export async function tailRun(reader: TrackReader, last: Hit, run: ShowRun): Pro
   // The same proof as any cue inside shared audio: speech around it, some of it past the cue.
   if (spokenWords(reader, last, tailFrom, to) < CUE_CONTEXT_WORDS) return undefined;
   if (spokenWords(reader, last, tailFrom - CUE_CONTEXT_WORDS, to) < SHARED_MIN_DISTINCT) return undefined;
-  if (!sameThroughout(reader, last, from, to)) return undefined;
+  // Silence that closes both files proves nothing, so the audio must be the same up to it.
+  let heardTo = to;
+  while (heardTo > tailFrom && reader.ref.quiet[heardTo - 1] && reader.quiet[last.p][heardTo - 1 + offset]) heardTo -= 1;
+  if (!sameThroughout(reader, last, from, heardTo)) return undefined;
 
   const { fileSec } = reader;
   const end = { listenerSec: fileSec, referenceSec: tail.endSec, earliestSec: fileSec, latestSec: fileSec, reliable: true };

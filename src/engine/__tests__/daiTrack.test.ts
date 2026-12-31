@@ -1031,13 +1031,12 @@ it('Round 2 Astra F13: adjacent authorized slot auto pieces never merge past DAI
   const s1 = randomFrames(framesFor(180), rng(940));
   const s2 = randomFrames(framesFor(180), rng(941));
   const adVerb = randomFrames(framesFor(200), rng(942));
-  const adRef2 = randomFrames(framesFor(180), rng(943));
-  const adLoc2 = randomFrames(framesFor(180), rng(944));
-  // Server slot is 380 s (200 s verbatim + 180 s swapped); each piece is <= 360 s, combined 380 s > 360 s.
-  const refWords = concatWords(s1, adVerb, adRef2, s2);
-  const locWords = concatWords(s1, adVerb, adLoc2, s2);
+  const [adRef1, adLoc1, adRef2, adLoc2] = [943, 944, 945, 946].map(seed => randomFrames(framesFor(90), rng(seed)));
+  // Server slot is 380 s (200 s verbatim between two swapped 90 s spots, so both cues are splices); each piece is <= 360 s, combined 380 s > 360 s.
+  const refWords = concatWords(s1, adRef1, adVerb, adRef2, s2);
+  const locWords = concatWords(s1, adLoc1, adVerb, adLoc2, s2);
   const res = await aligned(directFixture(refWords, locWords, {
-    ads: [{ startSec: s1.length * H, endSec: (s1.length + adVerb.length + adRef2.length) * H }],
+    ads: [{ startSec: s1.length * H, endSec: (s1.length + adRef1.length + adVerb.length + adRef2.length) * H }],
   }));
   const autos = actions(res).filter(g => g.action === 'auto');
   assert.ok(autos.length >= 1);

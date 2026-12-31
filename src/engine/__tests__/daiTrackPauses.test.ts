@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { alignDaiTrack, TrackInput } from '../playback/daiTrack';
+import { Hit, sameThroughout } from '../playback/daiTrackProbes';
+import type { TrackReader } from '../playback/daiTrackReader';
 import { decodeLimitSec } from '../notes/daiTrackService';
 import { buildCut, Cut, CutPart, framesFor, randomFrames, rng, trackFixture } from './daiFixtures';
 
@@ -131,30 +133,88 @@ describe('a show that fades before another ad', () => {
 
 describe('a wrong server cue', () => {
   it('that starts early never skips the show before a different ad', async () => {
-    for (const early of [3, 5, 7]) {
-      const input = trackFixture(cut(a, ad(), b), cut(a, ad(AD, 72), b));
-      input.reference.ads = [{ startSec: SLOT.startSec - early, endSec: SLOT.endSec }];
-      soften(input, [SLOT.startSec - early + 3.6, SLOT.startSec - early + 5]);
-      for (const gap of await autosOf(input)) assert.ok(gap.startSec >= SLOT.startSec, `${early}: ${JSON.stringify(gap)}`);
+    for (const early of [3, 5, 7, 12.5, 13, 20, 35]) {
+      for (const paused of [true, false]) {
+        for (const adSec of [AD, 70]) {
+          const input = trackFixture(cut(a, ad(), b), cut(a, ad(adSec, 72), b));
+          input.reference.ads = [{ startSec: SLOT.startSec - early, endSec: SLOT.endSec }];
+          if (paused) soften(input, [SLOT.startSec - early + 3.6, SLOT.startSec - early + 5]);
+          for (const gap of await autosOf(input)) {
+            assert.ok(gap.startSec >= SLOT.startSec, `${early} ${paused}: ${JSON.stringify(gap)}`);
+          }
+        }
+      }
     }
   });
 
-  it('that starts early before a pod with one new spot offers that spot as a button', async () => {
+  it('that starts early before a pod with one new spot offers the slot as a button', async () => {
     const [server, local] = [71, 72].map(seed => cut(a, ad(30, seed), ad(30, 75), b));
     const input = trackFixture(server, local);
     input.reference.ads = [{ startSec: 175, endSec: 240 }];
     const gaps = await gapsOf(soften(input, [178.6, 180]));
-    assert.deepEqual(gaps.map(g => g.action), ['button', 'auto']);
-    assert.ok(gaps[1].startSec >= 210, JSON.stringify(gaps));
+    assert.deepEqual(gaps.map(g => g.action), ['button']);
   });
 
   it('that ends late never skips the show after a different ad', async () => {
-    for (const late of [3, 5, 7]) {
-      const input = trackFixture(cut(a, ad(), b), cut(a, ad(AD, 72), b));
-      input.reference.ads = [{ startSec: SLOT.startSec, endSec: SLOT.endSec + late }];
-      soften(input, [SLOT.endSec + late - 5, SLOT.endSec + late - 3.6]);
-      for (const gap of await autosOf(input)) assert.ok(gap.endSec <= SLOT.endSec, `${late}: ${JSON.stringify(gap)}`);
+    for (const late of [3, 5, 7, 12.5, 13, 20, 35]) {
+      for (const paused of [true, false]) {
+        const input = trackFixture(cut(a, ad(), b), cut(a, ad(AD, 72), b));
+        input.reference.ads = [{ startSec: SLOT.startSec, endSec: SLOT.endSec + late }];
+        if (paused) soften(input, [SLOT.endSec + late - 5, SLOT.endSec + late - 3.6]);
+        for (const gap of await autosOf(input)) {
+          assert.ok(gap.endSec <= SLOT.endSec, `${late} ${paused}: ${JSON.stringify(gap)}`);
+        }
+      }
     }
+  });
+
+  it('never skips show that a pause parts from the rest of the shared audio', async () => {
+    const paused = (seed: number) => silence(cut(a, ad(AD, seed), b), [173, 175.5]);
+    const input = trackFixture(paused(71), paused(72));
+    input.reference.ads = [{ startSec: 160, endSec: SLOT.endSec }];
+    for (const gap of await autosOf(input)) assert.ok(gap.startSec >= SLOT.startSec, JSON.stringify(gap));
+  });
+
+  it('that ends late never lets a silence stand for the audio around it (review: Carbon F2)', async () => {
+    const coldOpen = { block: 0, toSec: 8.5 }, main = { block: 1 };
+    const server = cut(ad(30), ad(30), { quietSec: 4.5 }, coldOpen, main);
+    const local = cut(ad(30), { quietSec: 4.5 }, coldOpen, main);
+    const input = trackFixture(server, local);
+    input.reference.ads = [{ startSec: 0, endSec: 73 }];
+    for (const gap of await autosOf(soften(input, [68, 69.4]))) assert.ok(gap.endSec <= 34.5, JSON.stringify(gap));
+  });
+
+  it('that starts early never lets a silence stand for added audio (review: Neon F2)', async () => {
+    const quiet: CutPart = { quietSec: 15 };
+    const input = trackFixture(cut(a, quiet, ad(30), b), cut(a, quiet, ad(2, 77), ad(30), b));
+    input.reference.ads = [{ startSec: 175, endSec: 225 }];
+    for (const gap of await autosOf(input)) assert.ok(gap.startSec >= 197, JSON.stringify(gap));
+  });
+});
+
+describe('the same audio throughout', () => {
+  const words = randomFrames(400, rng(5));
+  const reader = (change: (parts: { ready: Uint8Array; quiet: Uint8Array; words: Uint16Array }) => void = () => {}) => {
+    const parts = { ready: new Uint8Array(400).fill(1), quiet: new Uint8Array(400), words: words.slice() };
+    change(parts);
+    const { ready, quiet } = parts;
+    return { ref: { words: parts.words, quiet }, phases: [parts.words, parts.words], quiet: [quiet, quiet], ready } as unknown as TrackReader;
+  };
+  const at = (offset = 0): Hit => ({ k: 100 + offset, r: 100, p: 0, errors: 0 });
+
+  it('needs every word to be there and decoded', () => {
+    assert.equal(sameThroughout(reader(), at(), 0, 400), true);
+    assert.equal(sameThroughout(reader(), at(), 0, 401), false);
+    assert.equal(sameThroughout(reader(({ words: w }) => w.fill(1)), at(-50), 0, 100), false);
+    assert.equal(sameThroughout(reader(), at(50), 300, 400), false);
+    assert.equal(sameThroughout(reader(({ ready }) => ready.fill(0, 200, 201)), at(), 0, 400), false);
+  });
+
+  it('lets a short silence through, and no long silence or drone', () => {
+    assert.equal(sameThroughout(reader(({ quiet }) => quiet.fill(1, 200, 224)), at(), 0, 400), true);
+    assert.equal(sameThroughout(reader(({ quiet }) => quiet.fill(1, 200, 280)), at(), 0, 400), false);
+    assert.equal(sameThroughout(reader(({ words: w }) => w.fill(0x5a5a, 200, 280)), at(), 0, 400), false);
+    assert.equal(sameThroughout(reader(({ quiet }) => quiet.fill(1)), at(), 0, 400), false);
   });
 });
 
@@ -205,6 +265,14 @@ describe('decode work in a soft-spoken episode', () => {
     assert.equal(result.status, 'aligned');
     assert.equal(result.runs.length, 2);
     assert.ok(result.decodedSec < 1200, `${result.decodedSec}`);
+  });
+
+  it('decodes the whole stretch when one of its quiet minutes is not proven (review: Neon F3)', async () => {
+    const parts: CutPart[] = [{ block: 2, toSec: 20 }, ad(30), { block: 0, toSec: 125 }, { quietSec: 15 }, { block: 1 }];
+    const [server, local] = [71, 71].map(seed => cut(...parts.map(p => ('adSec' in p ? ad(30, seed) : p))));
+    const start = server.ads[0].endSec;
+    const input = soften(trackFixture(server, local), [start, start + 9.5], [start + 65, start + 125]);
+    await assertSkipsAd(input, server.ads[0]);
   });
 
   it('still inspects a quiet minute whose audio is not the show there', async () => {
