@@ -4801,6 +4801,20 @@ describe('Hidden show sync', () => {
     assert.equal(merged.changed, false, 'equal-revision peer omitting smartSpeed must not trigger reapply loop');
     assert.deepEqual(merged.podcastSettingsToUpdate, []);
 
+    // Even when local has explicit smartSpeed: false and legacy peer omits smartSpeed at equal rev, no loop occurs.
+    const localExplicitSnap = {
+      ...localSnap,
+      subscriptions: {
+        [feedUrl]: {
+          ...localSnap.subscriptions[feedUrl],
+          settings: { ...baseSettings, smartSpeed: false },
+        },
+      },
+    };
+    const mergedExplicit = mergePearSnapshots(localExplicitSnap, remoteOldPeer);
+    assert.equal(mergedExplicit.changed, false, 'equal-revision legacy subset must not loop over explicit local smartSpeed');
+    assert.deepEqual(mergedExplicit.podcastSettingsToUpdate, []);
+
     const remoteMalformed = {
       ...remoteOldPeer,
       subscriptions: {

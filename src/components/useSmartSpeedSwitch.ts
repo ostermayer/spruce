@@ -160,6 +160,12 @@ export function usePodcastSmartSpeedOverride(
 
   useEffect(() => {
     audioController.refreshAudioAccess();
+    if (Platform.OS !== 'android') return;
+    // Refresh permission state on returning from Android Settings even if current player has both effects off.
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') audioController.refreshAudioAccess();
+    });
+    return () => sub.remove();
   }, []);
 
   useEffect(() => {
@@ -168,19 +174,12 @@ export function usePodcastSmartSpeedOverride(
 
   const setOverride = useCallback(
     async (next: boolean | null): Promise<boolean | null> => {
-      if (next !== true) {
-        // Clearing to global (`null`) or turning off (`false`) never ambushes with a permission prompt.
-        await updatePodcastSettings(podcastId, { smartSpeed: next });
-        return smartSpeedActive({
-          setting: next ?? usePineStore.getState().settings.smartSpeed,
-          platform: Platform.OS,
-          audioAccess: getSmartSpeedAudioAccess(),
-        });
-      }
-      return changeSmartSpeed(true, {
+      // Route all choices through changeSmartSpeed so selecting Off or Use Global supersedes
+      // any pending On permission prompt; passing `false` never shows Android's dialog.
+      return changeSmartSpeed(next === true, {
         platform: Platform.OS,
         save: async () => {
-          await updatePodcastSettings(podcastId, { smartSpeed: true });
+          await updatePodcastSettings(podcastId, { smartSpeed: next });
         },
         settingIsOn: () => {
           const state = usePineStore.getState();

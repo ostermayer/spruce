@@ -214,6 +214,8 @@ export class SilenceTrimmer {
     if (!this.isTrimming || last === null || !Number.isFinite(nowMs)) return null;
     const sinceLevelMs = nowMs - last;
     if (sinceLevelMs < afterMs) return null;
+    // Clear pre-wake frame clock so the next sample does not drain pre-wake time from cooldown.
+    this.lastFrameAtMs = null;
     return this.wake(nowMs);
   }
 

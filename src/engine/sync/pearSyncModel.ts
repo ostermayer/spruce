@@ -379,6 +379,20 @@ function settingsRevision(rec: PearSubscriptionRecord): number {
   return rec.settingsUpdatedAt ?? rec.updatedAt;
 }
 
+/** True when every defined key in `remSettings` already matches `locSettings` (no-op patch). */
+function isNoOpSettingsSubset(
+  locSettings: PearSubscriptionRecord['settings'] | undefined,
+  remSettings: PearSubscriptionRecord['settings'] | undefined
+): boolean {
+  const remObj = (remSettings ?? {}) as Record<string, unknown>;
+  const locObj = (locSettings ?? {}) as Record<string, unknown>;
+  for (const [k, v] of Object.entries(remObj)) {
+    if (v === undefined) continue;
+    if (canonicalJson(v) !== canonicalJson(locObj[k])) return false;
+  }
+  return true;
+}
+
 /**
  * Both peers are subscribed: settings follow their own revision (so untouched defaults
  * never win), while membership keeps the newest subscribe time of either side.
@@ -396,11 +410,17 @@ function mergeSubscribedPair(
     ...rem,
     settings: sanitizeSyncedSettings(rem.settings),
   };
-  const remoteSettingsWin = remoteWinsLww(
-    { ...loc, updatedAt: settingsRevision(loc) },
-    { ...sanitizedRem, updatedAt: settingsRevision(sanitizedRem) },
-    subscriptionCanon
-  );
+  const locRev = settingsRevision(loc);
+  const remRev = settingsRevision(sanitizedRem);
+  const equalRevNoOpSubset =
+    remRev === locRev && isNoOpSettingsSubset(loc.settings, sanitizedRem.settings);
+  const remoteSettingsWin =
+    !equalRevNoOpSubset &&
+    remoteWinsLww(
+      { ...loc, updatedAt: locRev },
+      { ...sanitizedRem, updatedAt: remRev },
+      subscriptionCanon
+    );
   const winner = remoteSettingsWin ? sanitizedRem : loc;
   const localSubscribedAt = loc.subscribedAt ?? 0;
   const remoteSubscribedAt = sanitizedRem.subscribedAt ?? 0;
@@ -413,7 +433,7 @@ function mergeSubscribedPair(
   // A newer remote settings revision is stored even when the values are equal, so a
   // tombstone older than that revision can never unsubscribe the show later.
   const settingsUpdate = remoteSettingsWin
-    ? { feedUrl: norm, settings: sanitizedRem.settings ?? {}, updatedAt: settingsRevision(sanitizedRem) }
+    ? { feedUrl: norm, settings: sanitizedRem.settings ?? {}, updatedAt: remRev }
     : null;
   return {
     merged,

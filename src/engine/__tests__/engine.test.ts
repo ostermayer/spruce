@@ -2301,6 +2301,30 @@ describe('Smart Speed (silenceTrimmer)', () => {
       }
     }
     assert.equal(trimmedGuest, false, 'quiet -43 dBFS guest must not be trimmed under Gentle');
+
+    // Regression (Astra R2 #2): noisy -40 dBFS room tone preserves monotonic preset strength (Strong >= Balanced >= Gentle).
+    const noisyCounts: Record<SmartSpeedLevel, number> = { gentle: 0, balanced: 0, strong: 0 };
+    for (const level of SMART_SPEED_LEVELS) {
+      const f = new SmartSpeedFeed(level);
+      for (let cycle = 0; cycle < 15; cycle++) {
+        f.run(-14, 1500);
+        for (const d of f.run(-40, 1500)) if (d.isTrimming) noisyCounts[level] += 1;
+      }
+    }
+    assert.ok(noisyCounts.gentle > 0, 'gentle trims -40 noisy pauses');
+    assert.ok(noisyCounts.balanced >= noisyCounts.gentle, `balanced (${noisyCounts.balanced}) >= gentle (${noisyCounts.gentle})`);
+    assert.ok(noisyCounts.strong >= noisyCounts.balanced, `strong (${noisyCounts.strong}) >= balanced (${noisyCounts.balanced})`);
+
+    // Regression (Astra R2 #3): -13 speech / -34 background (real 21 dB SNR < 22 dB) must not overstate SNR via -36 clamp.
+    for (const level of SMART_SPEED_LEVELS) {
+      const bed21 = new SmartSpeedFeed(level);
+      let trimmed21 = false;
+      for (let cycle = 0; cycle < 20; cycle++) {
+        bed21.run(-13, 1500);
+        for (const d of bed21.run(-34, 1500)) trimmed21 ||= d.isTrimming;
+      }
+      assert.equal(trimmed21, false, `${level}: -13/-34 (21 dB SNR) must stay protected`);
+    }
   });
 });
 

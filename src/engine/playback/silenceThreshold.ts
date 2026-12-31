@@ -52,18 +52,18 @@ const SPEECH_RISE_TAU_MS = 1000;
 const SPEECH_FALL_TAU_MS = 8000;
 /** Only frames at or above DIGITAL_SILENCE_DB teach the floor, so it cannot go lower. */
 const FLOOR_MIN_DB = DIGITAL_SILENCE_DB;
-/** Allow learning noisier room tone (car, Zoom, HVAC) up to -36 dBFS when speech is much louder. */
-const FLOOR_MAX_DB = -36;
+/** Allow learning background levels up to -32 dBFS so louder beds don't artificially inflate SNR. */
+const FLOOR_MAX_DB = -32;
 /**
  * Upper bound for noisy-room ceiling lift. Only applies when:
- * - learned room tone sits strictly above `enterDb + NOISY_FLOOR_MIN_EXCESS_DB`
+ * - learned room tone is at least `NOISY_FLOOR_MIN_DB` (-43 dBFS, consistent across all presets)
  * - genuine independent speech (strictly above `-32 dBFS` and not a floor candidate) has been
  *   observed for at least `NOISY_SPEECH_MIN_MS`
  * - observed SNR exceeds both `NOISY_SNR_MIN_DB` and `speechMarginDb + 2`
  * This keeps low-dynamic-range noise, music beds, and quiet guests protected by `enterDb`.
  */
 const NOISY_CEILING_MAX_DB = -34;
-const NOISY_FLOOR_MIN_EXCESS_DB = 2;
+const NOISY_FLOOR_MIN_DB = -43;
 const NOISY_FLOOR_LIFT_MARGIN_DB = 2;
 const NOISY_SNR_MIN_DB = 22;
 const NOISY_SPEECH_MIN_DB = -32;
@@ -103,7 +103,7 @@ export class AdaptiveThreshold {
     if (
       this.hasLearnedFloor &&
       this.observedSpeechMs >= NOISY_SPEECH_MIN_MS &&
-      this.floorDb >= limits.enterDb + NOISY_FLOOR_MIN_EXCESS_DB &&
+      this.floorDb >= NOISY_FLOOR_MIN_DB &&
       this.speechDb - this.floorDb >= minSnrDb
     ) {
       const lifted = Math.min(

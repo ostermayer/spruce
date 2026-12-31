@@ -4032,6 +4032,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         postLocalState.playback.activeMediaType
       );
       audioController.setSmartSpeed(postLocalRules.smartSpeed);
+      audioController.setSmartSpeedLevel(postLocalState.settings.smartSpeedLevel ?? 'gentle');
       audioController.setVoiceBoost(postLocalRules.voiceBoost);
 
       pendingLocalSwitchEpisodeId = null;
@@ -5123,6 +5124,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             const postPod = findPodcastById(postState.podcasts, ep.podcastId);
             const postRules = resolveEffectivePlaybackRules(postPod, postState.settings, ep.mediaType);
             audioController.setSmartSpeed(postRules.smartSpeed);
+            audioController.setSmartSpeedLevel(postState.settings.smartSpeedLevel ?? 'gentle');
             audioController.setVoiceBoost(postRules.voiceBoost);
             const playing = !res.paused && playRequestCounter === askedAtRequest;
             if (!playing) audioController.pause();
@@ -7132,10 +7134,12 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           get().settings,
           get().playback.activeMediaType
         );
-        const appliedRate =
-          patch.playbackSpeed !== undefined
-            ? audioController.applyPlaybackRate(rules.playbackSpeed)
-            : undefined;
+        const speedActuallyChanged =
+          patch.playbackSpeed !== undefined &&
+          patch.playbackSpeed !== live.settings.playbackSpeed;
+        const appliedRate = speedActuallyChanged
+          ? audioController.applyPlaybackRate(rules.playbackSpeed)
+          : undefined;
         audioController.setVoiceBoost(rules.voiceBoost);
         audioController.setSmartSpeed(rules.smartSpeed);
         if (!rules.smartSpeed) {
@@ -9193,6 +9197,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         shownVariant?.type ?? episode.mediaType
       );
       audioController.setSmartSpeed(commitRules.smartSpeed);
+      audioController.setSmartSpeedLevel(commitState.settings.smartSpeedLevel ?? 'gentle');
       audioController.setVoiceBoost(commitRules.voiceBoost);
 
       set((s) => ({
@@ -10221,6 +10226,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         nextMediaType
       );
       audioController.setSmartSpeed(postSwitchRules.smartSpeed);
+      audioController.setSmartSpeedLevel(postSwitchState.settings.smartSpeedLevel ?? 'gentle');
       audioController.setVoiceBoost(postSwitchRules.voiceBoost);
 
       activePlaybackGen = loadRes.generation;
