@@ -459,6 +459,18 @@ export default function PodcastSettingsScreen() {
       keyboardShouldPersistTaps="handled"
       keyboardDismissMode="interactive"
     >
+      <GroupedSection title="Priority" theme={theme}>
+        <SettingsRow
+          icon="podium-outline"
+          title="Priority"
+          subtitle="Higher priority shows come first in priority-ordered lists"
+          value={priorityLabelOf(priorityLevel)}
+          onPress={() => setPicker('priority')}
+          isLast
+          theme={theme}
+        />
+      </GroupedSection>
+
       {!podcast.isImportedMedia ? (
         <GroupedSection
           title="Downloads & Retention"
@@ -606,53 +618,43 @@ export default function PodcastSettingsScreen() {
         />
       </GroupedSection>
 
-      <GroupedSection title="Notifications & Priority" theme={theme}>
-        {!podcast.isImportedMedia ? (
-          <>
+      {!podcast.isImportedMedia ? (
+        <GroupedSection title="Notes & Notifications" theme={theme}>
+          <SettingsRow
+            icon="document-text-outline"
+            title="Transcribe Episodes"
+            subtitle="Include this podcast in Notes & Transcripts"
+            switchValue={!isPodcastExcludedFromNotes(podcast.feedUrl, excludedFeedUrls)}
+            onSwitchChange={(enabled) => {
+              setPodcastExcluded(podcast.feedUrl, !enabled).catch(() => {});
+            }}
+            theme={theme}
+          />
+          {archiveEnabled ? (
             <SettingsRow
-              icon="document-text-outline"
-              title="Transcribe Episodes"
-              subtitle="Include this podcast in Notes & Transcripts"
-              switchValue={!isPodcastExcludedFromNotes(podcast.feedUrl, excludedFeedUrls)}
+              icon="archive-outline"
+              title="Include in Archive"
+              subtitle="Archive episodes you download from this podcast"
+              switchValue={!isPodcastExcludedFromNotes(podcast.feedUrl, archiveExcludedFeedUrls)}
               onSwitchChange={(enabled) => {
-                setPodcastExcluded(podcast.feedUrl, !enabled).catch(() => {});
+                setArchivePodcastExcluded(podcast.feedUrl, !enabled).catch(() => {});
               }}
               theme={theme}
             />
-            {archiveEnabled ? (
-              <SettingsRow
-                icon="archive-outline"
-                title="Include in Archive"
-                subtitle="Archive episodes you download from this podcast"
-                switchValue={!isPodcastExcludedFromNotes(podcast.feedUrl, archiveExcludedFeedUrls)}
-                onSwitchChange={(enabled) => {
-                  setArchivePodcastExcluded(podcast.feedUrl, !enabled).catch(() => {});
-                }}
-                theme={theme}
-              />
-            ) : null}
-            <SettingsRow
-              icon="notifications-outline"
-              title="New Episode Alerts"
-              subtitle="Sends a local notification when background or manual refresh finds new episodes"
-              switchValue={ps.notificationsEnabled}
-              onSwitchChange={(v) => {
-                handleToggleNotifications(v).catch(() => {});
-              }}
-              theme={theme}
-            />
-          </>
-        ) : null}
-        <SettingsRow
-          icon="podium-outline"
-          title="Priority"
-          subtitle="Higher priority shows come first in priority-ordered lists"
-          value={priorityLabelOf(priorityLevel)}
-          onPress={() => setPicker('priority')}
-          isLast
-          theme={theme}
-        />
-      </GroupedSection>
+          ) : null}
+          <SettingsRow
+            icon="notifications-outline"
+            title="New Episode Alerts"
+            subtitle="Sends a local notification when background or manual refresh finds new episodes"
+            switchValue={ps.notificationsEnabled}
+            onSwitchChange={(v) => {
+              handleToggleNotifications(v).catch(() => {});
+            }}
+            isLast
+            theme={theme}
+          />
+        </GroupedSection>
+      ) : null}
 
       {!podcast.isImportedMedia ? (
         <GroupedSection
