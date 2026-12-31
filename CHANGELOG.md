@@ -7,13 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Smart Speed for each show**: a show's settings now have their own Smart Speed choice: on, off, or the same as everywhere else. It syncs and backs up with the show.
+
 ### Changed
 
+- **Smart Speed shortens more pauses**: it now works as well at 1.5x and 2x as at normal speed, starts a little sooner, and shortens each pause more. The speed sheet tells you when your listening speed leaves no room to shorten pauses.
 - **Better ad times for episodes you already have**: when you next play or download an episode whose ads Spruce found earlier, it checks once for more exact times. Until they arrive, Smart Skip keeps using the times it has.
 - **Lightning on Google Play installs**: Add Credits offers Lightning below the Google Play packs, as on iPhone.
 
 ### Fixed
 
+- **Smart Speed's saved time** no longer counts moments when Spruce could not measure the sound.
 - **Smart Skip on Auto skips sure ads again**: in some downloaded episodes a pause near the start or end of an ad left only the Skip Ad button. Those ads are now skipped, also in very long episodes and before a short outro. Episodes you already have are checked once more when you next play them.
 - **Your saved Recovery Key is never replaced by accident**: when Spruce cannot read the key saved on your device, it no longer makes, restores or removes one. It says so, and you can try again. It also keeps the balance and any unfinished payment of that key, and a device backup no longer replaces a key that was read late.
 - **A waiting store purchase keeps its credits for your own Recovery Key**: with a store purchase waiting for a key, starting a Lightning payment no longer makes a new key that takes it. That also holds when the store does not answer: Spruce says so, and asks you to try again or restore your key. On a device where Google Play purchases cannot work at all, Lightning still works.

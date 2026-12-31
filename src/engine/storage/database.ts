@@ -21,6 +21,7 @@ import {
   EpisodeBookmark,
   GlobalSettings,
   ListeningStatEntry,
+  normalizeNullableBoolean,
   PendingSubscriptionDelta,
   Playlist,
   Podcast,
@@ -703,6 +704,8 @@ export function mapPodcastRow(row: PodcastRow): Podcast {
     settings: {
       ...DEFAULT_PODCAST_SETTINGS,
       ...parsedSettings,
+      voiceBoost: normalizeNullableBoolean(parsedSettings.voiceBoost),
+      smartSpeed: normalizeNullableBoolean(parsedSettings.smartSpeed),
     },
   };
 }

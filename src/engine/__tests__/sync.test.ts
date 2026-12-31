@@ -4758,4 +4758,119 @@ describe('Hidden show sync', () => {
     assert.deepEqual(data.episodeStates.map(e => e.guid), ['g1']);
     assert.deepEqual(data.playlists[0].manualEpisodeIds, ['ep_1']);
   });
+
+  it('canonicalizes missing vs null smartSpeed across mixed-version Pear peers and sanitizes non-booleans', () => {
+    const feedUrl = 'https://example.com/mixed-peer.xml';
+    const baseSettings = { ...DEFAULT_PODCAST_SETTINGS, playbackSpeed: 1.25 };
+    const { smartSpeed: _omitted, ...legacySettings } = baseSettings;
+    const localSnap = {
+      version: 1 as const,
+      deviceId: 'dev_new',
+      generatedAt: T0,
+      subscriptions: {
+        [feedUrl]: {
+          feedUrl,
+          subscribed: true,
+          updatedAt: T0,
+          settingsUpdatedAt: T0,
+          subscribedAt: T0,
+          settings: { ...baseSettings, smartSpeed: null },
+        },
+      },
+      episodes: {},
+      playlists: {},
+    };
+    const remoteOldPeer = {
+      version: 1 as const,
+      deviceId: 'dev_old',
+      generatedAt: T0,
+      subscriptions: {
+        [feedUrl]: {
+          feedUrl,
+          subscribed: true,
+          updatedAt: T0,
+          settingsUpdatedAt: T0,
+          subscribedAt: T0,
+          settings: legacySettings,
+        },
+      },
+      episodes: {},
+      playlists: {},
+    };
+    const merged = mergePearSnapshots(localSnap, remoteOldPeer);
+    assert.equal(merged.changed, false, 'equal-revision peer omitting smartSpeed must not trigger reapply loop');
+    assert.deepEqual(merged.podcastSettingsToUpdate, []);
+
+    // Even when local has explicit smartSpeed: false and legacy peer omits smartSpeed at equal rev, no loop occurs.
+    const localExplicitSnap = {
+      ...localSnap,
+      subscriptions: {
+        [feedUrl]: {
+          ...localSnap.subscriptions[feedUrl],
+          settings: { ...baseSettings, smartSpeed: false },
+        },
+      },
+    };
+    const mergedExplicit = mergePearSnapshots(localExplicitSnap, remoteOldPeer);
+    assert.equal(mergedExplicit.changed, false, 'equal-revision legacy subset must not loop over explicit local smartSpeed');
+    assert.deepEqual(mergedExplicit.podcastSettingsToUpdate, []);
+
+    // Regression (Astra R3 #1): once the legacy peer upgrades and hydrates smartSpeed: null at the same revision,
+    // both sides must converge to the explicit boolean override (never erasing it), while newer explicit null clears win.
+    for (const explicitVal of [false, true] as const) {
+      const withExplicit = {
+        ...localSnap,
+        subscriptions: {
+          [feedUrl]: {
+            ...localSnap.subscriptions[feedUrl],
+            settings: { ...baseSettings, smartSpeed: explicitVal },
+          },
+        },
+      };
+      const withNull = {
+        ...localSnap,
+        deviceId: 'dev_upgraded',
+        subscriptions: {
+          [feedUrl]: {
+            ...localSnap.subscriptions[feedUrl],
+            settings: { ...baseSettings, smartSpeed: null },
+          },
+        },
+      };
+      const aMerged = mergePearSnapshots(withExplicit, withNull);
+      assert.equal(aMerged.merged.subscriptions[feedUrl].settings?.smartSpeed, explicitVal);
+      assert.equal(aMerged.podcastSettingsToUpdate.length, 0);
+      const bMerged = mergePearSnapshots(withNull, withExplicit);
+      assert.equal(bMerged.merged.subscriptions[feedUrl].settings?.smartSpeed, explicitVal);
+      assert.equal(bMerged.podcastSettingsToUpdate[0]?.settings.smartSpeed, explicitVal);
+
+      const newerClear = {
+        ...withNull,
+        subscriptions: {
+          [feedUrl]: {
+            ...withNull.subscriptions[feedUrl],
+            updatedAt: T0 + 1000,
+            settingsUpdatedAt: T0 + 1000,
+          },
+        },
+      };
+      const clearMerged = mergePearSnapshots(withExplicit, newerClear);
+      assert.equal(clearMerged.merged.subscriptions[feedUrl].settings?.smartSpeed, null);
+      assert.equal(clearMerged.podcastSettingsToUpdate[0]?.settings.smartSpeed, null);
+    }
+
+    const remoteMalformed = {
+      ...remoteOldPeer,
+      subscriptions: {
+        [feedUrl]: {
+          ...remoteOldPeer.subscriptions[feedUrl],
+          updatedAt: T0 + 1000,
+          settingsUpdatedAt: T0 + 1000,
+          settings: { ...baseSettings, smartSpeed: 'false' as unknown as boolean },
+        },
+      },
+    };
+    const sanitized = mergePearSnapshots(localSnap, remoteMalformed);
+    assert.equal(sanitized.podcastSettingsToUpdate[0]?.settings.smartSpeed, null);
+  });
 });

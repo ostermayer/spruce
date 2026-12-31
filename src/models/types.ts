@@ -171,6 +171,7 @@ export interface PodcastOverrideSettings {
   autoDeletePlayed: AutoDeletePlayedMode;
   playbackSpeed: number | null; // null = use global
   voiceBoost?: boolean | null; // null/undefined = use global
+  smartSpeed?: boolean | null; // null/undefined = use global
   smartSkipMode?: SmartSkipMode | null; // null/undefined = use global ('auto' | 'manual' | 'off')
   smartSkip?: boolean | null; // legacy boolean override kept for backward compatibility
   skipIntroSeconds: number | null; // null = use global
@@ -185,6 +186,11 @@ export interface PodcastOverrideSettings {
   customArtworkUrl?: string;
   username?: string;
   hasPassword?: boolean; // Password itself lives in expo-secure-store, never SQLite
+}
+
+/** Strict nullable-boolean sanitizer shared across DB hydration, backups, Pear sync, and rule resolution. */
+export function normalizeNullableBoolean(value: unknown): boolean | null {
+  return typeof value === 'boolean' ? value : null;
 }
 
 export interface Podcast {
@@ -504,6 +510,7 @@ export const DEFAULT_PODCAST_SETTINGS: PodcastOverrideSettings = {
   autoDeletePlayed: 'global',
   playbackSpeed: null,
   voiceBoost: null,
+  smartSpeed: null,
   smartSkipMode: null,
   skipIntroSeconds: null,
   skipOutroSeconds: null,

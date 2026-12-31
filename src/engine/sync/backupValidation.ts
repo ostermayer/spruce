@@ -11,8 +11,10 @@ import {
   DefaultOpenScreen,
   EpisodeBookmark,
   GlobalSettings,
+  normalizeNullableBoolean,
   Playlist,
   Podcast,
+  PodcastOverrideSettings,
 } from '../../models/types';
 import { normalizeSmartSpeedLevel } from '../playback/smartSpeedProfiles';
 import { normalizeTextSizes, type TextSizes } from '../../theme/textScale';
@@ -172,6 +174,24 @@ export function hasBlankFeedAddress(raw: unknown): boolean {
 }
 
 /**
+ * The settings a restore writes to a show: the backup's, with this device's saved login. A
+ * backup from before per-show Smart Speed says nothing about it, so the field is left out and
+ * the show keeps the choice it has when the write happens.
+ */
+export function restoredPodcastSettings(
+  backup: PodcastOverrideSettings,
+  live: PodcastOverrideSettings | undefined
+): PodcastOverrideSettings {
+  const settings: PodcastOverrideSettings = {
+    ...DEFAULT_PODCAST_SETTINGS,
+    ...backup,
+    hasPassword: live?.hasPassword ?? false,
+  };
+  if (backup.smartSpeed === undefined) delete settings.smartSpeed;
+  return settings;
+}
+
+/**
  * Fills every NOT NULL podcast column; returns null when the title is missing, or the feed
  * URL (a blank one too: a show without an address could never refresh).
  */
@@ -183,6 +203,7 @@ export function normalizeBackupPodcast(raw: unknown, nowMs = Date.now()): Podcas
   if (!normalizeFeedUrl(feedUrl)) return null;
   const subscribedAt = timestampOr(raw.subscribedAt, 0);
   const { notSubscribed, restoredPlaylistRefs, ...shared } = raw;
+  const normalizedSettings = normalizeAgainstDefaults(DEFAULT_PODCAST_SETTINGS, raw.settings);
   return {
     ...(shared as unknown as Podcast),
     id: listedPodcastId(raw) ?? stableId('pod', normalizeFeedUrl(feedUrl)),
@@ -200,7 +221,15 @@ export function normalizeBackupPodcast(raw: unknown, nowMs = Date.now()): Podcas
     subscribedAt,
     peerSubscribedAt: restoredPeerSubscribedAt(raw.peerSubscribedAt, subscribedAt, nowMs),
     updatedAt: timestampOr(raw.updatedAt, 0),
-    settings: normalizeAgainstDefaults(DEFAULT_PODCAST_SETTINGS, raw.settings),
+    settings: {
+      ...normalizedSettings,
+      voiceBoost: normalizeNullableBoolean(normalizedSettings.voiceBoost),
+      // Absent stays absent: a backup from before per-show Smart Speed says nothing about it.
+      smartSpeed:
+        isRecord(raw.settings) && raw.settings.smartSpeed !== undefined
+          ? normalizeNullableBoolean(raw.settings.smartSpeed)
+          : undefined,
+    },
   };
 }
 

@@ -772,7 +772,7 @@ export default function GlobalSettingsScreen() {
           subtitle={
             smartSpeedSavedSeconds >= 5
               ? `Shortens dead air dynamically • Saved ${formatSavedShort(smartSpeedSavedSeconds)}`
-              : 'Automatically shortens dead air without changing voices'
+              : 'Shortens silent pauses while keeping natural speech pacing'
           }
           switchValue={smartSpeed.value}
           onSwitchChange={(v) => {

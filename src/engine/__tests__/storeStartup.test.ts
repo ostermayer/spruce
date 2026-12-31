@@ -5629,6 +5629,43 @@ describe('Perf quick wins R2: Android badge notification safety (F1), background
     assert.deepEqual(appliedRates, [2.0]);
     assert.equal((store.getState().playback as { playbackSpeed: number }).playbackSpeed, 1.5);
   });
+
+  it('a remote show settings snapshot with an unchanged speed keeps the speed of the playing video', async () => {
+    const { store, player } = playbackRuntime();
+    const appliedRates: number[] = [];
+    player.applyPlaybackRate = (rate: number) => {
+      appliedRates.push(rate);
+      return rate;
+    };
+    const settings = { ...DEFAULT_PODCAST_SETTINGS, playbackSpeed: null };
+    store.setState({
+      initialized: true,
+      podcasts: [{ ...podcastFixture('pod_remote'), settings }],
+      episodes: [episodeFixture('ep_remote', { podcastId: 'pod_remote', mediaType: 'video' })],
+      // Smart Skip is off, so the full snapshot starts no ad lookup that outlives the test.
+      settings: { ...(store.getState().settings as object), defaultPlaybackSpeed: 2.0, smartSkipMode: 'off' },
+      playback: {
+        ...(store.getState().playback as object),
+        currentEpisodeId: 'ep_remote',
+        activeMediaType: 'video',
+        playbackSpeed: 2.5,
+      },
+    });
+    const update = store.getState().updatePodcastSettings as (
+      id: string, patch: Record<string, unknown>, pw?: string, opts?: { fromRemote?: boolean; remoteUpdatedAt?: number }
+    ) => Promise<void>;
+    const speed = () => (store.getState().playback as { playbackSpeed: number }).playbackSpeed;
+
+    await update('pod_remote', { ...settings, smartSpeed: true }, undefined, { fromRemote: true, remoteUpdatedAt: 2000 });
+    assert.deepEqual(appliedRates, []);
+    assert.equal(speed(), 2.5);
+
+    // A peer's real speed edit still applies, and so does the listener's own Use Default.
+    await update('pod_remote', { ...settings, playbackSpeed: 1.5 }, undefined, { fromRemote: true, remoteUpdatedAt: 3000 });
+    assert.equal(speed(), 1.5);
+    await update('pod_remote', { playbackSpeed: null });
+    assert.equal(speed(), 2.0);
+  });
 });
 
 describe('The store harness reaches no server and leaves nothing running', () => {
@@ -5697,10 +5734,12 @@ describe('Hidden show remote membership', () => {
 
 describe('Hidden shows in the store', () => {
   function fixture() {
-    const [app, parser, storage, cloud, directory, pear, model] = loadInOrder([
+    const [app, parser, storage, cloud, directory, pear, model, validation] = loadInOrder([
       STORE, 'engine/parser/feedParser.ts', 'engine/storage/database.ts', 'engine/storage/cloudBackup.ts',
       'engine/discovery/directoryService.ts', 'engine/sync/pearSyncClient.ts', 'engine/sync/pearSyncModel.ts',
+      'engine/sync/backupValidation.ts',
     ]);
+    const fromBackup = validation.normalizeBackupPodcast as (raw: unknown) => Podcast;
     directory.searchDirectoryFeedUrls = async () => [];
     directory.askFeedListings = async () => [];
     const store = app.usePineStore as StoreLike;
@@ -5740,7 +5779,7 @@ describe('Hidden shows in the store', () => {
         tombstones: { unsubscribedFeeds: {}, deletedPlaylists, deletedBookmarks: {} } });
       (pear.pearSyncClient as { events: { onRemoteSnapshot(s: object): void } }).events.onRemoteSnapshot(snapshot);
     });
-    return { store, db, parser, parsed, seed, saved, subscribe, state, kept, hidden, cloud, directory, applyPeer };
+    return { store, db, parser, parsed, seed, saved, subscribe, state, kept, hidden, cloud, directory, applyPeer, fromBackup };
   }
 
   it('final preview – Pear removes a withheld playlist only for a newer deletion', async () => {
@@ -6290,6 +6329,77 @@ describe('Hidden shows in the store', () => {
     await f.subscribe();
     assert.equal(f.state().podcasts[0].settings.playbackSpeed, 1.25);
     assert.deepEqual(pending, []);
+  });
+
+  it('a backup from before per-show Smart Speed keeps the choice of a show already here', async () => {
+    for (const kind of ['json', 'cloud'] as const) {
+      for (const [inBackup, expected] of [[undefined, false], [null, null], [true, true]] as const) {
+        const f = fixture();
+        f.seed();
+        Object.assign(f.hidden, { notSubscribed: undefined });
+        f.hidden.settings = { ...f.hidden.settings, smartSpeed: false };
+        const backup = structuredClone(f.parsed.podcast);
+        backup.settings.playbackSpeed = 1.25;
+        if (inBackup === undefined) delete backup.settings.smartSpeed;
+        else backup.settings.smartSpeed = inBackup;
+        f.db.saveSettings = f.db.saveDeferredSubscriptions = async () => {};
+        f.store.setState({ updateGlobalSettings: async () => {}, subscribeToFeed: async () => f.state().podcasts[0] });
+        if (kind === 'json') {
+          await (f.store.getState().importFullBackupJson as (json: string) => Promise<unknown>)(JSON.stringify({
+            schemaVersion: 1, exportedAt: new Date().toISOString(), app: 'Spruce',
+            settings: f.store.getState().settings, podcasts: [backup], playlists: [], episodeStates: [],
+          }));
+        } else {
+          f.cloud.readCloudBackupSnapshot = async () => ({
+            categories: { podcasts: { included: true } }, podcasts: [f.fromBackup(backup)],
+          });
+          await (f.store.getState().restoreFromCloudBackupSnapshot as () => Promise<unknown>)();
+        }
+        const settings = f.state().podcasts[0].settings;
+        assert.equal(settings.playbackSpeed, 1.25, `${kind}: the backup's settings apply`);
+        assert.equal(settings.smartSpeed, expected, `${kind}: backup has ${inBackup}`);
+      }
+    }
+  });
+
+  it('a Smart Speed choice made while a restore reads the feed is kept when the backup has none', async () => {
+    const f = fixture();
+    f.seed();
+    Object.assign(f.hidden, { notSubscribed: undefined });
+    f.hidden.settings = { ...f.hidden.settings, smartSpeed: true };
+    const backup = structuredClone(f.parsed.podcast);
+    delete backup.settings.smartSpeed;
+    f.db.saveSettings = f.db.saveDeferredSubscriptions = f.db.patchPodcastSettings = async () => {};
+    f.store.setState({ updateGlobalSettings: async () => {}, subscribeToFeed: async () => {
+      await (f.store.getState().updatePodcastSettings as (id: string, patch: object) => Promise<void>)('show', { smartSpeed: false });
+      return f.state().podcasts[0];
+    } });
+    await (f.store.getState().importFullBackupJson as (json: string) => Promise<unknown>)(JSON.stringify({
+      schemaVersion: 1, exportedAt: new Date().toISOString(), app: 'Spruce',
+      settings: f.store.getState().settings, podcasts: [backup], playlists: [], episodeStates: [],
+    }));
+    assert.equal(f.state().podcasts[0].settings.smartSpeed, false);
+  });
+
+  it('a deferred old backup that wins on Add keeps the Smart Speed choice of the hidden show', async () => {
+    const f = fixture();
+    f.seed();
+    f.hidden.settings = { ...f.hidden.settings, smartSpeed: false };
+    f.hidden.updatedAt = 100;
+    f.parser.fetchAndParseFeed = async () => { throw new Error('offline'); };
+    const backup = structuredClone(f.parsed.podcast);
+    delete backup.settings.smartSpeed;
+    backup.settings.playbackSpeed = 1.25;
+    backup.updatedAt = 200;
+    f.db.saveSettings = f.db.saveDeferredSubscriptions = async () => {};
+    f.store.setState({ updateGlobalSettings: async () => {} });
+    await (f.store.getState().importFullBackupJson as (json: string) => Promise<unknown>)(JSON.stringify({
+      schemaVersion: 1, exportedAt: new Date().toISOString(), app: 'Spruce',
+      settings: f.store.getState().settings, podcasts: [backup], playlists: [], episodeStates: [],
+    }));
+    f.parser.fetchAndParseFeed = async () => ({ parsed: structuredClone(f.parsed) });
+    const added = await f.subscribe();
+    assert.deepEqual([added.settings.playbackSpeed, added.settings.smartSpeed], [1.25, false]);
   });
 
   it('offline retry after cleanup consumes the deferred record before unsubscribe', async () => {

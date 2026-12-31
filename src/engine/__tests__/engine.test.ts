@@ -71,6 +71,7 @@ import { METER_STALL_MS, SilenceSampleDecision, SilenceTrimmer } from '../playba
 import { AdaptiveThreshold } from '../playback/silenceThreshold';
 import {
   computeTrimBoostRate,
+  isSmartSpeedRateCapped,
   normalizeSmartSpeedLevel,
   SMART_SPEED_PROFILES,
 } from '../playback/smartSpeedProfiles';
@@ -1644,18 +1645,21 @@ describe('Smart Speed (silenceTrimmer)', () => {
     ]);
     assert.ok(pannedStereoRms !== null && pannedStereoRms > 0.1);
 
-    assert.equal(computeTrimBoostRate(1.0, 'gentle'), 1.45);
-    assert.equal(computeTrimBoostRate(1.0, 'balanced'), 1.6);
-    assert.equal(computeTrimBoostRate(1.0, 'strong'), 1.75);
+    assert.equal(computeTrimBoostRate(1.0, 'gentle'), 1.6);
+    assert.equal(computeTrimBoostRate(1.0, 'balanced'), 1.8);
+    assert.equal(computeTrimBoostRate(1.0, 'strong'), 2.0);
   });
 
-  it('trims a normal master (speech -20, room tone -60) on the same frames as the old fixed thresholds', () => {
+  it('trims a normal master (speech -20, room tone -60) with unbiased half-frame onset credit', () => {
     for (const level of SMART_SPEED_LEVELS) {
       const feed = new SmartSpeedFeed(level);
       const { minSilenceHoldMs } = SMART_SPEED_PROFILES[level];
       const boost = computeTrimBoostRate(1.0, level);
-      // The old rule trimmed on the first -60 frame at least the hold after the pause began.
-      const firstTrimIndex = Math.ceil(minSilenceHoldMs / METER_FRAME_MS);
+      // Frame 0 receives half-frame onset credit (25 ms at 50 ms polling); subsequent frames add 50 ms.
+      const firstTrimIndex = Math.max(
+        1,
+        Math.ceil((minSilenceHoldMs - METER_FRAME_MS * 0.5) / METER_FRAME_MS)
+      );
       for (let cycle = 0; cycle < 3; cycle++) {
         const speech = feed.run(NORMAL_SPEECH_DB, 3000);
         assert.ok(speech.every((d) => !d.isTrimming), `${level}: speech is never trimmed`);
@@ -1839,7 +1843,11 @@ describe('Smart Speed (silenceTrimmer)', () => {
     assert.ok(Math.abs(wake.savedDeltaMs - METER_FRAME_MS * (boost - 1)) < 1e-9);
 
     // Boosted from the first trimmed frame up to the wake frame.
-    const trimStartMs = Math.ceil(minSilenceHoldMs / METER_FRAME_MS) * METER_FRAME_MS;
+    const firstTrimIndex = Math.max(
+      1,
+      Math.ceil((minSilenceHoldMs - METER_FRAME_MS * 0.5) / METER_FRAME_MS)
+    );
+    const trimStartMs = firstTrimIndex * METER_FRAME_MS;
     const savedMs = [...pause, wake].reduce((sum, d) => sum + d.savedDeltaMs, 0);
     assert.ok(Math.abs(savedMs - (PAUSE_MS - trimStartMs) * (boost - 1)) < 1e-9, `got ${savedMs}`);
   });
@@ -1897,7 +1905,6 @@ describe('Smart Speed (silenceTrimmer)', () => {
 
   it('ends a lost boost at the 4 s cap even with fresh levels', () => {
     const maxBoostMs = 4000; // MAX_BOOST_MS
-    const boost = computeTrimBoostRate(1.0, 'gentle');
     const feed = new SmartSpeedFeed('gentle');
     feed.run(NORMAL_SPEECH_DB, 2000);
     let boostAtMs = -1;
@@ -1911,7 +1918,8 @@ describe('Smart Speed (silenceTrimmer)', () => {
     assert.equal(feed.trimmer.wakeForLostBoost(boostAtMs + maxBoostMs - 1), null, 'fresh levels');
     const wake = feed.trimmer.wakeForLostBoost(boostAtMs + maxBoostMs);
     assert.equal(wake?.nextRate, 1.0);
-    assert.ok(Math.abs((wake?.savedDeltaMs ?? 0) - METER_FRAME_MS * (boost - 1)) < 1e-9);
+    // The player already lost the boost, so no phantom saved time is credited.
+    assert.equal(wake?.savedDeltaMs, 0);
     assert.equal(feed.trimmer.getIsTrimming(), false);
   });
 
@@ -1935,26 +1943,34 @@ describe('Smart Speed (silenceTrimmer)', () => {
 
   it('ends a silent run on an empty buffer', () => {
     const feed = new SmartSpeedFeed('gentle');
+    const { minSilenceHoldMs } = SMART_SPEED_PROFILES.gentle;
+    const almostHoldFrames = Math.max(1, Math.ceil((minSilenceHoldMs - METER_FRAME_MS * 0.5) / METER_FRAME_MS));
     feed.run(NORMAL_SPEECH_DB, 2000);
-    // 500 ms of silence: one more quiet frame would complete Gentle's 550 ms hold.
-    assert.ok(feed.run(NORMAL_ROOM_TONE_DB, 550).every((d) => !d.isTrimming));
+    // One quiet frame short of Gentle's hold.
+    assert.ok(feed.run(NORMAL_ROOM_TONE_DB, almostHoldFrames * METER_FRAME_MS).every((d) => !d.isTrimming));
     assert.deepEqual(feed.trimmer.processRms(null, feed.nowMs), NO_OP_DECISION);
     feed.nowMs += METER_FRAME_MS;
     assert.equal(feed.frame(NORMAL_ROOM_TONE_DB).isTrimming, false, 'the hold starts again');
-    assert.equal(lastOf(feed.run(NORMAL_ROOM_TONE_DB, 550)).isTrimming, true);
+    assert.equal(lastOf(feed.run(NORMAL_ROOM_TONE_DB, almostHoldFrames * METER_FRAME_MS)).isTrimming, true);
   });
 
   it('ends a silent run on a gap over 500 ms, and counts a jittery gap as 200 ms of hold', () => {
     const feed = new SmartSpeedFeed('gentle');
+    const { minSilenceHoldMs } = SMART_SPEED_PROFILES.gentle;
+    const holdFramesAfterGap = Math.ceil(minSilenceHoldMs / METER_FRAME_MS);
     feed.run(NORMAL_SPEECH_DB, 2000);
     assert.ok(feed.run(NORMAL_ROOM_TONE_DB, 300).every((d) => !d.isTrimming));
-    feed.nowMs += 2000; // meter outage: speech may have played unseen
+    feed.nowMs += 2000; // meter outage: speech may have played unseen (no frame-0 credit after gap)
     assert.equal(feed.frame(NORMAL_ROOM_TONE_DB).isTrimming, false);
-    assert.ok(feed.run(NORMAL_ROOM_TONE_DB, 500).every((d) => !d.isTrimming), 'a full hold again');
+    assert.ok(
+      feed.run(NORMAL_ROOM_TONE_DB, (holdFramesAfterGap - 1) * METER_FRAME_MS).every((d) => !d.isTrimming),
+      'a full hold again'
+    );
     assert.equal(feed.frame(NORMAL_ROOM_TONE_DB).isTrimming, true);
 
-    // Android Visualizer jitter: levels 300 ms apart still trim. Each gap adds only 200 ms,
-    // so Gentle's 550 ms hold is met on the fourth level (0, 200, 400, 600 ms).
+    // Android Visualizer jitter: levels 300 ms apart still trim. Each gap adds only 200 ms
+    // (no half-frame onset credit when dtMs > 120 ms), so Gentle's 450 ms hold is met on the
+    // fourth level (0, 200, 400, 600 ms).
     const jittery = new SmartSpeedFeed('gentle');
     jittery.run(NORMAL_SPEECH_DB, 2000);
     jittery.nowMs += 300 - METER_FRAME_MS;
@@ -1962,9 +1978,8 @@ describe('Smart Speed (silenceTrimmer)', () => {
     assert.deepEqual(levels.map((d) => d.isTrimming), [false, false, false, true]);
   });
 
-  it('ends a boost when the meter stops sending levels, empty buffers included', () => {
+  it('ends a boost when the meter stops sending levels, empty buffers included, without counting phantom saved time', () => {
     const feed = new SmartSpeedFeed('gentle');
-    const boost = computeTrimBoostRate(1.0, 'gentle');
     feed.run(NORMAL_SPEECH_DB, 2000);
     assert.equal(lastOf(feed.run(NORMAL_ROOM_TONE_DB, 1000)).isTrimming, true);
     const lastLevelAtMs = feed.nowMs - METER_FRAME_MS;
@@ -1978,20 +1993,18 @@ describe('Smart Speed (silenceTrimmer)', () => {
     const stallWake = feed.trimmer.wakeForStall(lastLevelAtMs + METER_STALL_MS);
     assert.equal(stallWake?.nextRate, 1.0);
     assert.equal(stallWake?.isTrimming, false);
-    // The boosted second since the last level counts as time saved.
-    assert.ok(Math.abs((stallWake?.savedDeltaMs ?? 0) - METER_STALL_MS * (boost - 1)) < 1e-9);
+    // While the meter was stalled we cannot prove playback stayed boosted: credit 0 saved ms.
+    assert.equal(stallWake?.savedDeltaMs, 0);
     assert.equal(feed.trimmer.getIsTrimming(), false);
     assert.equal(feed.trimmer.wakeForStall(lastLevelAtMs + 5000), null, 'nothing left to end');
   });
 
-  it('caps the time a stall wake counts as saved', () => {
+  it('credits zero saved time on a long stall wake', () => {
     const feed = new SmartSpeedFeed('gentle');
-    const boost = computeTrimBoostRate(1.0, 'gentle');
     feed.run(NORMAL_SPEECH_DB, 2000);
     assert.equal(lastOf(feed.run(NORMAL_ROOM_TONE_DB, 1000)).isTrimming, true);
     const stallWake = feed.trimmer.wakeForStall(feed.nowMs + 60_000);
-    // One stall plus one 500 ms status interval at most.
-    assert.ok(Math.abs((stallWake?.savedDeltaMs ?? 0) - 1500 * (boost - 1)) < 1e-9);
+    assert.equal(stallWake?.savedDeltaMs, 0);
   });
 
   it('ends a boost on a level after a gap over 500 ms, and a sparse meter never boosts', () => {
@@ -2007,13 +2020,13 @@ describe('Smart Speed (silenceTrimmer)', () => {
     assert.ok(jittery.every((d) => d.isTrimming && d.nextRate === null));
     assert.ok(jittery.every((d) => Math.abs(d.savedDeltaMs - frameGapCapMs * (boost - 1)) < 1e-9));
 
-    // One level a second: the first wakes the trimmer, with only the capped interval saved.
+    // One level a second: the first wakes the trimmer with 0 saved ms (gap wake cannot prove boost).
     // Each later gap also ends the silent run, so the boost never comes back.
     feed.nowMs += METER_STALL_MS - 300;
     const wake = feed.frame(NORMAL_ROOM_TONE_DB, METER_STALL_MS);
     assert.equal(wake.nextRate, 1.0);
     assert.equal(wake.isTrimming, false);
-    assert.ok(Math.abs(wake.savedDeltaMs - frameGapCapMs * (boost - 1)) < 1e-9);
+    assert.equal(wake.savedDeltaMs, 0);
     const sparse = feed.run(NORMAL_ROOM_TONE_DB, 20_000, METER_STALL_MS);
     assert.ok(sparse.every((d) => !d.isTrimming && d.nextRate === null), 'never boosts again');
 
@@ -2057,7 +2070,7 @@ describe('Smart Speed (silenceTrimmer)', () => {
       }
       const expectedAtMs = seek
         ? wakeAtMs + METER_FRAME_MS + minSilenceHoldMs
-        : wakeAtMs + wakeCooldownMs + minSilenceHoldMs;
+        : wakeAtMs + METER_FRAME_MS + wakeCooldownMs + minSilenceHoldMs;
       assert.equal(trimAtMs, expectedAtMs, seek ? 'seek' : 'reset');
     }
   });
@@ -2119,7 +2132,7 @@ describe('Smart Speed (silenceTrimmer)', () => {
     for (const bad of ['constructor', '__proto__', 'toString', 'loud', '', undefined, null, 42]) {
       assert.equal(normalizeSmartSpeedLevel(bad), 'gentle', `level ${String(bad)}`);
     }
-    assert.equal(computeTrimBoostRate(1.0, 'constructor' as SmartSpeedLevel), 1.45);
+    assert.equal(computeTrimBoostRate(1.0, 'constructor' as SmartSpeedLevel), 1.6);
     assert.equal(normalizeBackupSettings({ smartSpeedLevel: '__proto__' }).smartSpeedLevel, 'gentle');
     assert.equal(normalizeBackupSettings({ smartSpeedLevel: 'strong' }).smartSpeedLevel, 'strong');
 
@@ -2159,6 +2172,172 @@ describe('Smart Speed (silenceTrimmer)', () => {
 
     threshold.learn(-70, METER_FRAME_MS);
     assert.ok(threshold.state(limits).floorDb < initial.floorDb, 'a usable frame still teaches');
+  });
+
+  it('measures hold and cooldown in media time at >1.0x base speed instead of inflating with baseRate', () => {
+    const feed = new SmartSpeedFeed('gentle');
+    feed.trimmer.setBaseRate(1.5);
+    const { minSilenceHoldMs } = SMART_SPEED_PROFILES.gentle;
+    const expectedBoost = computeTrimBoostRate(1.5, 'gentle');
+    feed.run(NORMAL_SPEECH_DB, 2000);
+
+    // At 1.5x, each 50 ms wall frame covers 75 ms of podcast audio.
+    // Frame 0 gets 37.5 ms onset credit; subsequent frames add 75 ms -> 450 ms reached at frame 6 (300 ms wall).
+    const pause = feed.run(NORMAL_ROOM_TONE_DB, 400);
+    const firstTrim = pause.findIndex((d) => d.isTrimming);
+    assert.equal(firstTrim, 6, `expected trim on frame 6 (300 ms wall = 450 ms media), got ${firstTrim}`);
+    assert.equal(pause[firstTrim].nextRate, expectedBoost);
+    assert.ok(firstTrim * METER_FRAME_MS < minSilenceHoldMs, 'wall time must be shorter than 1.0x hold');
+
+    // Cooldown drains incrementally in media time without re-scaling earlier intervals on rate change.
+    const wakeAtMs = feed.nowMs;
+    assert.equal(feed.frame(NORMAL_SPEECH_DB).nextRate, 1.5);
+    // Run 300 ms wall at 1.5x (= 450 ms media) to complete the cooldown; then drop to 0.5x.
+    // Cooldown must STAY complete instead of retroactively re-extending to 900 ms wall time.
+    feed.run(NORMAL_SPEECH_DB, 300);
+    feed.trimmer.setBaseRate(0.5);
+    // Verify silence starts accumulating right away at 0.5x (450 ms media = 900 ms wall = 18 frames).
+    const slowPause = feed.run(NORMAL_ROOM_TONE_DB, 1000);
+    const slowFirstTrim = slowPause.findIndex((d) => d.isTrimming);
+    assert.equal(slowFirstTrim, 18, `cooldown must not re-extend after rate drop (got frame ${slowFirstTrim})`);
+
+    // Conversely, waking at 1.0x and jumping to 2.0x after 100 ms keeps the remaining 350 ms media cooldown.
+    const rateJump = new SmartSpeedFeed('gentle');
+    rateJump.run(NORMAL_SPEECH_DB, 2000);
+    assert.equal(lastOf(rateJump.run(NORMAL_ROOM_TONE_DB, 1000)).isTrimming, true);
+    assert.equal(rateJump.frame(NORMAL_SPEECH_DB).nextRate, 1.0); // 450 ms media cooldown
+    rateJump.run(NORMAL_SPEECH_DB, 100); // 100 ms media drained -> 350 ms media remaining
+    rateJump.trimmer.setBaseRate(1.5);
+    const afterJumpStart = rateJump.nowMs;
+    let afterJumpTrimAt: number | null = null;
+    while (afterJumpTrimAt === null && rateJump.nowMs < afterJumpStart + 2000) {
+      const atMs = rateJump.nowMs;
+      if (rateJump.frame(NORMAL_ROOM_TONE_DB).isTrimming) afterJumpTrimAt = atMs;
+    }
+    // 350 ms remaining at 1.5x = 233.3 ms -> 5 frames (250 ms) to finish cooldown, + 6 frames hold = 11 frames (550 ms).
+    assert.ok(
+      afterJumpTrimAt !== null && afterJumpTrimAt >= afterJumpStart + 500,
+      `expected incremental remaining cooldown after speed increase, got ${afterJumpTrimAt}`
+    );
+    assert.ok(wakeAtMs >= 0);
+  });
+
+  it('requires at least two consecutive silent frames before boosting even with a wide first frame', () => {
+    const feed = new SmartSpeedFeed('strong');
+    feed.trimmer.setBaseRate(1.5);
+    feed.run(NORMAL_SPEECH_DB, 2000);
+    // Advance clock BEFORE frame() so this single frame carries a real 120 ms interval (dtMs=120).
+    feed.nowMs += 120 - METER_FRAME_MS;
+    const single = feed.frame(NORMAL_ROOM_TONE_DB);
+    assert.equal(single.isTrimming, false, 'first silent frame must never trigger a boost alone');
+    // Reset to verify a 120 ms first frame even at 2.0x cannot trigger without a second silent frame.
+    const fast = new SmartSpeedFeed('strong');
+    fast.trimmer.setBaseRate(1.75);
+    fast.run(NORMAL_SPEECH_DB, 2000);
+    fast.nowMs += 120 - METER_FRAME_MS;
+    assert.equal(fast.frame(NORMAL_ROOM_TONE_DB).isTrimming, false);
+  });
+
+  it('reports when baseRate leaves no boost headroom and emits no phantom trims at 2.0x', () => {
+    assert.equal(isSmartSpeedRateCapped(1.0, 'gentle'), false);
+    assert.equal(isSmartSpeedRateCapped(1.5, 'gentle'), false);
+    assert.equal(isSmartSpeedRateCapped(1.95, 'gentle'), true);
+    assert.equal(isSmartSpeedRateCapped(2.0, 'strong'), true);
+
+    const feed = new SmartSpeedFeed('strong');
+    feed.trimmer.setBaseRate(2.0);
+    feed.run(NORMAL_SPEECH_DB, 1000);
+    const pause = feed.run(NORMAL_ROOM_TONE_DB, 2000);
+    assert.ok(pause.every((d) => !d.isTrimming && d.savedDeltaMs === 0));
+  });
+
+  it('never trims above the preset ceiling: quiet guests, music beds and loud room tone stay', () => {
+    // The level alone cannot tell a quiet guest from room tone, so there is no lift for noisy
+    // recordings (ADR-063). Each pattern broke one version of such a lift.
+    const patterns: Record<string, { turn: [number, number][]; keep: number[] }> = {
+      'guest after a gated pause': { turn: [[-12, 3000], [-90, 500], [-37, 4000]], keep: [-37] },
+      'guest at -40 after a gated pause': { turn: [[-12, 3000], [-90, 500], [-40, 4000]], keep: [-40] },
+      'guest between short gated gaps': {
+        turn: [[-12, 3000], [-90, 100], [-38, 800], [-90, 100], [-36, 800], [-90, 100], [-38, 800]],
+        keep: [-38, -36],
+      },
+      'guest after one short gated gap': {
+        turn: [[-12, 3000], [-90, 100], [-37, 500], [-39, 1000], [-37, 500]], keep: [-37, -39],
+      },
+      'guest right after the host': {
+        turn: [[-12, 3000], [-42, 800], [-12, 3000], [-37, 2000], [-39, 1000], [-37, 2000], [-42, 800]],
+        keep: [-37, -39],
+      },
+      'guest after a long silence': { turn: [[-14, 1500], [-90, 8000], [-36, 1500], [-40, 1500]], keep: [-36, -40] },
+      'music bed': { turn: [[-14, 1500], [-34, 1500]], keep: [-34] },
+      'low contrast': { turn: [[-36, 1500], [-40, 1500]], keep: [-36, -40] },
+    };
+    for (const level of SMART_SPEED_LEVELS) {
+      for (const [name, { turn, keep }] of Object.entries(patterns)) {
+        const feed = new SmartSpeedFeed(level);
+        let trimmed = 0;
+        for (let cycle = 0; cycle < 40; cycle++) {
+          for (const [db, ms] of turn) {
+            const boosted = feed.run(db, ms).filter((d) => d.isTrimming).length;
+            if (keep.includes(db)) trimmed += boosted;
+          }
+        }
+        assert.equal(trimmed, 0, `${level}: ${name}`);
+        assert.ok(feed.threshold() <= SMART_SPEED_PROFILES[level].enterDb, `${level}: ${name}`);
+      }
+    }
+  });
+
+  it('anchors boostFailed timestamp and avoids double-counting cooldown-ending onset credit', () => {
+    // Regression (Astra R3 #5): boostFailed 190 ms after last frame must not spend pre-wake gap on cooldown.
+    const feed = new SmartSpeedFeed('gentle');
+    const { wakeCooldownMs, minSilenceHoldMs } = SMART_SPEED_PROFILES.gentle;
+    feed.run(NORMAL_SPEECH_DB, 2000);
+    let boostAtMs: number | null = null;
+    while (boostAtMs === null && feed.nowMs < 5000) {
+      const atMs = feed.nowMs;
+      if (feed.frame(NORMAL_ROOM_TONE_DB).nextRate !== null) boostAtMs = atMs;
+    }
+    assert.ok(boostAtMs !== null);
+    const failAtMs = boostAtMs + 190;
+    feed.trimmer.boostFailed(failAtMs);
+    feed.nowMs = failAtMs + 10;
+    feed.frame(NORMAL_SPEECH_DB); // only 10 ms drained from cooldown, not 200 ms
+    let retrimAtMs: number | null = null;
+    while (retrimAtMs === null && feed.nowMs < failAtMs + 3000) {
+      const atMs = feed.nowMs;
+      if (feed.frame(NORMAL_ROOM_TONE_DB).isTrimming) retrimAtMs = atMs;
+    }
+    assert.ok(
+      retrimAtMs !== null && retrimAtMs >= failAtMs + wakeCooldownMs + minSilenceHoldMs - METER_FRAME_MS,
+      `expected full cooldown + hold after boostFailed, got delta ${retrimAtMs ? retrimAtMs - failAtMs : 'null'}`
+    );
+
+    // Regression (Astra R3 #6): Strong at 1.2x with 100 ms frames must not retrim before cooldown + hold (540 ms media = 450 ms wall).
+    const trimmer = new SilenceTrimmer();
+    trimmer.setEnabled(true);
+    trimmer.setLevel('strong');
+    trimmer.setBaseRate(1.2);
+    let t = 0;
+    for (let i = 0; i < 20; i++, t += 100) trimmer.processRms(dbToRms(NORMAL_SPEECH_DB), t);
+    while (!trimmer.getIsTrimming() && t < 5000) {
+      trimmer.processRms(dbToRms(NORMAL_ROOM_TONE_DB), t);
+      t += 100;
+    }
+    assert.equal(trimmer.getIsTrimming(), true);
+    const wakeAt = t;
+    assert.equal(trimmer.processRms(dbToRms(NORMAL_SPEECH_DB), t).nextRate, 1.2);
+    t += 100;
+    let retrimWallMs: number | null = null;
+    while (retrimWallMs === null && t < wakeAt + 2000) {
+      if (trimmer.processRms(dbToRms(NORMAL_ROOM_TONE_DB), t).isTrimming) retrimWallMs = t - wakeAt;
+      t += 100;
+    }
+    const minMediaMs = SMART_SPEED_PROFILES.strong.wakeCooldownMs + SMART_SPEED_PROFILES.strong.minSilenceHoldMs;
+    assert.ok(
+      retrimWallMs !== null && retrimWallMs * 1.2 >= minMediaMs,
+      `expected retrim media time >= ${minMediaMs}ms, got ${retrimWallMs ? retrimWallMs * 1.2 : 'null'}ms`
+    );
   });
 });
 
@@ -2902,18 +3081,45 @@ describe('Podcast Index API Client, Multi-Source Directory, Dual Audio/Video RSS
     );
     assert.ok(loudRes.targetLinearGain < 1.0 && loudRes.targetLinearGain >= 0.35);
 
-    // Per-podcast voiceBoost override cleanly beats GlobalSettings
-    const globalOn = { ...DEFAULT_GLOBAL_SETTINGS, voiceBoost: true };
+    // Per-podcast voiceBoost & smartSpeed overrides cleanly beat GlobalSettings
+    const globalOn = { ...DEFAULT_GLOBAL_SETTINGS, voiceBoost: true, smartSpeed: true };
+    const globalOff = { ...DEFAULT_GLOBAL_SETTINGS, voiceBoost: false, smartSpeed: false };
     const podOff = makePodcast({
       id: 'pod_vb_off',
-      settings: { ...DEFAULT_PODCAST_SETTINGS, voiceBoost: false },
+      settings: { ...DEFAULT_PODCAST_SETTINGS, voiceBoost: false, smartSpeed: false },
+    });
+    const podOn = makePodcast({
+      id: 'pod_vb_on',
+      settings: { ...DEFAULT_PODCAST_SETTINGS, voiceBoost: true, smartSpeed: true },
     });
     const podInherit = makePodcast({
       id: 'pod_vb_inh',
-      settings: { ...DEFAULT_PODCAST_SETTINGS, voiceBoost: null },
+      settings: { ...DEFAULT_PODCAST_SETTINGS, voiceBoost: null, smartSpeed: null },
     });
     assert.equal(resolveEffectivePlaybackRules(podOff, globalOn).voiceBoost, false);
     assert.equal(resolveEffectivePlaybackRules(podInherit, globalOn).voiceBoost, true);
+    assert.equal(resolveEffectivePlaybackRules(podOff, globalOn).smartSpeed, false);
+    assert.equal(resolveEffectivePlaybackRules(podOn, globalOff).smartSpeed, true);
+    assert.equal(resolveEffectivePlaybackRules(podInherit, globalOn).smartSpeed, true);
+    assert.equal(resolveEffectivePlaybackRules(podInherit, globalOff).smartSpeed, false);
+
+    // Malformed non-boolean smartSpeed values (e.g. string "false") fall back to global instead of truthy coercion
+    const podMalformed = makePodcast({
+      id: 'pod_ss_bad',
+      settings: { ...DEFAULT_PODCAST_SETTINGS, smartSpeed: 'false' as unknown as boolean },
+    });
+    assert.equal(resolveEffectivePlaybackRules(podMalformed, globalOff).smartSpeed, false);
+    assert.equal(resolveEffectivePlaybackRules(podMalformed, globalOn).smartSpeed, true);
+
+    // VoiceBoostLeveler with real Android 100 ms dtMs converges at the same wall-clock speed as 25 ms frames
+    const fastCadence = new VoiceBoostLeveler();
+    const slowCadence = new VoiceBoostLeveler();
+    for (let i = 0; i < 40; i++) fastCadence.processRms(0.025, 25); // 1000 ms total
+    for (let i = 0; i < 10; i++) slowCadence.processRms(0.025, 100); // 1000 ms total
+    assert.ok(
+      Math.abs(fastCadence.getCurrentGainDb() - slowCadence.getCurrentGainDb()) < 1.0,
+      `expected 100 ms dtMs convergence to match 25 ms (${fastCadence.getCurrentGainDb()} vs ${slowCadence.getCurrentGainDb()})`
+    );
   });
 
   it('resolves relative <podcast:transcript> URLs in both RSS and Atom feeds and prefers srt/vtt/json', () => {

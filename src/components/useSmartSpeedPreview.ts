@@ -85,16 +85,20 @@ export function stopSmartSpeedPreview(options?: { resumePodcast?: boolean }): vo
   }
 }
 
-async function getPreviewWavUri(mode: SmartSpeedPreviewMode): Promise<string> {
-  const expectedBytes = expectedPreviewWavBytes(mode);
-  const file = new File(Paths.cache, `smart-speed-preview-${previewCacheKey(mode)}.wav`);
+async function getPreviewWavUri(
+  mode: SmartSpeedPreviewMode,
+  baseRate = 1.0
+): Promise<string> {
+  const expectedBytes = expectedPreviewWavBytes(mode, baseRate);
+  const cacheKey = previewCacheKey(mode, baseRate);
+  const file = new File(Paths.cache, `smart-speed-preview-${cacheKey}.wav`);
   if (file.exists && file.size === expectedBytes) {
     return file.uri;
   }
-  const wav = synthesizeSmartSpeedPreviewWav(mode);
+  const wav = synthesizeSmartSpeedPreviewWav(mode, baseRate);
   const tmp = new File(
     Paths.cache,
-    `smart-speed-preview-${previewCacheKey(mode)}.${Date.now()}-${runId}.tmp`
+    `smart-speed-preview-${cacheKey}.${Date.now()}-${runId}.tmp`
   );
   try {
     await tmp.write(wav);
@@ -121,7 +125,10 @@ async function getPreviewWavUri(mode: SmartSpeedPreviewMode): Promise<string> {
   return file.uri;
 }
 
-async function toggleSmartSpeedPreview(mode: SmartSpeedPreviewMode): Promise<void> {
+async function toggleSmartSpeedPreview(
+  mode: SmartSpeedPreviewMode,
+  baseRate = 1.0
+): Promise<void> {
   if (state.playingMode === mode) {
     stopSmartSpeedPreview();
     return;
@@ -144,7 +151,7 @@ async function toggleSmartSpeedPreview(mode: SmartSpeedPreviewMode): Promise<voi
     await audioController.ensureAudioMode();
     if (runId !== myRun) return;
 
-    const uri = await getPreviewWavUri(mode);
+    const uri = await getPreviewWavUri(mode, baseRate);
     if (runId !== myRun) return;
 
     // If external playback (CarPlay, lock screen) resumed while preparing, cancel immediately.
@@ -176,7 +183,7 @@ async function toggleSmartSpeedPreview(mode: SmartSpeedPreviewMode): Promise<voi
       if (status.didJustFinish) finish();
     });
 
-    const timeline = buildSmartSpeedPreviewTimeline(mode);
+    const timeline = buildSmartSpeedPreviewTimeline(mode, baseRate);
     finishTimer = setTimeout(finish, timeline.totalDurationMs + 900);
 
     player.play();
@@ -207,8 +214,8 @@ export function useSmartSpeedPreview() {
     };
   }, []);
 
-  const togglePreview = useCallback((mode: SmartSpeedPreviewMode) => {
-    toggleSmartSpeedPreview(mode).catch(() => {});
+  const togglePreview = useCallback((mode: SmartSpeedPreviewMode, baseRate = 1.0) => {
+    toggleSmartSpeedPreview(mode, baseRate).catch(() => {});
   }, []);
 
   const stopPreview = useCallback(() => {

@@ -133,6 +133,7 @@ import { stopSmartSpeedPreview, useSmartSpeedPreview } from '../components/useSm
 import {
   SMART_SPEED_DESCRIPTIONS,
   SMART_SPEED_LEVEL_ORDER,
+  smartSpeedCappedNotice,
 } from '../engine/playback/smartSpeedPreview';
 import {
   findActiveChapterIndex,
@@ -1136,8 +1137,12 @@ function PlayerSpeedSheetBody({
   setSmartSkipMode,
   updateGlobalSettings,
 }: PlayerSpeedSheetProps) {
-  const smartSpeed = useSmartSpeedSwitch();
+  const smartSpeed = useSmartSpeedSwitch(podcast?.id);
   const smartSpeedSavedSeconds = usePineStore(selectSmartSpeedSavedSeconds);
+  const smartSpeedCapMessage = smartSpeedCappedNotice(
+    playbackSpeed,
+    settings.smartSpeedLevel ?? 'gentle'
+  );
   const {
     playingMode: smartSpeedPreviewMode,
     previewError: smartSpeedPreviewError,
@@ -1155,7 +1160,7 @@ function PlayerSpeedSheetBody({
 
   useEffect(() => {
     stopPreview();
-  }, [smartSpeed.value, settings.smartSpeedLevel, stopPreview]);
+  }, [smartSpeed.value, settings.smartSpeedLevel, playbackSpeed, stopPreview]);
 
   useEffect(() => {
     return () => {
@@ -1426,7 +1431,7 @@ function PlayerSpeedSheetBody({
                             }
                             onPress={() => {
                               hapticImpact();
-                              toggleSmartSpeedPreview(btn.mode);
+                              toggleSmartSpeedPreview(btn.mode, playbackSpeed);
                             }}
                             style={[
                               styles.smartSpeedPreviewBtn,
@@ -1459,6 +1464,18 @@ function PlayerSpeedSheetBody({
                         );
                       })}
                     </View>
+                    {smartSpeedCapMessage ? (
+                      <Text
+                        style={{
+                          fontSize: 12,
+                          color: theme.colors.textSecondary,
+                          marginTop: 6,
+                          fontStyle: 'italic',
+                        }}
+                      >
+                        {smartSpeedCapMessage}
+                      </Text>
+                    ) : null}
                     {smartSpeedPreviewError ? (
                       <Text
                         style={{
@@ -1908,7 +1925,7 @@ export default function PlayerScreen() {
     (s) => s.clearCurrentPodcastSpeedOverride
   );
   const cyclePlaybackSpeed = usePineStore((s) => s.cyclePlaybackSpeed);
-  const smartSpeed = useSmartSpeedSwitch();
+  const smartSpeed = useSmartSpeedSwitch(podcast?.id);
   const setVoiceBoostEnabled = usePineStore((s) => s.setVoiceBoostEnabled);
   const setSmartSkipMode = usePineStore((s) => s.setSmartSkipMode);
   const skipActiveAdSegment = usePineStore((s) => s.skipActiveAdSegment);

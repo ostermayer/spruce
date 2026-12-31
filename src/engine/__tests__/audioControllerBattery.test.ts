@@ -10,6 +10,7 @@ import {
   type Podcast,
 } from '../../models/types';
 import { canSeekInPlace } from '../playback/pendingPlays';
+import { computeTrimBoostRate, SMART_SPEED_PROFILES } from '../playback/smartSpeedProfiles';
 
 interface FakeAudioPlayer {
   options: Record<string, unknown>;
@@ -1937,7 +1938,10 @@ describe('audioController battery optimizations', () => {
 });
 
 describe('audioController Smart Speed keeps the player at the expected rate', () => {
-  const GENTLE_BOOST = 1.45;
+  const GENTLE_BOOST = computeTrimBoostRate(1.0, 'gentle');
+  // After reset(), lastFrameAtMs is null so frame 1 has dtMs=0; each subsequent 50 ms frame adds 50 ms.
+  const FULL_HOLD_FRAMES_AFTER_RESET =
+    Math.ceil(SMART_SPEED_PROFILES.gentle.minSilenceHoldMs / 50) + 1;
   const SPEECH_RMS = 0.1; // -20 dBFS
   const SILENCE_RMS = 1e-5; // -100 dBFS: below every threshold, but not exact zeros
 
@@ -2077,7 +2081,7 @@ describe('audioController Smart Speed keeps the player at the expected rate', ()
       h.emitLevel(SILENCE_RMS);
       frames += 1;
     }
-    assert.equal(frames, 12, 'a full 550 ms hold after the rebuffer');
+    assert.equal(frames, FULL_HOLD_FRAMES_AFTER_RESET, 'a full hold after the rebuffer');
     h.controller.dispose();
   });
 
@@ -2165,7 +2169,7 @@ describe('audioController Smart Speed keeps the player at the expected rate', ()
       h.emitLevel(SILENCE_RMS);
       frames += 1;
     }
-    assert.equal(frames, 12, 'a full hold after the jump');
+    assert.equal(frames, FULL_HOLD_FRAMES_AFTER_RESET, 'a full hold after the jump');
 
     emitStatus(ap);
     assert.equal(ap.playbackRate, GENTLE_BOOST, 'a status on schedule keeps the boost');
@@ -2247,7 +2251,7 @@ describe('audioController Smart Speed keeps the player at the expected rate', ()
     const { h, ap } = await startSmartSpeedEpisode('android');
     emitStatus(ap);
     boostWithSilence(h, ap);
-    h.emitLevel(SPEECH_RMS); // wake: Gentle waits 650 ms before it looks for silence again
+    h.emitLevel(SPEECH_RMS); // wake: Gentle waits wakeCooldownMs before it looks for silence again
     emitStatus(ap, { isBuffering: true, isLoaded: false });
     emitStatus(ap);
     let frames = 0;
@@ -2255,7 +2259,69 @@ describe('audioController Smart Speed keeps the player at the expected rate', ()
       h.emitLevel(SILENCE_RMS);
       frames += 1;
     }
-    assert.equal(frames, 24, '650 ms cooldown, then the 550 ms hold');
+    const expectedFrames =
+      1 +
+      Math.ceil(SMART_SPEED_PROFILES.gentle.wakeCooldownMs / 50) +
+      Math.ceil((SMART_SPEED_PROFILES.gentle.minSilenceHoldMs - 25) / 50);
+    assert.equal(frames, expectedFrames, 'recovery frame + media cooldown + hold');
+    h.controller.dispose();
+  });
+
+  it('resets the fallback VoiceBoostLeveler clock on short external pauses and rebuffers', async () => {
+    const h = createHarness('android', { nativeVoiceBoostSupported: false });
+    h.controller.setVoiceBoost(true);
+    h.controller.setSmartSpeed(false);
+    await h.controller.loadAndPlay({
+      episode: makeEpisode(),
+      podcast: makePodcast(),
+      startPositionMs: 0,
+      playbackRate: 1.0,
+      skipForwardSeconds: 30,
+      skipBackwardSeconds: 15,
+      autoPlay: true,
+      smartSpeed: false,
+      voiceBoost: true,
+    });
+    const ap = h.getAudioPlayer()!;
+    emitStatus(ap);
+    h.emitLevel(0.1, 25); // normal speech
+    // Simulate a 250 ms external pause/rebuffer, then resume with a single loud frame.
+    emitStatus(ap, { playing: false, isBuffering: true });
+    h.clock.nowMs += 250;
+    emitStatus(ap, { playing: true, isBuffering: false });
+    h.emitLevel(0.4, 25);
+    assert.ok(
+      ap.volume > 0.9,
+      `expected 250 ms pause gap not to over-advance AGC (volume=${ap.volume})`
+    );
+    h.controller.dispose();
+  });
+
+  it('feeds real elapsed dtMs to the fallback VoiceBoostLeveler on 100 ms Android frames', async () => {
+    const h = createHarness('android', { nativeVoiceBoostSupported: false });
+    h.controller.setVoiceBoost(true);
+    h.controller.setSmartSpeed(false);
+    await h.controller.loadAndPlay({
+      episode: makeEpisode(),
+      podcast: makePodcast(),
+      startPositionMs: 0,
+      playbackRate: 1.0,
+      skipForwardSeconds: 30,
+      skipBackwardSeconds: 15,
+      autoPlay: true,
+      smartSpeed: false,
+      voiceBoost: true,
+    });
+    const ap = h.getAudioPlayer()!;
+    emitStatus(ap);
+    // 5 loud (-8 dBFS) frames spaced 100 ms apart = 500 ms total; with real dtMs, AGC cuts quickly.
+    for (let i = 0; i < 5; i++) {
+      h.emitLevel(0.4, 100);
+    }
+    assert.ok(
+      ap.volume < 0.72,
+      `expected fast 500 ms AGC cut using real 100 ms dtMs, got volume=${ap.volume}`
+    );
     h.controller.dispose();
   });
 
@@ -2455,7 +2521,7 @@ describe('audioController Smart Speed keeps the player at the expected rate', ()
       emitStatus(ap);
       const queued = ap.currentStatus; // a playing status at 1.25x, queued before the boost
       for (let i = 0; i < 30 && ap.playbackRate === 1.25; i++) h.emitLevel(SILENCE_RMS);
-      assert.equal(ap.playbackRate, 1.8);
+      assert.equal(ap.playbackRate, computeTrimBoostRate(1.25, 'gentle'));
       ap.waiting = true; // AVPlayer starts to wait
       h.controller.setSmartSpeed(false); // the restore is cached only
       const callsBefore = ap.rateCalls.length;

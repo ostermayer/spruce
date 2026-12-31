@@ -13,12 +13,12 @@
  */
 
 import { AUDIO_MAX_SPEED, AUDIO_MIN_SPEED, SmartSpeedLevel } from '../../models/types';
-import { AUDIO_UPDATE_INTERVAL_MS } from './playbackGuards';
 import { rmsToDbfs } from './pcmLevel';
 import { AdaptiveThreshold, AdaptiveThresholdState } from './silenceThreshold';
 import {
   computeTrimBoostRate,
   normalizeSmartSpeedLevel,
+  SMART_SPEED_MIN_BOOST_STEP,
   smartSpeedProfile,
   SmartSpeedProfile,
 } from './smartSpeedProfiles';
@@ -36,18 +36,18 @@ export interface SilenceSampleDecision {
 
 /** A longer gap (jitter, stall, throttled callbacks) counts as one frame of this length. */
 const MAX_FRAME_GAP_MS = 200;
+/** Only normal-cadence frames (50 ms iOS / 100 ms Android) receive the half-frame onset credit. */
+const MAX_ONSET_CREDIT_DT_MS = 120;
 /** A longer gap may hide speech: it ends a silent run or a boost. Wide for Visualizer jitter. */
 const TRIM_LEVEL_GAP_MS = 500;
 /** A boost this long ends, whatever the meter sends: a broken meter would keep speech fast. */
 const MAX_BOOST_MS = 4000;
 /** A boost ends after this long without a level: the meter stopped and speech would stay fast. */
 export const METER_STALL_MS = 1000;
-/** The stall check runs on status updates, so a stall is seen at most one interval late. */
-const MAX_STALL_SAVED_MS = METER_STALL_MS + AUDIO_UPDATE_INTERVAL_MS;
 /** Smallest rate difference worth sending to the player on a wake. */
 const MIN_RATE_CHANGE = 0.02;
 /** A boost this small or smaller is not worth a rate change. */
-const MIN_BOOST_STEP = 0.05;
+const MIN_BOOST_STEP = SMART_SPEED_MIN_BOOST_STEP;
 
 function decision(
   nextRate: number | null,
@@ -63,13 +63,16 @@ export class SilenceTrimmer {
   private baseRate = 1.0;
   private appliedRate = 1.0;
   private isTrimming = false;
-  /** Audio time of the current run of silent frames; null when no run is open. */
+  /** Podcast media time (ms) of the current run of silent frames; null when no run is open. */
   private silentForMs: number | null = null;
+  /** Consecutive silent frames in the current run; guards against single-frame triggers at high speed. */
+  private silentFrameCount = 0;
   /** Time of the last frame of any kind: the clock that gives each frame its interval. */
   private lastFrameAtMs: number | null = null;
   /** Time of the last frame with a level. A meter sending only empty buffers has stalled. */
   private lastLevelAtMs: number | null = null;
-  private lastWakeAtMs = -Infinity;
+  /** Remaining post-wake cooldown in podcast media time (ms); drains only while frames advance. */
+  private cooldownRemainingMediaMs = 0;
   private boostStartedAtMs = 0;
   /**
    * Set when a boost starts, cleared by a level above the threshold or a new episode. A meter
@@ -124,6 +127,7 @@ export class SilenceTrimmer {
     const needsRestore = this.isTrimming && Math.abs(this.appliedRate - this.baseRate) > 0.01;
     this.isTrimming = false;
     this.silentForMs = null;
+    this.silentFrameCount = 0;
     this.lastFrameAtMs = null;
     this.lastLevelAtMs = null;
     this.appliedRate = this.baseRate;
@@ -132,7 +136,7 @@ export class SilenceTrimmer {
 
   /** Like `reset()`, and also clears the cooldown: a seek or a reload starts somewhere new. */
   resetForSeek(): { restoreRate: number | null } {
-    this.lastWakeAtMs = -Infinity;
+    this.cooldownRemainingMediaMs = 0;
     return this.reset();
   }
 
@@ -158,32 +162,45 @@ export class SilenceTrimmer {
     this.lastLevelAtMs = nowMs;
     const profile = this.profile();
     const db = rmsToDbfs(rms);
-    // Judge this frame by what earlier frames taught, then learn from it.
+    const activeRate = this.isTrimming ? this.appliedRate : this.baseRate;
+    const mediaDtMs = dtMs * activeRate;
+    // Judge this frame by what earlier frames taught, then learn from it in podcast media time.
     const thresholdDb = this.threshold.thresholdDb(profile);
-    this.threshold.learn(db, dtMs);
+    this.threshold.learn(db, mediaDtMs);
     const isSound = db > thresholdDb;
     if (isSound) this.needsSpeechBeforeBoost = false; // the meter hears speech
-    if (!this.isTrimming) return this.watchForSilence(!isSound, dtMs, nowMs, profile);
-    return this.continueTrimming(isSound || followsGap || this.hasReachedCap(nowMs), dtMs, nowMs);
+    if (!this.isTrimming) return this.watchForSilence(!isSound, dtMs, followsGap, nowMs, profile);
+    return this.continueTrimming(
+      isSound || followsGap || this.hasReachedCap(nowMs),
+      followsGap,
+      dtMs,
+      nowMs
+    );
   }
 
-  /** Ends a boost after `METER_STALL_MS` without a level; null when nothing changed. */
+  /**
+   * Ends a boost after `METER_STALL_MS` without a level; null when nothing changed.
+   * Credits 0 saved ms: while the meter is stalled we cannot prove audio played boosted.
+   */
   wakeForStall(nowMs: number): SilenceSampleDecision | null {
-    return this.wakeWithoutLevelFor(METER_STALL_MS, MAX_STALL_SAVED_MS, nowMs);
+    return this.wakeWithoutLevelFor(METER_STALL_MS, nowMs);
   }
 
   /**
    * The player lost the boost. Ends it as a gap wake, so it is not applied again, when no level
    * came for `TRIM_LEVEL_GAP_MS` or it reached `MAX_BOOST_MS`; null when it may go on.
+   * Credits 0 saved ms because the player was no longer playing at the boosted rate.
    */
   wakeForLostBoost(nowMs: number): SilenceSampleDecision | null {
     const afterMs = this.hasReachedCap(nowMs) ? 0 : TRIM_LEVEL_GAP_MS;
-    return this.wakeWithoutLevelFor(afterMs, MAX_FRAME_GAP_MS, nowMs);
+    return this.wakeWithoutLevelFor(afterMs, nowMs);
   }
 
   /** The player refused the boost: leave trimming as a wake does, with no time saved. */
   boostFailed(nowMs: number): void {
-    if (this.isTrimming) this.wake(nowMs);
+    if (!this.isTrimming) return;
+    if (Number.isFinite(nowMs)) this.lastFrameAtMs = nowMs;
+    this.wake(nowMs);
   }
 
   private profile(): SmartSpeedProfile {
@@ -194,23 +211,20 @@ export class SilenceTrimmer {
     return this.isTrimming && nowMs - this.boostStartedAtMs >= MAX_BOOST_MS;
   }
 
-  private wakeWithoutLevelFor(
-    afterMs: number,
-    maxSavedMs: number,
-    nowMs: number
-  ): SilenceSampleDecision | null {
+  private wakeWithoutLevelFor(afterMs: number, nowMs: number): SilenceSampleDecision | null {
     const last = this.lastLevelAtMs;
     if (!this.isTrimming || last === null || !Number.isFinite(nowMs)) return null;
     const sinceLevelMs = nowMs - last;
     if (sinceLevelMs < afterMs) return null;
-    // No frame counted the time since the last level, and it played boosted.
-    const savedDeltaMs = this.boostSavedMs(Math.min(sinceLevelMs, maxSavedMs));
-    return { ...this.wake(nowMs), savedDeltaMs };
+    // Clear pre-wake frame clock so the next sample does not drain pre-wake time from cooldown.
+    this.lastFrameAtMs = null;
+    return this.wake(nowMs);
   }
 
   /** An empty, broken or ignored frame ends a silent run, as a loud frame does. */
   private skipFrame(): SilenceSampleDecision {
     this.silentForMs = null;
+    this.silentFrameCount = 0;
     return decision(null, this.isTrimming, 0);
   }
 
@@ -221,14 +235,22 @@ export class SilenceTrimmer {
     if (last === null) return 0;
     const gapMs = Math.max(0, nowMs - last);
     // Speech may have played during a meter outage, so a silent run does not span it.
-    if (gapMs > TRIM_LEVEL_GAP_MS) this.silentForMs = null;
+    if (gapMs > TRIM_LEVEL_GAP_MS) {
+      this.silentForMs = null;
+      this.silentFrameCount = 0;
+    }
     return Math.min(MAX_FRAME_GAP_MS, gapMs);
   }
 
   /** While trimming, a frame above the threshold (or after a gap) restores the base rate. */
-  private continueTrimming(isWake: boolean, dtMs: number, nowMs: number): SilenceSampleDecision {
-    // The capped interval up to this frame played boosted, the wake frame's interval included.
-    const savedDeltaMs = this.boostSavedMs(dtMs);
+  private continueTrimming(
+    isWake: boolean,
+    followsGap: boolean,
+    dtMs: number,
+    nowMs: number
+  ): SilenceSampleDecision {
+    // A >500 ms gap means the meter stopped arriving: like wakeForStall, credit 0 saved ms.
+    const savedDeltaMs = followsGap ? 0 : this.boostSavedMs(dtMs);
     if (!isWake) return decision(null, true, savedDeltaMs);
     return { ...this.wake(nowMs), savedDeltaMs };
   }
@@ -242,8 +264,11 @@ export class SilenceTrimmer {
   private wake(nowMs: number): SilenceSampleDecision {
     this.isTrimming = false;
     this.silentForMs = null;
-    // A broken clock must not set the cooldown: +Infinity would block trimming for good.
-    if (Number.isFinite(nowMs)) this.lastWakeAtMs = nowMs;
+    this.silentFrameCount = 0;
+    // A broken clock must not set the cooldown.
+    if (Number.isFinite(nowMs)) {
+      this.cooldownRemainingMediaMs = this.profile().wakeCooldownMs;
+    }
     if (Math.abs(this.appliedRate - this.baseRate) <= MIN_RATE_CHANGE) {
       return decision(null, false, 0);
     }
@@ -251,21 +276,49 @@ export class SilenceTrimmer {
     return decision(this.baseRate, false, 0);
   }
 
-  /** At the base rate: trim once silence outlasts the hold, but not right after a wake. */
+  /** At the base rate: trim once media-time silence outlasts the hold, not right after a wake. */
   private watchForSilence(
     isSilent: boolean,
     dtMs: number,
+    followsGap: boolean,
     nowMs: number,
     profile: SmartSpeedProfile
   ): SilenceSampleDecision {
-    const inCooldown = nowMs - this.lastWakeAtMs < profile.wakeCooldownMs;
-    if (inCooldown || !isSilent || this.needsSpeechBeforeBoost) {
+    const mediaDtMs = dtMs * this.baseRate;
+    let remainingMediaDtMs = mediaDtMs;
+    if (this.cooldownRemainingMediaMs > 0) {
+      // Cap to the active profile's cooldown (e.g. if switched Gentle -> Strong) and drain incrementally
+      // using this interval's actual baseRate, never draining across pauses/rebuffers (dtMs === 0).
+      const capped = Math.min(this.cooldownRemainingMediaMs, profile.wakeCooldownMs);
+      this.cooldownRemainingMediaMs = Math.max(0, capped - mediaDtMs);
+      if (this.cooldownRemainingMediaMs > 0) {
+        this.silentForMs = null;
+        this.silentFrameCount = 0;
+        return decision(null, false, 0);
+      }
+      remainingMediaDtMs = Math.max(0, mediaDtMs - capped);
+    }
+    if (!isSilent || this.needsSpeechBeforeBoost) {
       this.silentForMs = null;
+      this.silentFrameCount = 0;
       return decision(null, false, 0);
     }
-    // Sum capped frame intervals, not wall time, so a stall cannot fill the hold.
-    this.silentForMs = this.silentForMs === null ? 0 : this.silentForMs + dtMs;
-    if (this.silentForMs < profile.minSilenceHoldMs) return decision(null, false, 0);
+    // Sum capped frame intervals in podcast media time so holds do not inflate at >1.0x speed.
+    if (this.silentForMs === null) {
+      // Unbiased half-frame onset credit on normal-cadence frames, capped to post-cooldown time.
+      const onsetCreditMs =
+        !followsGap && dtMs > 0 && dtMs <= MAX_ONSET_CREDIT_DT_MS && remainingMediaDtMs > 0
+          ? remainingMediaDtMs * 0.5
+          : 0;
+      this.silentForMs = onsetCreditMs;
+      this.silentFrameCount = 1;
+    } else {
+      this.silentForMs += remainingMediaDtMs;
+      this.silentFrameCount += 1;
+    }
+    if (this.silentFrameCount < 2 || this.silentForMs < profile.minSilenceHoldMs) {
+      return decision(null, false, 0);
+    }
     return this.startTrimming(nowMs);
   }
 

@@ -15,32 +15,35 @@ export interface SmartSpeedProfile extends ThresholdLimits {
   maxBoostRate: number;
 }
 
+/** A boost this small or smaller is not worth a rate change. */
+export const SMART_SPEED_MIN_BOOST_STEP = 0.05;
+
 export const SMART_SPEED_PROFILES: Record<SmartSpeedLevel, SmartSpeedProfile> = {
   gentle: {
     enterDb: -45,
     floorMarginDb: 6,
     speechMarginDb: 22,
-    minSilenceHoldMs: 550, // Longer than the 150-350 ms pauses between words
-    wakeCooldownMs: 650,
-    boostMultiplier: 1.45,
+    minSilenceHoldMs: 450, // Longer than the 150-350 ms pauses and breaths between words
+    wakeCooldownMs: 450,
+    boostMultiplier: 1.6,
     maxBoostRate: AUDIO_MAX_SPEED,
   },
   balanced: {
     enterDb: -43,
     floorMarginDb: 8,
     speechMarginDb: 20,
-    minSilenceHoldMs: 450,
-    wakeCooldownMs: 500,
-    boostMultiplier: 1.6,
+    minSilenceHoldMs: 380,
+    wakeCooldownMs: 340,
+    boostMultiplier: 1.8,
     maxBoostRate: AUDIO_MAX_SPEED,
   },
   strong: {
     enterDb: -41,
     floorMarginDb: 10,
     speechMarginDb: 18,
-    minSilenceHoldMs: 360,
-    wakeCooldownMs: 400,
-    boostMultiplier: 1.75,
+    minSilenceHoldMs: 300,
+    wakeCooldownMs: 240,
+    boostMultiplier: 2.0,
     maxBoostRate: AUDIO_MAX_SPEED,
   },
 };
@@ -73,4 +76,13 @@ export function computeTrimBoostRate(
   const safeBase = Math.min(AUDIO_MAX_SPEED, Math.max(AUDIO_MIN_SPEED, baseRate || 1.0));
   const target = Math.round(safeBase * profile.boostMultiplier * 20) / 20;
   return Math.min(profile.maxBoostRate, Math.max(safeBase, target));
+}
+
+/** True when `baseRate` is already too close to `maxBoostRate` for Smart Speed to boost pauses. */
+export function isSmartSpeedRateCapped(
+  baseRate: number,
+  level: SmartSpeedLevel = 'gentle'
+): boolean {
+  const safeBase = Math.min(AUDIO_MAX_SPEED, Math.max(AUDIO_MIN_SPEED, baseRate || 1.0));
+  return computeTrimBoostRate(safeBase, level) <= safeBase + SMART_SPEED_MIN_BOOST_STEP;
 }

@@ -107,8 +107,11 @@ Measure first, on a real iPhone and Android phone (Xcode Instruments Power Profi
 
 ### Smart Speed stage 2
 
-Goal, from the 1.0.2 item: overhaul the audio engine and the Smart Speed DSP pipeline so silence trimming never clips speech or degrades audio quality, delivering best-in-class playback fidelity on both iOS and Android. Stage 1 shipped in 1.0.2 (ADR-039).
+Goal, from the 1.0.2 item: overhaul the audio engine and the Smart Speed DSP pipeline so silence trimming never clips speech or degrades audio quality, delivering best-in-class playback fidelity on both iOS and Android. Stage 1 shipped in 1.0.2 (ADR-039). Podcast-time holds, quicker presets and a setting for each show follow in the next build (ADR-063).
 
+- [ ] Listen on an iPhone and an Android phone: first syllables after a pause at 1x and 1.5x (list in [modules/playback.md](modules/playback.md)).
+
+- [ ] Trim pauses in noisy recordings (video calls, cars) without touching a quiet guest. It needs more than the level, so it belongs to stage 2 (ADR-063).
 - [ ] Stage 2: native lookahead ([plan](plans/2026-12-12-smart-speed-native.md)), pending the iPhone measurement spike.
 
 ### Reuse results across feed changes
@@ -375,6 +378,7 @@ Tier B confirmed-ad library matching ships switched OFF (`DAI_TIER_B_ENABLED = f
 | Free ad times | A partial answer auto-skips only if it carries the server's measured length; otherwise its ads show the Skip Ad button until the final arrives. Asks are remembered for the session only. In the Android background, polls and retries run on the player's status ticks, so a paused episode's wait for the foreground. A GUID the parser made from an item's link reads as the feed's own (episodes keep no record of where a GUID came from): it carries no listener data, and the server answers `unverified`; a stored provenance flag would skip the ask (review round 2, Astra F1). A paid Notes result that arrives after the free final replaces the episode's cached ad times on this device, as before 1.0.5; with "any stored final is final" on the server it should keep the first final (review round 2, Astra F17, a rare sequence). |
 | Pear sync | Both devices must be online at the same time. There is no relay or offline mailbox. Merges use wall-clock revisions. Only the newest 2500 touched episode records sync. A feed move (`itunes:new-feed-url`) is not followed while Pear is on. |
 | Listed token feeds | A feed whose path only looks like a token is public once the app finds directory evidence (a saved directory row, or a title search) and the server's copy of Podcast Index's catalog lists it at that exact address (ADR-047). A show whose title search misses its exact address stays private. The app's answers are up to a week old; new keys for a feed delisted meanwhile are refused by the server until the next answer. Before the server's first list build after deploy, every token-shaped feed stays private. |
+| Smart Speed for each show | Rare sequence: restoring a backup from before this setting keeps the show's choice, but gives the show the backup's older revision. A peer that never got the choice, and whose own edit is newer than the backup, can then clear it (review, Astra R6 #6). |
 | Video | Smart Speed and the JS Voice Boost fallback run on the audio backend only. |
 | HLS | `.m3u8` episodes stream only; `downloadEpisodeMedia` refuses them. |
 | Android free space | More and Storage show `StatFs` free space (expo-file-system's `getFreeDiskStorageAsync`), which leaves out the app cache Android clears when space runs low. Android's Settings adds that cache (`StorageStatsManager.getFreeBytes`), so Spruce can show less free space than Settings on Android. Matching it needs a small native Android module (API 26+) with the `StatFs` figure as fallback (fix/free-space review round 1, Astra F1). |

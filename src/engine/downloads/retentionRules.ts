@@ -16,6 +16,7 @@ import {
   EpisodesToKeepMode,
   GlobalSettings,
   MediaType,
+  normalizeNullableBoolean,
   Playlist,
   Podcast,
   SmartSkipMode,
@@ -27,6 +28,7 @@ import { buildBacklogIndex, isBacklogEpisode } from '../library/backlog';
 export interface EffectivePodcastPlaybackRules {
   playbackSpeed: number;
   voiceBoost: boolean;
+  smartSpeed: boolean;
   smartSkipMode: SmartSkipMode;
   smartSkip: boolean;
   skipIntroSeconds: number;
@@ -71,7 +73,7 @@ export function resolveEffectivePlaybackRules(
     | 'defaultSkipOutroSeconds'
     | 'skipBackwardSeconds'
     | 'skipForwardSeconds'
-  >,
+  > & { smartSpeed?: boolean },
   mediaType: MediaType = 'audio'
 ): EffectivePodcastPlaybackRules {
   const s = podcast?.settings;
@@ -82,7 +84,8 @@ export function resolveEffectivePlaybackRules(
   const smartSkipMode: SmartSkipMode = podSmartSkip ?? globalSmartSkip;
   return {
     playbackSpeed: clampSpeedForMediaType(rawSpeed, mediaType),
-    voiceBoost: s?.voiceBoost ?? globalSettings.voiceBoost,
+    voiceBoost: normalizeNullableBoolean(s?.voiceBoost) ?? globalSettings.voiceBoost,
+    smartSpeed: normalizeNullableBoolean(s?.smartSpeed) ?? globalSettings.smartSpeed ?? true,
     smartSkipMode,
     smartSkip: smartSkipMode !== 'off',
     skipIntroSeconds: s?.skipIntroSeconds ?? globalSettings.defaultSkipIntroSeconds,
