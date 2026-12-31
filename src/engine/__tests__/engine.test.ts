@@ -2382,8 +2382,26 @@ describe('Smart Speed (silenceTrimmer)', () => {
       }
       const handoff: [number, number][] = [[-12, 3000], [-42, 800], [-12, 3000], [-38, 5000], [-42, 800]];
       assert.equal(trims(level, handoff, -38), 0, `${level}: guest right after the host`);
+      const shortGaps: [number, number][] = [[-12, 3000], [-90, 100], [-38, 800], [-90, 100], [-36, 800], [-90, 100], [-38, 800]];
+      assert.equal(trims(level, shortGaps, -38) + trims(level, shortGaps, -36), 0, `${level}: guest between short gated gaps`);
+      const bursts: [number, number][] = [[-14, 3000], [-41, 100], [-38, 1500]];
+      assert.ok(trims(level, bursts, -38) > 0, `${level}: a noisy room with short dips still trims`);
       const noisy: [number, number][] = [[-14, 3000], [-38, 1500]];
       assert.ok(trims(level, noisy, -38) > 0, `${level}: a real noisy room still trims`);
+    }
+  });
+
+  it('one zero level after a meter outage does not mark a recording as gated', () => {
+    for (const rate of [1, 1.5]) {
+      const feed = new SmartSpeedFeed('gentle');
+      feed.trimmer.setBaseRate(rate);
+      const cycle = () => { feed.run(-14, 3000); return feed.run(-38, 1500).some((d) => d.isTrimming); };
+      for (let i = 0; i < 40; i++) cycle();
+      assert.ok(cycle(), 'the noisy room trims');
+      feed.nowMs += 1000;
+      feed.frame(-90);
+      cycle();
+      assert.ok(cycle(), `${rate}x: it still trims after one zero level`);
     }
   });
 

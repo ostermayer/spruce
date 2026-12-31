@@ -6362,6 +6362,46 @@ describe('Hidden shows in the store', () => {
     }
   });
 
+  it('a Smart Speed choice made while a restore reads the feed is kept when the backup has none', async () => {
+    const f = fixture();
+    f.seed();
+    Object.assign(f.hidden, { notSubscribed: undefined });
+    f.hidden.settings = { ...f.hidden.settings, smartSpeed: true };
+    const backup = structuredClone(f.parsed.podcast);
+    delete backup.settings.smartSpeed;
+    f.db.saveSettings = f.db.saveDeferredSubscriptions = f.db.patchPodcastSettings = async () => {};
+    f.store.setState({ updateGlobalSettings: async () => {}, subscribeToFeed: async () => {
+      await (f.store.getState().updatePodcastSettings as (id: string, patch: object) => Promise<void>)('show', { smartSpeed: false });
+      return f.state().podcasts[0];
+    } });
+    await (f.store.getState().importFullBackupJson as (json: string) => Promise<unknown>)(JSON.stringify({
+      schemaVersion: 1, exportedAt: new Date().toISOString(), app: 'Spruce',
+      settings: f.store.getState().settings, podcasts: [backup], playlists: [], episodeStates: [],
+    }));
+    assert.equal(f.state().podcasts[0].settings.smartSpeed, false);
+  });
+
+  it('a deferred old backup that wins on Add keeps the Smart Speed choice of the hidden show', async () => {
+    const f = fixture();
+    f.seed();
+    f.hidden.settings = { ...f.hidden.settings, smartSpeed: false };
+    f.hidden.updatedAt = 100;
+    f.parser.fetchAndParseFeed = async () => { throw new Error('offline'); };
+    const backup = structuredClone(f.parsed.podcast);
+    delete backup.settings.smartSpeed;
+    backup.settings.playbackSpeed = 1.25;
+    backup.updatedAt = 200;
+    f.db.saveSettings = f.db.saveDeferredSubscriptions = async () => {};
+    f.store.setState({ updateGlobalSettings: async () => {} });
+    await (f.store.getState().importFullBackupJson as (json: string) => Promise<unknown>)(JSON.stringify({
+      schemaVersion: 1, exportedAt: new Date().toISOString(), app: 'Spruce',
+      settings: f.store.getState().settings, podcasts: [backup], playlists: [], episodeStates: [],
+    }));
+    f.parser.fetchAndParseFeed = async () => ({ parsed: structuredClone(f.parsed) });
+    const added = await f.subscribe();
+    assert.deepEqual([added.settings.playbackSpeed, added.settings.smartSpeed], [1.25, false]);
+  });
+
   it('offline retry after cleanup consumes the deferred record before unsubscribe', async () => {
     const f = fixture();
     f.seed();

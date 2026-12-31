@@ -6208,6 +6208,10 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           ...podcast.settings,
           priority: DEFAULT_PRIORITY_VALUE,
           ...winner?.settings,
+          // A deferred record from an old backup says nothing about Smart Speed.
+          smartSpeed: winner?.settings.smartSpeed === undefined
+            ? (live?.settings.smartSpeed ?? null)
+            : winner.settings.smartSpeed,
           username: username ?? options?.restoredLogin?.username ?? deferred?.settings.username ?? live?.settings.username,
           hasPassword: Boolean(password) || Boolean(options?.restoredLogin?.hasPassword ?? live?.settings.hasPassword),
         };

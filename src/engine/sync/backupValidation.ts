@@ -174,19 +174,21 @@ export function hasBlankFeedAddress(raw: unknown): boolean {
 }
 
 /**
- * A show's settings after a restore: the backup's, except what only this device knows (the
- * saved login) and what the backup says nothing about (Smart Speed before it was per show).
+ * The settings a restore writes to a show: the backup's, with this device's saved login. A
+ * backup from before per-show Smart Speed says nothing about it, so the field is left out and
+ * the show keeps the choice it has when the write happens.
  */
 export function restoredPodcastSettings(
   backup: PodcastOverrideSettings,
   live: PodcastOverrideSettings | undefined
 ): PodcastOverrideSettings {
-  return {
+  const settings: PodcastOverrideSettings = {
     ...DEFAULT_PODCAST_SETTINGS,
     ...backup,
-    smartSpeed: backup.smartSpeed === undefined ? (live?.smartSpeed ?? null) : backup.smartSpeed,
     hasPassword: live?.hasPassword ?? false,
   };
+  if (backup.smartSpeed === undefined) delete settings.smartSpeed;
+  return settings;
 }
 
 /**

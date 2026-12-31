@@ -1087,7 +1087,7 @@ Date: 2026-12-31. Changes ADR-039.
 
 **Decision.**
 - The hold, the cooldown and the level learning count podcast time. Gap, stall and boost limits stay in clock time, because they guard against a broken meter.
-- The ceiling may rise above `enterDb`, never above -34 dBFS, only for a loud learned floor and recent speech that is clearly louder. The exact conditions are in [modules/playback.md](modules/playback.md). The evidence expires after 6 s of audio without strong speech, digital silence included. A gated recording (200 ms of digital silence) gets no lift for 2 minutes: without room tone, a quiet guest taught the floor, and the branch sped up more than half of that guest's speech in a simulation (review: Neon).
+- The ceiling may rise above `enterDb`, never above -34 dBFS, only for a loud learned floor and recent speech that is clearly louder. The exact conditions are in [modules/playback.md](modules/playback.md). The evidence expires after 6 s of audio without strong speech, digital silence included. A gated recording (200 ms of digital silence, also as short gaps) gets no lift for 2 minutes: without room tone, a quiet guest taught the floor, and the branch sped up more than half of that guest's speech in a simulation (review: Neon, Astra).
 - Presets are quicker: Gentle 450 ms hold, 450 ms cooldown, 1.6x; Balanced 380, 340, 1.8x; Strong 300, 240, 2.0x. A boost needs two silent frames.
 - Time counts as saved only when a level shows that the boost played.
 - A show can turn Smart Speed on or off for itself; null follows the global switch. At equal revisions Pear prefers an explicit choice over a missing one, because an older version drops the field.

@@ -73,13 +73,18 @@ const NOISY_SPEECH_MIN_MS = 1000;
 /** Expire noisy-room strong-speech evidence after sustained audio without qualifying speech. */
 const NOISY_SPEECH_FRESH_MS = 6000;
 /**
- * Digital silence this long shows a gated recording: its pauses are empty, so the levels under
- * the host are a quiet guest, not room tone. No noisy-room lift for `GATED_NO_LIFT_MS` after it.
+ * This much digital silence, in one pause or in short gaps, shows a gated recording: its pauses
+ * are empty, so the levels under the host are a quiet guest, not room tone. No noisy-room lift
+ * for `GATED_NO_LIFT_MS` after it.
  */
 const GATED_SILENCE_MS = 200;
+/** One frame counts for at most this, so a single zero after a meter outage proves nothing. */
+const GATED_FRAME_MAX_MS = 100;
+/** Sound forgets the gaps slowly (200 ms of gaps in 10 s), so short repeated gaps add up. */
+const GATED_SILENCE_FORGET_RATE = 0.02;
 const GATED_NO_LIFT_MS = 120_000;
 /** In the noisy range the floor rises slower, so a quiet guest right after the host is no floor. */
-const NOISY_FLOOR_RISE_TAU_MS = 12_000;
+const NOISY_FLOOR_RISE_TAU_MS = 8_000;
 const SPEECH_MIN_DB = -50;
 const SPEECH_MAX_DB = -6;
 
@@ -155,11 +160,11 @@ export class AdaptiveThreshold {
     this.noLiftForMs = Math.max(0, this.noLiftForMs - dtMs);
     if (db < DIGITAL_SILENCE_DB) {
       this.ageStrongSpeech(dtMs);
-      this.digitalSilenceMs += dtMs;
+      this.digitalSilenceMs += Math.min(dtMs, GATED_FRAME_MAX_MS);
       if (this.digitalSilenceMs >= GATED_SILENCE_MS) this.noLiftForMs = GATED_NO_LIFT_MS;
       return;
     }
-    this.digitalSilenceMs = 0;
+    this.digitalSilenceMs = Math.max(0, this.digitalSilenceMs - dtMs * GATED_SILENCE_FORGET_RATE);
     // Classify against the levels before this frame, so a frame cannot qualify itself.
     const teachesFloor = db < this.speechDb - FLOOR_CANDIDATE_GAP_DB;
     const teachesSpeech = db > this.floorDb + SPEECH_CANDIDATE_GAP_DB;
