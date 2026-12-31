@@ -371,18 +371,38 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
       return;
     }
 
+    // Separate durable-row preservation from runtime eligibility: if the preserved row belongs to
+    // disabled Tier B, fall back to v1 instead of leaving no active alignment (Round 2, Astra F18).
+    const settledPrevious =
+      stored !== null &&
+      isUsableTrackVersion(stored.version) &&
+      (stored.status === 'aligned' || stored.status === 'divergent')
+        ? stored
+        : null;
+    const previousEligible =
+      settledPrevious !== null &&
+      (Boolean(deps.tierBEnabled?.()) || (settledPrevious.tier !== 'B' && !settledPrevious.adLibrarySha256));
+    /** No new result: the stored one stays in use, and v1 runs when there is none for these ad times (ADR-061). */
+    const keepWhatIsThere = () => {
+      if (settledPrevious !== null && previousEligible) {
+        deps.apply(settledPrevious);
+        if (settledPrevious.timelineDigest === edition.daiTrack.timelineDigest) return;
+      }
+      deps.onFallbackToV1?.(episodeKey);
+    };
+
     const storedSettlesTierA = Boolean(
       stored && stored.status !== 'failed' && isTrackSettled(stored, edition, '')
     );
 
     const trackKey = `${episodeKey}|${edition.daiTrack.sha256}`;
     if (unavailableTracks.has(trackKey)) {
-      deps.onFallbackToV1?.(episodeKey);
+      keepWhatIsThere();
       return;
     }
     const retryUntil = trackRetryAfterMs.get(trackKey) ?? 0;
     if (retryUntil > deps.now()) {
-      deps.onFallbackToV1?.(episodeKey);
+      keepWhatIsThere();
       return;
     }
 
@@ -398,7 +418,7 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
     });
     if (expectedTimelineDigest !== edition.daiTrack.timelineDigest) {
       unavailableTracks.add(trackKey);
-      deps.onFallbackToV1?.(episodeKey);
+      keepWhatIsThere();
       return;
     }
 
@@ -475,15 +495,15 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
       if (loaded.status === 'retryable' && 'retryAfterSec' in loaded && loaded.retryAfterSec && loaded.retryAfterSec > 0) {
         trackRetryAfterMs.set(trackKey, deps.now() + loaded.retryAfterSec * 1000);
       }
-      // Network offline / Wi-Fi blocked / transient outage: let v1 cover the file for now,
+      // Network offline / Wi-Fi blocked / transient outage: keep what is there for now,
       // and leave v2 retryable at the next trigger.
-      deps.onFallbackToV1?.(episodeKey);
+      keepWhatIsThere();
       return;
     }
     if (loaded.status === 'unavailable' || loaded.status === 'invalid') {
       unavailableTracks.add(trackKey);
       await deps.deleteCachedTrack?.(episodeKey, edition.daiTrack.sha256).catch(() => {});
-      deps.onFallbackToV1?.(episodeKey);
+      keepWhatIsThere();
       return;
     }
     if (loaded.status !== 'ok') return;
@@ -600,27 +620,12 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
 
     // Never overwrite a previously settled aligned/divergent v2 row in SQLite with a failed re-run
     // for a newer edition (GLM F1); keep the durable verdict on disk and track failure in session memory.
-    // Separate durable-row preservation from runtime eligibility: if the preserved row belongs to
-    // disabled Tier B, fall back to v1 instead of leaving no active alignment (Round 2, Astra F18).
-    const settledPrevious =
-      stored !== null &&
-      isUsableTrackVersion(stored.version) &&
-      (stored.status === 'aligned' || stored.status === 'divergent')
-        ? stored
-        : null;
-    const previousEligible =
-      settledPrevious !== null &&
-      (Boolean(deps.tierBEnabled?.()) || (settledPrevious.tier !== 'B' && !settledPrevious.adLibrarySha256));
-
     if (record.status === 'failed' && settledPrevious !== null) {
       const prevSession = failedSessionById.get(fullTargetKey);
       const attempts = (prevSession?.attempts ?? 0) + 1;
       const permanent = record.reason !== 'timeout' || attempts >= DAI_MAX_ATTEMPTS;
       failedSessionById.set(fullTargetKey, { attempts, permanent });
-      if (previousEligible) deps.apply(settledPrevious);
-      // A result for other ad times stays in use only until v1 aligns the new anchors (ADR-061).
-      const isForTheseTimes = settledPrevious.timelineDigest === edition.daiTrack.timelineDigest;
-      if (!previousEligible || !isForTheseTimes) deps.onFallbackToV1?.(episodeKey);
+      keepWhatIsThere();
       return;
     }
 

@@ -1210,6 +1210,42 @@ describe('DAI full-track: daiTrackService worker', () => {
     }
   });
 
+  it('a version 2 result is in use whenever its track cannot be read, and v1 runs only for other times', async () => {
+    const old: DaiTrackAlignmentRecord = {
+      episodeKey: EP_KEY,
+      contentHash: HASH,
+      trackSha256: encodedServer.descriptor.sha256,
+      timelineDigest: encodedServer.descriptor.timelineDigest,
+      adLibrarySha256: '',
+      version: 2,
+      tier: 'A',
+      status: 'divergent',
+      coverage: 0.1,
+      adSegments: [],
+      possibleAdSegments: [],
+      showRuns: [],
+      attempts: 1,
+      updatedAt: 1,
+    };
+    for (const status of ['deferred', 'retryable', 'unavailable', 'invalid'] as const) {
+      for (const sameTimes of [true, false]) {
+        const row = sameTimes ? old : { ...old, timelineDigest: '9'.repeat(64) };
+        const h = makeTrackHarness(listenerCut, new Map([[`${EP_KEY}|${HASH}`, row]]));
+        h.deps.loadTrack = async () => ({ status, ...(status === 'retryable' ? { retryAfterSec: 60 } : {}) });
+        const service = createDaiTrackService(h.deps);
+        service.noteFile(FILE);
+        service.noteEdition(makeEdition());
+        await service.idle();
+        // Once more: now the session knows the track is gone, or waits for it.
+        service.noteFile(FILE);
+        await service.idle();
+        const name = `${status} ${sameTimes}`;
+        assert.deepEqual(h.applied, [row, row], name);
+        assert.deepEqual(h.fallbacks, sameTimes ? [] : [EP_KEY, EP_KEY], name);
+      }
+    }
+  });
+
   it('Final check Carbon F3: ABA edition switch (E1 queued -> E2 runs -> reverts to E1 mid-run) re-queues and applies E1', async () => {
     const epA = computeEpisodeKey({ feedUrl: 'https://feeds.example.com/show.xml', guid: 'ep-blocker-a' });
     const fileA: DaiLocalFile = { episodeKey: epA, episodeId: 'ep-a', fileUri: 'file:///downloads/ep-a.mp3', contentHash: HASH_2 };
