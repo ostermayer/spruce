@@ -9,7 +9,7 @@
  */
 
 import { fetchPreviewFeed } from '../engine/discovery/previewModel';
-import { normalizeBackupPodcast } from '../engine/sync/backupValidation';
+import { normalizeBackupPodcast, restoredPodcastSettings } from '../engine/sync/backupValidation';
 import {
   deferSubscription, type DeferredSubscription, hiddenShowIdsToRemove, hiddenShowRows, includeNewEpisodes, isSubscribedShow, keepLocalPlaylistEntries,
   promotionPlaylistRevisions, savedFeedParseOptions, syncsAsSubscription, visibleEpisodeIds,
@@ -10420,11 +10420,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
                 const existingPod = get().podcasts.find(
                   (p) => normalizeFeedUrl(p.feedUrl) === cleanUrl
                 );
-                const mergedSettings: PodcastOverrideSettings = {
-                  ...DEFAULT_PODCAST_SETTINGS,
-                  ...pod.settings,
-                  hasPassword: existingPod?.settings.hasPassword ?? false,
-                };
+                const mergedSettings = restoredPodcastSettings(pod.settings, existingPod?.settings);
                 const anchors = restoredShowAnchors(pod);
                 try {
                   const subscribed = await get().subscribeToFeed(cleanUrl, undefined, {
@@ -11083,11 +11079,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             (p) => normalizeFeedUrl(p.feedUrl) === cleanUrl
           );
           // Preserve existing private-feed credentials if this show already exists
-          const mergedSettings: PodcastOverrideSettings = {
-            ...DEFAULT_PODCAST_SETTINGS,
-            ...pod.settings,
-            hasPassword: existingPod?.settings.hasPassword ?? false,
-          };
+          const mergedSettings = restoredPodcastSettings(pod.settings, existingPod?.settings);
           const anchors = restoredShowAnchors(pod);
           try {
             const subscribed = await get().subscribeToFeed(cleanUrl, undefined, {

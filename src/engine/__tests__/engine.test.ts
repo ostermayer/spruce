@@ -2361,6 +2361,32 @@ describe('Smart Speed (silenceTrimmer)', () => {
     assert.equal(quietTrims, 0, 'quiet speech after a long digital silence must not trim');
   });
 
+  it('never takes a quiet guest for the room tone of a noisy recording', () => {
+    // Neon R5 #1: gated pauses are digital silence, so the guest was the only level that taught
+    // the floor, and more than half of the guest's speech played boosted.
+    const trims = (level: SmartSpeedLevel, turn: [number, number][], guestDb: number) => {
+      const feed = new SmartSpeedFeed(level);
+      let count = 0;
+      for (let cycle = 0; cycle < 40; cycle++) {
+        for (const [db, ms] of turn) {
+          const boosted = feed.run(db, ms).filter((d) => d.isTrimming).length;
+          if (db === guestDb) count += boosted;
+        }
+      }
+      return count;
+    };
+    for (const level of ['gentle', 'balanced', 'strong'] as const) {
+      for (const guestDb of [-34, -36, -37, -38, -40]) {
+        const gated: [number, number][] = [[-12, 3000], [-90, 500], [guestDb, 4000]];
+        assert.equal(trims(level, gated, guestDb), 0, `${level}: gated guest at ${guestDb}`);
+      }
+      const handoff: [number, number][] = [[-12, 3000], [-42, 800], [-12, 3000], [-38, 5000], [-42, 800]];
+      assert.equal(trims(level, handoff, -38), 0, `${level}: guest right after the host`);
+      const noisy: [number, number][] = [[-14, 3000], [-38, 1500]];
+      assert.ok(trims(level, noisy, -38) > 0, `${level}: a real noisy room still trims`);
+    }
+  });
+
   it('anchors boostFailed timestamp and avoids double-counting cooldown-ending onset credit', () => {
     // Regression (Astra R3 #5): boostFailed 190 ms after last frame must not spend pre-wake gap on cooldown.
     const feed = new SmartSpeedFeed('gentle');

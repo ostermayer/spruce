@@ -5734,10 +5734,12 @@ describe('Hidden show remote membership', () => {
 
 describe('Hidden shows in the store', () => {
   function fixture() {
-    const [app, parser, storage, cloud, directory, pear, model] = loadInOrder([
+    const [app, parser, storage, cloud, directory, pear, model, validation] = loadInOrder([
       STORE, 'engine/parser/feedParser.ts', 'engine/storage/database.ts', 'engine/storage/cloudBackup.ts',
       'engine/discovery/directoryService.ts', 'engine/sync/pearSyncClient.ts', 'engine/sync/pearSyncModel.ts',
+      'engine/sync/backupValidation.ts',
     ]);
+    const fromBackup = validation.normalizeBackupPodcast as (raw: unknown) => Podcast;
     directory.searchDirectoryFeedUrls = async () => [];
     directory.askFeedListings = async () => [];
     const store = app.usePineStore as StoreLike;
@@ -5777,7 +5779,7 @@ describe('Hidden shows in the store', () => {
         tombstones: { unsubscribedFeeds: {}, deletedPlaylists, deletedBookmarks: {} } });
       (pear.pearSyncClient as { events: { onRemoteSnapshot(s: object): void } }).events.onRemoteSnapshot(snapshot);
     });
-    return { store, db, parser, parsed, seed, saved, subscribe, state, kept, hidden, cloud, directory, applyPeer };
+    return { store, db, parser, parsed, seed, saved, subscribe, state, kept, hidden, cloud, directory, applyPeer, fromBackup };
   }
 
   it('final preview – Pear removes a withheld playlist only for a newer deletion', async () => {
@@ -6327,6 +6329,37 @@ describe('Hidden shows in the store', () => {
     await f.subscribe();
     assert.equal(f.state().podcasts[0].settings.playbackSpeed, 1.25);
     assert.deepEqual(pending, []);
+  });
+
+  it('a backup from before per-show Smart Speed keeps the choice of a show already here', async () => {
+    for (const kind of ['json', 'cloud'] as const) {
+      for (const [inBackup, expected] of [[undefined, false], [null, null], [true, true]] as const) {
+        const f = fixture();
+        f.seed();
+        Object.assign(f.hidden, { notSubscribed: undefined });
+        f.hidden.settings = { ...f.hidden.settings, smartSpeed: false };
+        const backup = structuredClone(f.parsed.podcast);
+        backup.settings.playbackSpeed = 1.25;
+        if (inBackup === undefined) delete backup.settings.smartSpeed;
+        else backup.settings.smartSpeed = inBackup;
+        f.db.saveSettings = f.db.saveDeferredSubscriptions = async () => {};
+        f.store.setState({ updateGlobalSettings: async () => {}, subscribeToFeed: async () => f.state().podcasts[0] });
+        if (kind === 'json') {
+          await (f.store.getState().importFullBackupJson as (json: string) => Promise<unknown>)(JSON.stringify({
+            schemaVersion: 1, exportedAt: new Date().toISOString(), app: 'Spruce',
+            settings: f.store.getState().settings, podcasts: [backup], playlists: [], episodeStates: [],
+          }));
+        } else {
+          f.cloud.readCloudBackupSnapshot = async () => ({
+            categories: { podcasts: { included: true } }, podcasts: [f.fromBackup(backup)],
+          });
+          await (f.store.getState().restoreFromCloudBackupSnapshot as () => Promise<unknown>)();
+        }
+        const settings = f.state().podcasts[0].settings;
+        assert.equal(settings.playbackSpeed, 1.25, `${kind}: the backup's settings apply`);
+        assert.equal(settings.smartSpeed, expected, `${kind}: backup has ${inBackup}`);
+      }
+    }
   });
 
   it('offline retry after cleanup consumes the deferred record before unsubscribe', async () => {

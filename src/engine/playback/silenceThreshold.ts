@@ -8,6 +8,8 @@
  * Digital silence (below -80 dBFS) teaches neither level; it only ages the strong-speech evidence.
  *
  *   threshold = clamp(min(floor + floorMargin, speech - speechMargin), -72 dBFS, ceiling)
+ *
+ * The ceiling is the preset's `enterDb`, or higher in a noisy room (`NOISY_CEILING_MAX_DB`).
  */
 
 export interface ThresholdLimits {
@@ -70,6 +72,14 @@ const NOISY_SPEECH_MIN_DB = -32;
 const NOISY_SPEECH_MIN_MS = 1000;
 /** Expire noisy-room strong-speech evidence after sustained audio without qualifying speech. */
 const NOISY_SPEECH_FRESH_MS = 6000;
+/**
+ * Digital silence this long shows a gated recording: its pauses are empty, so the levels under
+ * the host are a quiet guest, not room tone. No noisy-room lift for `GATED_NO_LIFT_MS` after it.
+ */
+const GATED_SILENCE_MS = 200;
+const GATED_NO_LIFT_MS = 120_000;
+/** In the noisy range the floor rises slower, so a quiet guest right after the host is no floor. */
+const NOISY_FLOOR_RISE_TAU_MS = 12_000;
 const SPEECH_MIN_DB = -50;
 const SPEECH_MAX_DB = -6;
 
@@ -88,6 +98,8 @@ export class AdaptiveThreshold {
   private hasLearnedFloor = false;
   private observedSpeechMs = 0;
   private msSinceStrongSpeech = Number.POSITIVE_INFINITY;
+  private digitalSilenceMs = 0;
+  private noLiftForMs = 0;
 
   reset(): void {
     this.floorDb = INITIAL_FLOOR_DB;
@@ -95,6 +107,8 @@ export class AdaptiveThreshold {
     this.hasLearnedFloor = false;
     this.observedSpeechMs = 0;
     this.msSinceStrongSpeech = Number.POSITIVE_INFINITY;
+    this.digitalSilenceMs = 0;
+    this.noLiftForMs = 0;
   }
 
   thresholdDb(limits: ThresholdLimits): number {
@@ -106,6 +120,7 @@ export class AdaptiveThreshold {
     const minSnrDb = Math.max(NOISY_SNR_MIN_DB, limits.speechMarginDb + 2);
     const minLiftedMarginDb = Math.max(NOISY_SNR_MIN_DB, limits.speechMarginDb);
     if (
+      this.noLiftForMs <= 0 &&
       this.hasLearnedFloor &&
       this.observedSpeechMs >= NOISY_SPEECH_MIN_MS &&
       this.msSinceStrongSpeech <= NOISY_SPEECH_FRESH_MS &&
@@ -137,10 +152,14 @@ export class AdaptiveThreshold {
   learn(db: number, dtMs: number): void {
     const isUsable = Number.isFinite(dtMs) && dtMs > 0 && Number.isFinite(db);
     if (!isUsable) return;
+    this.noLiftForMs = Math.max(0, this.noLiftForMs - dtMs);
     if (db < DIGITAL_SILENCE_DB) {
       this.ageStrongSpeech(dtMs);
+      this.digitalSilenceMs += dtMs;
+      if (this.digitalSilenceMs >= GATED_SILENCE_MS) this.noLiftForMs = GATED_NO_LIFT_MS;
       return;
     }
+    this.digitalSilenceMs = 0;
     // Classify against the levels before this frame, so a frame cannot qualify itself.
     const teachesFloor = db < this.speechDb - FLOOR_CANDIDATE_GAP_DB;
     const teachesSpeech = db > this.floorDb + SPEECH_CANDIDATE_GAP_DB;
@@ -148,7 +167,7 @@ export class AdaptiveThreshold {
     const provesStrongSpeech =
       !teachesFloor && db >= NOISY_SPEECH_MIN_DB && db >= this.floorDb + NOISY_SNR_MIN_DB;
     if (teachesFloor) {
-      const tauMs = db < this.floorDb ? FLOOR_FALL_TAU_MS : FLOOR_RISE_TAU_MS;
+      const tauMs = db < this.floorDb ? FLOOR_FALL_TAU_MS : this.floorRiseTauMs();
       const next = smoothToward(this.floorDb, db, dtMs, tauMs);
       this.floorDb = clamp(next, FLOOR_MIN_DB, FLOOR_MAX_DB);
       this.hasLearnedFloor = true;
@@ -164,6 +183,10 @@ export class AdaptiveThreshold {
     } else {
       this.ageStrongSpeech(dtMs);
     }
+  }
+
+  private floorRiseTauMs(): number {
+    return this.floorDb >= NOISY_FLOOR_MIN_DB ? NOISY_FLOOR_RISE_TAU_MS : FLOOR_RISE_TAU_MS;
   }
 
   /** Time without strong speech, digital silence included, ends the noisy-room lift. */

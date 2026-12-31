@@ -14,6 +14,7 @@ import {
   normalizeNullableBoolean,
   Playlist,
   Podcast,
+  PodcastOverrideSettings,
 } from '../../models/types';
 import { normalizeSmartSpeedLevel } from '../playback/smartSpeedProfiles';
 import { normalizeTextSizes, type TextSizes } from '../../theme/textScale';
@@ -173,6 +174,22 @@ export function hasBlankFeedAddress(raw: unknown): boolean {
 }
 
 /**
+ * A show's settings after a restore: the backup's, except what only this device knows (the
+ * saved login) and what the backup says nothing about (Smart Speed before it was per show).
+ */
+export function restoredPodcastSettings(
+  backup: PodcastOverrideSettings,
+  live: PodcastOverrideSettings | undefined
+): PodcastOverrideSettings {
+  return {
+    ...DEFAULT_PODCAST_SETTINGS,
+    ...backup,
+    smartSpeed: backup.smartSpeed === undefined ? (live?.smartSpeed ?? null) : backup.smartSpeed,
+    hasPassword: live?.hasPassword ?? false,
+  };
+}
+
+/**
  * Fills every NOT NULL podcast column; returns null when the title is missing, or the feed
  * URL (a blank one too: a show without an address could never refresh).
  */
@@ -205,7 +222,11 @@ export function normalizeBackupPodcast(raw: unknown, nowMs = Date.now()): Podcas
     settings: {
       ...normalizedSettings,
       voiceBoost: normalizeNullableBoolean(normalizedSettings.voiceBoost),
-      smartSpeed: normalizeNullableBoolean(normalizedSettings.smartSpeed),
+      // Absent stays absent: a backup from before per-show Smart Speed says nothing about it.
+      smartSpeed:
+        isRecord(raw.settings) && raw.settings.smartSpeed !== undefined
+          ? normalizeNullableBoolean(raw.settings.smartSpeed)
+          : undefined,
     },
   };
 }
