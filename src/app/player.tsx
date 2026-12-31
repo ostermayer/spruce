@@ -1160,7 +1160,7 @@ function PlayerSpeedSheetBody({
 
   useEffect(() => {
     stopPreview();
-  }, [smartSpeed.value, settings.smartSpeedLevel, stopPreview]);
+  }, [smartSpeed.value, settings.smartSpeedLevel, playbackSpeed, stopPreview]);
 
   useEffect(() => {
     return () => {

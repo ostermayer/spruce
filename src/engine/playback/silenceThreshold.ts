@@ -68,6 +68,8 @@ const NOISY_FLOOR_LIFT_MARGIN_DB = 2;
 const NOISY_SNR_MIN_DB = 22;
 const NOISY_SPEECH_MIN_DB = -32;
 const NOISY_SPEECH_MIN_MS = 1000;
+/** Expire noisy-room strong-speech evidence after sustained audio without qualifying speech. */
+const NOISY_SPEECH_FRESH_MS = 6000;
 const SPEECH_MIN_DB = -50;
 const SPEECH_MAX_DB = -6;
 
@@ -85,12 +87,14 @@ export class AdaptiveThreshold {
   private speechDb = INITIAL_SPEECH_DB;
   private hasLearnedFloor = false;
   private observedSpeechMs = 0;
+  private msSinceStrongSpeech = Number.POSITIVE_INFINITY;
 
   reset(): void {
     this.floorDb = INITIAL_FLOOR_DB;
     this.speechDb = INITIAL_SPEECH_DB;
     this.hasLearnedFloor = false;
     this.observedSpeechMs = 0;
+    this.msSinceStrongSpeech = Number.POSITIVE_INFINITY;
   }
 
   thresholdDb(limits: ThresholdLimits): number {
@@ -100,15 +104,18 @@ export class AdaptiveThreshold {
     );
     let ceilingDb = limits.enterDb;
     const minSnrDb = Math.max(NOISY_SNR_MIN_DB, limits.speechMarginDb + 2);
+    const minLiftedMarginDb = Math.max(NOISY_SNR_MIN_DB, limits.speechMarginDb);
     if (
       this.hasLearnedFloor &&
       this.observedSpeechMs >= NOISY_SPEECH_MIN_MS &&
+      this.msSinceStrongSpeech <= NOISY_SPEECH_FRESH_MS &&
       this.floorDb >= NOISY_FLOOR_MIN_DB &&
       this.speechDb - this.floorDb >= minSnrDb
     ) {
       const lifted = Math.min(
         NOISY_CEILING_MAX_DB,
-        this.floorDb + Math.min(NOISY_FLOOR_LIFT_MARGIN_DB, limits.floorMarginDb)
+        this.floorDb + Math.min(NOISY_FLOOR_LIFT_MARGIN_DB, limits.floorMarginDb),
+        this.speechDb - minLiftedMarginDb
       );
       ceilingDb = Math.max(ceilingDb, lifted);
     }
@@ -149,6 +156,12 @@ export class AdaptiveThreshold {
     }
     if (provesStrongSpeech) {
       this.observedSpeechMs = Math.min(NOISY_SPEECH_MIN_MS, this.observedSpeechMs + dtMs);
+      this.msSinceStrongSpeech = 0;
+    } else if (Number.isFinite(this.msSinceStrongSpeech)) {
+      this.msSinceStrongSpeech += dtMs;
+      if (this.msSinceStrongSpeech > NOISY_SPEECH_FRESH_MS) {
+        this.observedSpeechMs = 0;
+      }
     }
   }
 }

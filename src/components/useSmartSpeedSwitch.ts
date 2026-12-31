@@ -63,6 +63,26 @@ async function offerAudioAccessSettings(): Promise<void> {
 }
 
 /**
+ * Refreshes Android audio-access status on foreground return and split-screen focus return,
+ * even when the loaded player has both Smart Speed and Voice Boost overridden off.
+ */
+function useAndroidAudioAccessRefresh(): void {
+  useEffect(() => {
+    if (Platform.OS !== 'android') return;
+    const onChange = AppState.addEventListener('change', (state) => {
+      if (state === 'active') audioController.refreshAudioAccess();
+    });
+    const onFocus = AppState.addEventListener('focus', () => {
+      audioController.refreshAudioAccess();
+    });
+    return () => {
+      onChange.remove();
+      onFocus.remove();
+    };
+  }, []);
+}
+
+/**
  * The one Smart Speed switch behavior, for the player, its speed sheet and Settings. Each use
  * checks access again (never asks) when it mounts: Android can allow it without Spruce leaving
  * the screen (split screen).
@@ -88,6 +108,7 @@ export function useSmartSpeedSwitch(podcastId?: string): SmartSpeedSwitch {
   useEffect(() => {
     audioController.refreshAudioAccess();
   }, []);
+  useAndroidAudioAccessRefresh();
   useEffect(() => {
     // Nothing is left to ask: release a question left open across a background trip, whose
     // dialog Android may have dropped (and whose buttons would change nothing now).
@@ -160,13 +181,8 @@ export function usePodcastSmartSpeedOverride(
 
   useEffect(() => {
     audioController.refreshAudioAccess();
-    if (Platform.OS !== 'android') return;
-    // Refresh permission state on returning from Android Settings even if current player has both effects off.
-    const sub = AppState.addEventListener('change', (state) => {
-      if (state === 'active') audioController.refreshAudioAccess();
-    });
-    return () => sub.remove();
   }, []);
+  useAndroidAudioAccessRefresh();
 
   useEffect(() => {
     if (!effectiveSetting || audioAccess === true) cancelStrandedQuestions();
@@ -176,7 +192,7 @@ export function usePodcastSmartSpeedOverride(
     async (next: boolean | null): Promise<boolean | null> => {
       // Route all choices through changeSmartSpeed so selecting Off or Use Global supersedes
       // any pending On permission prompt; passing `false` never shows Android's dialog.
-      return changeSmartSpeed(next === true, {
+      const res = await changeSmartSpeed(next === true, {
         platform: Platform.OS,
         save: async () => {
           await updatePodcastSettings(podcastId, { smartSpeed: next });
@@ -193,6 +209,12 @@ export function usePodcastSmartSpeedOverride(
         request: () => audioController.requestSmartSpeedPermission(),
         offerSettings: offerAudioAccessSettings,
         cancelStranded,
+      });
+      if (res === null || next !== null) return res;
+      return smartSpeedActive({
+        setting: usePineStore.getState().settings.smartSpeed,
+        platform: Platform.OS,
+        audioAccess: getSmartSpeedAudioAccess(),
       });
     },
     [podcastId, updatePodcastSettings]

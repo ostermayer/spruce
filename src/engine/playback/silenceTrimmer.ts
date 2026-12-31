@@ -198,7 +198,9 @@ export class SilenceTrimmer {
 
   /** The player refused the boost: leave trimming as a wake does, with no time saved. */
   boostFailed(nowMs: number): void {
-    if (this.isTrimming) this.wake(nowMs);
+    if (!this.isTrimming) return;
+    if (Number.isFinite(nowMs)) this.lastFrameAtMs = nowMs;
+    this.wake(nowMs);
   }
 
   private profile(): SmartSpeedProfile {
@@ -283,6 +285,7 @@ export class SilenceTrimmer {
     profile: SmartSpeedProfile
   ): SilenceSampleDecision {
     const mediaDtMs = dtMs * this.baseRate;
+    let remainingMediaDtMs = mediaDtMs;
     if (this.cooldownRemainingMediaMs > 0) {
       // Cap to the active profile's cooldown (e.g. if switched Gentle -> Strong) and drain incrementally
       // using this interval's actual baseRate, never draining across pauses/rebuffers (dtMs === 0).
@@ -293,6 +296,7 @@ export class SilenceTrimmer {
         this.silentFrameCount = 0;
         return decision(null, false, 0);
       }
+      remainingMediaDtMs = Math.max(0, mediaDtMs - capped);
     }
     if (!isSilent || this.needsSpeechBeforeBoost) {
       this.silentForMs = null;
@@ -301,13 +305,15 @@ export class SilenceTrimmer {
     }
     // Sum capped frame intervals in podcast media time so holds do not inflate at >1.0x speed.
     if (this.silentForMs === null) {
-      // Unbiased half-frame onset credit on normal-cadence frames avoids losing a full poll step.
+      // Unbiased half-frame onset credit on normal-cadence frames, capped to post-cooldown time.
       const onsetCreditMs =
-        !followsGap && dtMs > 0 && dtMs <= MAX_ONSET_CREDIT_DT_MS ? mediaDtMs * 0.5 : 0;
+        !followsGap && dtMs > 0 && dtMs <= MAX_ONSET_CREDIT_DT_MS && remainingMediaDtMs > 0
+          ? remainingMediaDtMs * 0.5
+          : 0;
       this.silentForMs = onsetCreditMs;
       this.silentFrameCount = 1;
     } else {
-      this.silentForMs += mediaDtMs;
+      this.silentForMs += remainingMediaDtMs;
       this.silentFrameCount += 1;
     }
     if (this.silentFrameCount < 2 || this.silentForMs < profile.minSilenceHoldMs) {

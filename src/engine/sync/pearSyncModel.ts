@@ -394,6 +394,28 @@ function isNoOpSettingsSubset(
 }
 
 /**
+ * At equal revisions, when every other setting matches, prefer an explicit boolean `smartSpeed`
+ * override over missing/`null` so upgrading a legacy peer (which hydrates missing -> `null`)
+ * cannot erase the other peer's preserved explicit override.
+ */
+function equalRevisionSmartSpeedTieBreak(
+  locSettings: PearSubscriptionRecord['settings'] | undefined,
+  remSettings: PearSubscriptionRecord['settings'] | undefined
+): boolean | null {
+  const locObj = (sanitizeSyncedSettings(locSettings) ?? {}) as Record<string, unknown>;
+  const remObj = (sanitizeSyncedSettings(remSettings) ?? {}) as Record<string, unknown>;
+  const locBool = typeof locObj.smartSpeed === 'boolean';
+  const remBool = typeof remObj.smartSpeed === 'boolean';
+  if (locBool === remBool) return null;
+  const { smartSpeed: _l, ...locRest } = locObj;
+  const { smartSpeed: _r, ...remRest } = remObj;
+  const locRestClean = Object.fromEntries(Object.entries(locRest).filter(([, v]) => v !== undefined));
+  const remRestClean = Object.fromEntries(Object.entries(remRest).filter(([, v]) => v !== undefined));
+  if (canonicalJson(locRestClean) !== canonicalJson(remRestClean)) return null;
+  return remBool; // true => remote has explicit boolean; false => local has explicit boolean
+}
+
+/**
  * Both peers are subscribed: settings follow their own revision (so untouched defaults
  * never win), while membership keeps the newest subscribe time of either side.
  */
@@ -414,13 +436,19 @@ function mergeSubscribedPair(
   const remRev = settingsRevision(sanitizedRem);
   const equalRevNoOpSubset =
     remRev === locRev && isNoOpSettingsSubset(loc.settings, sanitizedRem.settings);
+  const smartSpeedEqualRevWinner =
+    remRev === locRev && !equalRevNoOpSubset
+      ? equalRevisionSmartSpeedTieBreak(loc.settings, sanitizedRem.settings)
+      : null;
   const remoteSettingsWin =
     !equalRevNoOpSubset &&
-    remoteWinsLww(
-      { ...loc, updatedAt: locRev },
-      { ...sanitizedRem, updatedAt: remRev },
-      subscriptionCanon
-    );
+    (smartSpeedEqualRevWinner !== null
+      ? smartSpeedEqualRevWinner
+      : remoteWinsLww(
+          { ...loc, updatedAt: locRev },
+          { ...sanitizedRem, updatedAt: remRev },
+          subscriptionCanon
+        ));
   const winner = remoteSettingsWin ? sanitizedRem : loc;
   const localSubscribedAt = loc.subscribedAt ?? 0;
   const remoteSubscribedAt = sanitizedRem.subscribedAt ?? 0;

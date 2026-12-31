@@ -2315,16 +2315,89 @@ describe('Smart Speed (silenceTrimmer)', () => {
     assert.ok(noisyCounts.balanced >= noisyCounts.gentle, `balanced (${noisyCounts.balanced}) >= gentle (${noisyCounts.gentle})`);
     assert.ok(noisyCounts.strong >= noisyCounts.balanced, `strong (${noisyCounts.strong}) >= balanced (${noisyCounts.balanced})`);
 
-    // Regression (Astra R2 #3): -13 speech / -34 background (real 21 dB SNR < 22 dB) must not overstate SNR via -36 clamp.
-    for (const level of SMART_SPEED_LEVELS) {
-      const bed21 = new SmartSpeedFeed(level);
-      let trimmed21 = false;
-      for (let cycle = 0; cycle < 20; cycle++) {
-        bed21.run(-13, 1500);
-        for (const d of bed21.run(-34, 1500)) trimmed21 ||= d.isTrimming;
+    // Regression (Astra R2 #3 & R3 #2): -13 speech / -34 background (real 21 dB SNR < 22 dB)
+    // must stay protected across both equal-duty and longer speech intervals (3s speech / 1.5s bg).
+    for (const speechMs of [1500, 3000]) {
+      for (const level of SMART_SPEED_LEVELS) {
+        const bed21 = new SmartSpeedFeed(level);
+        let trimmed21 = false;
+        for (let cycle = 0; cycle < 20; cycle++) {
+          bed21.run(-13, speechMs);
+          for (const d of bed21.run(-34, 1500)) trimmed21 ||= d.isTrimming;
+        }
+        assert.equal(trimmed21, false, `${level} (${speechMs}ms speech): -13/-34 (21 dB SNR) must stay protected`);
       }
-      assert.equal(trimmed21, false, `${level}: -13/-34 (21 dB SNR) must stay protected`);
     }
+
+    // Regression (Astra R3 #3): noisy-room lift expires after sustained unqualified low-DR audio.
+    const decaying = new SmartSpeedFeed('gentle');
+    for (let cycle = 0; cycle < 15; cycle++) {
+      decaying.run(-14, 1500);
+      decaying.run(-38, 1500);
+    }
+    assert.ok(decaying.threshold() > SMART_SPEED_PROFILES.gentle.enterDb);
+    let lateTrims = 0;
+    for (let cycle = 0; cycle < 20; cycle++) {
+      decaying.run(-36, 1500);
+      const frames = decaying.run(-40, 1500);
+      if (cycle >= 3) {
+        for (const d of frames) if (d.isTrimming) lateTrims += 1;
+      }
+    }
+    assert.equal(lateTrims, 0, 'sustained -36/-40 low-DR audio must expire noisy-room lift');
+    assert.ok(decaying.threshold() <= SMART_SPEED_PROFILES.gentle.enterDb);
+  });
+
+  it('anchors boostFailed timestamp and avoids double-counting cooldown-ending onset credit', () => {
+    // Regression (Astra R3 #5): boostFailed 190 ms after last frame must not spend pre-wake gap on cooldown.
+    const feed = new SmartSpeedFeed('gentle');
+    const { wakeCooldownMs, minSilenceHoldMs } = SMART_SPEED_PROFILES.gentle;
+    feed.run(NORMAL_SPEECH_DB, 2000);
+    let boostAtMs: number | null = null;
+    while (boostAtMs === null && feed.nowMs < 5000) {
+      const atMs = feed.nowMs;
+      if (feed.frame(NORMAL_ROOM_TONE_DB).nextRate !== null) boostAtMs = atMs;
+    }
+    assert.ok(boostAtMs !== null);
+    const failAtMs = boostAtMs + 190;
+    feed.trimmer.boostFailed(failAtMs);
+    feed.nowMs = failAtMs + 10;
+    feed.frame(NORMAL_SPEECH_DB); // only 10 ms drained from cooldown, not 200 ms
+    let retrimAtMs: number | null = null;
+    while (retrimAtMs === null && feed.nowMs < failAtMs + 3000) {
+      const atMs = feed.nowMs;
+      if (feed.frame(NORMAL_ROOM_TONE_DB).isTrimming) retrimAtMs = atMs;
+    }
+    assert.ok(
+      retrimAtMs !== null && retrimAtMs >= failAtMs + wakeCooldownMs + minSilenceHoldMs - METER_FRAME_MS,
+      `expected full cooldown + hold after boostFailed, got delta ${retrimAtMs ? retrimAtMs - failAtMs : 'null'}`
+    );
+
+    // Regression (Astra R3 #6): Strong at 1.2x with 100 ms frames must not retrim before cooldown + hold (540 ms media = 450 ms wall).
+    const trimmer = new SilenceTrimmer();
+    trimmer.setEnabled(true);
+    trimmer.setLevel('strong');
+    trimmer.setBaseRate(1.2);
+    let t = 0;
+    for (let i = 0; i < 20; i++, t += 100) trimmer.processRms(dbToRms(NORMAL_SPEECH_DB), t);
+    while (!trimmer.getIsTrimming() && t < 5000) {
+      trimmer.processRms(dbToRms(NORMAL_ROOM_TONE_DB), t);
+      t += 100;
+    }
+    assert.equal(trimmer.getIsTrimming(), true);
+    const wakeAt = t;
+    assert.equal(trimmer.processRms(dbToRms(NORMAL_SPEECH_DB), t).nextRate, 1.2);
+    t += 100;
+    let retrimWallMs: number | null = null;
+    while (retrimWallMs === null && t < wakeAt + 2000) {
+      if (trimmer.processRms(dbToRms(NORMAL_ROOM_TONE_DB), t).isTrimming) retrimWallMs = t - wakeAt;
+      t += 100;
+    }
+    const minMediaMs = SMART_SPEED_PROFILES.strong.wakeCooldownMs + SMART_SPEED_PROFILES.strong.minSilenceHoldMs;
+    assert.ok(
+      retrimWallMs !== null && retrimWallMs * 1.2 >= minMediaMs,
+      `expected retrim media time >= ${minMediaMs}ms, got ${retrimWallMs ? retrimWallMs * 1.2 : 'null'}ms`
+    );
   });
 });
 

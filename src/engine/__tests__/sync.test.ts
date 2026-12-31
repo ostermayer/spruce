@@ -4815,6 +4815,50 @@ describe('Hidden show sync', () => {
     assert.equal(mergedExplicit.changed, false, 'equal-revision legacy subset must not loop over explicit local smartSpeed');
     assert.deepEqual(mergedExplicit.podcastSettingsToUpdate, []);
 
+    // Regression (Astra R3 #1): once the legacy peer upgrades and hydrates smartSpeed: null at the same revision,
+    // both sides must converge to the explicit boolean override (never erasing it), while newer explicit null clears win.
+    for (const explicitVal of [false, true] as const) {
+      const withExplicit = {
+        ...localSnap,
+        subscriptions: {
+          [feedUrl]: {
+            ...localSnap.subscriptions[feedUrl],
+            settings: { ...baseSettings, smartSpeed: explicitVal },
+          },
+        },
+      };
+      const withNull = {
+        ...localSnap,
+        deviceId: 'dev_upgraded',
+        subscriptions: {
+          [feedUrl]: {
+            ...localSnap.subscriptions[feedUrl],
+            settings: { ...baseSettings, smartSpeed: null },
+          },
+        },
+      };
+      const aMerged = mergePearSnapshots(withExplicit, withNull);
+      assert.equal(aMerged.merged.subscriptions[feedUrl].settings?.smartSpeed, explicitVal);
+      assert.equal(aMerged.podcastSettingsToUpdate.length, 0);
+      const bMerged = mergePearSnapshots(withNull, withExplicit);
+      assert.equal(bMerged.merged.subscriptions[feedUrl].settings?.smartSpeed, explicitVal);
+      assert.equal(bMerged.podcastSettingsToUpdate[0]?.settings.smartSpeed, explicitVal);
+
+      const newerClear = {
+        ...withNull,
+        subscriptions: {
+          [feedUrl]: {
+            ...withNull.subscriptions[feedUrl],
+            updatedAt: T0 + 1000,
+            settingsUpdatedAt: T0 + 1000,
+          },
+        },
+      };
+      const clearMerged = mergePearSnapshots(withExplicit, newerClear);
+      assert.equal(clearMerged.merged.subscriptions[feedUrl].settings?.smartSpeed, null);
+      assert.equal(clearMerged.podcastSettingsToUpdate[0]?.settings.smartSpeed, null);
+    }
+
     const remoteMalformed = {
       ...remoteOldPeer,
       subscriptions: {

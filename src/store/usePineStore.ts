@@ -7136,7 +7136,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         );
         const speedActuallyChanged =
           patch.playbackSpeed !== undefined &&
-          patch.playbackSpeed !== live.settings.playbackSpeed;
+          (patch.playbackSpeed !== live.settings.playbackSpeed ||
+            Math.abs(rules.playbackSpeed - get().playback.playbackSpeed) > 0.001);
         const appliedRate = speedActuallyChanged
           ? audioController.applyPlaybackRate(rules.playbackSpeed)
           : undefined;
