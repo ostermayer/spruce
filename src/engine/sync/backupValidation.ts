@@ -11,6 +11,7 @@ import {
   DefaultOpenScreen,
   EpisodeBookmark,
   GlobalSettings,
+  normalizeNullableBoolean,
   Playlist,
   Podcast,
 } from '../../models/types';
@@ -203,10 +204,8 @@ export function normalizeBackupPodcast(raw: unknown, nowMs = Date.now()): Podcas
     updatedAt: timestampOr(raw.updatedAt, 0),
     settings: {
       ...normalizedSettings,
-      voiceBoost:
-        typeof normalizedSettings.voiceBoost === 'boolean' ? normalizedSettings.voiceBoost : null,
-      smartSpeed:
-        typeof normalizedSettings.smartSpeed === 'boolean' ? normalizedSettings.smartSpeed : null,
+      voiceBoost: normalizeNullableBoolean(normalizedSettings.voiceBoost),
+      smartSpeed: normalizeNullableBoolean(normalizedSettings.smartSpeed),
     },
   };
 }

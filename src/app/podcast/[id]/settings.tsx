@@ -118,7 +118,11 @@ export default function PodcastSettingsScreen() {
   );
   const settings = usePineStore((s) => s.settings);
   const updatePodcastSettings = usePineStore((s) => s.updatePodcastSettings);
-  const setPodcastSmartSpeed = usePodcastSmartSpeedOverride(podcastId);
+  const {
+    audioAccess: smartSpeedAudioAccess,
+    globalActive: globalSmartSpeedActive,
+    setOverride: setPodcastSmartSpeed,
+  } = usePodcastSmartSpeedOverride(podcastId);
   const setPodcastPriorityLevel = usePineStore((s) => s.setPodcastPriorityLevel);
   const previewRetentionCleanup = usePineStore((s) => s.previewRetentionCleanup);
   const refreshPodcast = usePineStore((s) => s.refreshPodcast);
@@ -253,14 +257,17 @@ export default function PodcastSettingsScreen() {
           title: 'Smart Speed (Trim Silence)',
           items: [
             {
-              label: `Use Global (${settings.smartSpeed ? 'On' : 'Off'})`,
+              label: `Use Global (${globalSmartSpeedActive ? 'On' : 'Off'})`,
               selected: ps.smartSpeed === null || ps.smartSpeed === undefined,
               onPress: () => {
                 setPodcastSmartSpeed(null).catch(() => {});
               },
             },
             {
-              label: 'On (Trim Silence)',
+              label:
+                Platform.OS === 'android' && smartSpeedAudioAccess !== true
+                  ? 'On (Requires Audio Access)'
+                  : 'On (Trim Silence)',
               selected: ps.smartSpeed === true,
               onPress: () => {
                 setPodcastSmartSpeed(true).catch(() => {});
@@ -531,10 +538,12 @@ export default function PodcastSettingsScreen() {
           title="Smart Speed (Trim Silence)"
           value={
             ps.smartSpeed === true
-              ? 'On'
+              ? Platform.OS === 'android' && smartSpeedAudioAccess !== true
+                ? 'On (Needs Access)'
+                : 'On'
               : ps.smartSpeed === false
                 ? 'Off'
-                : `Global (${settings.smartSpeed ? 'On' : 'Off'})`
+                : `Global (${globalSmartSpeedActive ? 'On' : 'Off'})`
           }
           onPress={() => setPicker('smartSpeed')}
           theme={theme}

@@ -1431,7 +1431,7 @@ function PlayerSpeedSheetBody({
                             }
                             onPress={() => {
                               hapticImpact();
-                              toggleSmartSpeedPreview(btn.mode);
+                              toggleSmartSpeedPreview(btn.mode, playbackSpeed);
                             }}
                             style={[
                               styles.smartSpeedPreviewBtn,

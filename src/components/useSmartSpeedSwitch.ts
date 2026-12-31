@@ -72,11 +72,12 @@ async function offerAudioAccessSettings(): Promise<void> {
  */
 export function useSmartSpeedSwitch(podcastId?: string): SmartSpeedSwitch {
   const globalSetting = usePineStore((s) => s.settings.smartSpeed);
-  const podcastOverride = usePineStore((s) =>
-    podcastId ? (s.podcasts.find((p) => p.id === podcastId)?.settings.smartSpeed ?? null) : null
-  );
-  const hasOverride = podcastOverride !== null && podcastOverride !== undefined;
-  const setting = hasOverride ? podcastOverride : globalSetting;
+  const podcastOverride = usePineStore((s) => {
+    if (!podcastId) return null;
+    const raw = s.podcasts.find((p) => p.id === podcastId)?.settings.smartSpeed;
+    return typeof raw === 'boolean' ? raw : null;
+  });
+  const setting = podcastOverride ?? globalSetting;
   const setSmartSpeedEnabled = usePineStore((s) => s.setSmartSpeedEnabled);
   const updatePodcastSettings = usePineStore((s) => s.updatePodcastSettings);
   const audioAccess = useSyncExternalStore(
@@ -97,9 +98,12 @@ export function useSmartSpeedSwitch(podcastId?: string): SmartSpeedSwitch {
       changeSmartSpeed(next, {
         platform: Platform.OS,
         save: async (enabled) => {
-          if (podcastId && hasOverride) {
-            await updatePodcastSettings(podcastId, { smartSpeed: enabled });
-            return;
+          if (podcastId) {
+            const livePod = usePineStore.getState().podcasts.find((p) => p.id === podcastId);
+            if (typeof livePod?.settings.smartSpeed === 'boolean') {
+              await updatePodcastSettings(podcastId, { smartSpeed: enabled });
+              return;
+            }
           }
           await setSmartSpeedEnabled(enabled);
         },
@@ -107,7 +111,7 @@ export function useSmartSpeedSwitch(podcastId?: string): SmartSpeedSwitch {
           const state = usePineStore.getState();
           if (podcastId) {
             const pod = state.podcasts.find((p) => p.id === podcastId);
-            if (pod && pod.settings.smartSpeed !== null && pod.settings.smartSpeed !== undefined) {
+            if (typeof pod?.settings.smartSpeed === 'boolean') {
               return pod.settings.smartSpeed;
             }
           }
@@ -119,32 +123,71 @@ export function useSmartSpeedSwitch(podcastId?: string): SmartSpeedSwitch {
         offerSettings: offerAudioAccessSettings,
         cancelStranded,
       }),
-    [podcastId, hasOverride, setSmartSpeedEnabled, updatePodcastSettings]
+    [podcastId, setSmartSpeedEnabled, updatePodcastSettings]
   );
   return { value: smartSpeedActive({ setting, platform: Platform.OS, audioAccess }), onChange };
 }
 
+export interface PodcastSmartSpeedOverrideHook {
+  /** Live Android audio-access state (`null` unknown, `true` granted, `false` denied). */
+  audioAccess: boolean | null;
+  /** Whether the global Smart Speed setting is currently active on this platform. */
+  globalActive: boolean;
+  /** Sets `true` (override on, requesting Android access if needed), `false` (off), or `null` (use global). */
+  setOverride: (next: boolean | null) => Promise<boolean | null>;
+}
+
 /**
- * Sets a per-podcast Smart Speed override (`true` / `false` / `null` for global) while running
- * the same Android audio-access prompt flow whenever the resulting effective setting is `true`.
+ * Manages a per-podcast Smart Speed override (`true` / `false` / `null` for global) with
+ * Android audio-access status subscription, mount refresh, and stranded-question cleanup.
+ * Only prompts for Android audio access when explicitly choosing `On` (`true`).
  */
 export function usePodcastSmartSpeedOverride(
   podcastId: string
-): (next: boolean | null) => Promise<boolean | null> {
+): PodcastSmartSpeedOverrideHook {
+  const globalSetting = usePineStore((s) => s.settings.smartSpeed);
+  const podcastOverride = usePineStore((s) => {
+    const raw = s.podcasts.find((p) => p.id === podcastId)?.settings.smartSpeed;
+    return typeof raw === 'boolean' ? raw : null;
+  });
+  const effectiveSetting = podcastOverride ?? globalSetting;
   const updatePodcastSettings = usePineStore((s) => s.updatePodcastSettings);
-  return useCallback(
-    (next: boolean | null) => {
-      const effectiveNext =
-        next === null ? usePineStore.getState().settings.smartSpeed : next;
-      return changeSmartSpeed(effectiveNext, {
+  const audioAccess = useSyncExternalStore(
+    subscribeSmartSpeedAudioAccess,
+    getSmartSpeedAudioAccess,
+    getSmartSpeedAudioAccess
+  );
+
+  useEffect(() => {
+    audioController.refreshAudioAccess();
+  }, []);
+
+  useEffect(() => {
+    if (!effectiveSetting || audioAccess === true) cancelStrandedQuestions();
+  }, [effectiveSetting, audioAccess]);
+
+  const setOverride = useCallback(
+    async (next: boolean | null): Promise<boolean | null> => {
+      if (next !== true) {
+        // Clearing to global (`null`) or turning off (`false`) never ambushes with a permission prompt.
+        await updatePodcastSettings(podcastId, { smartSpeed: next });
+        return smartSpeedActive({
+          setting: next ?? usePineStore.getState().settings.smartSpeed,
+          platform: Platform.OS,
+          audioAccess: getSmartSpeedAudioAccess(),
+        });
+      }
+      return changeSmartSpeed(true, {
         platform: Platform.OS,
         save: async () => {
-          await updatePodcastSettings(podcastId, { smartSpeed: next });
+          await updatePodcastSettings(podcastId, { smartSpeed: true });
         },
         settingIsOn: () => {
           const state = usePineStore.getState();
           const pod = state.podcasts.find((p) => p.id === podcastId);
-          return pod?.settings.smartSpeed ?? state.settings.smartSpeed;
+          return typeof pod?.settings.smartSpeed === 'boolean'
+            ? pod.settings.smartSpeed
+            : state.settings.smartSpeed;
         },
         checkAccess: () => audioController.checkSmartSpeedAccess(),
         explain: () => askWhileOnScreen(AUDIO_ACCESS_EXPLANATION, screenHost),
@@ -155,4 +198,14 @@ export function usePodcastSmartSpeedOverride(
     },
     [podcastId, updatePodcastSettings]
   );
+
+  return {
+    audioAccess,
+    globalActive: smartSpeedActive({
+      setting: globalSetting,
+      platform: Platform.OS,
+      audioAccess,
+    }),
+    setOverride,
+  };
 }

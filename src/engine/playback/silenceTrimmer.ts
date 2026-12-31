@@ -71,7 +71,8 @@ export class SilenceTrimmer {
   private lastFrameAtMs: number | null = null;
   /** Time of the last frame with a level. A meter sending only empty buffers has stalled. */
   private lastLevelAtMs: number | null = null;
-  private lastWakeAtMs = -Infinity;
+  /** Remaining post-wake cooldown in podcast media time (ms); drains only while frames advance. */
+  private cooldownRemainingMediaMs = 0;
   private boostStartedAtMs = 0;
   /**
    * Set when a boost starts, cleared by a level above the threshold or a new episode. A meter
@@ -135,7 +136,7 @@ export class SilenceTrimmer {
 
   /** Like `reset()`, and also clears the cooldown: a seek or a reload starts somewhere new. */
   resetForSeek(): { restoreRate: number | null } {
-    this.lastWakeAtMs = -Infinity;
+    this.cooldownRemainingMediaMs = 0;
     return this.reset();
   }
 
@@ -169,7 +170,12 @@ export class SilenceTrimmer {
     const isSound = db > thresholdDb;
     if (isSound) this.needsSpeechBeforeBoost = false; // the meter hears speech
     if (!this.isTrimming) return this.watchForSilence(!isSound, dtMs, followsGap, nowMs, profile);
-    return this.continueTrimming(isSound || followsGap || this.hasReachedCap(nowMs), dtMs, nowMs);
+    return this.continueTrimming(
+      isSound || followsGap || this.hasReachedCap(nowMs),
+      followsGap,
+      dtMs,
+      nowMs
+    );
   }
 
   /**
@@ -233,9 +239,14 @@ export class SilenceTrimmer {
   }
 
   /** While trimming, a frame above the threshold (or after a gap) restores the base rate. */
-  private continueTrimming(isWake: boolean, dtMs: number, nowMs: number): SilenceSampleDecision {
-    // The capped interval up to this frame played boosted, the wake frame's interval included.
-    const savedDeltaMs = this.boostSavedMs(dtMs);
+  private continueTrimming(
+    isWake: boolean,
+    followsGap: boolean,
+    dtMs: number,
+    nowMs: number
+  ): SilenceSampleDecision {
+    // A >500 ms gap means the meter stopped arriving: like wakeForStall, credit 0 saved ms.
+    const savedDeltaMs = followsGap ? 0 : this.boostSavedMs(dtMs);
     if (!isWake) return decision(null, true, savedDeltaMs);
     return { ...this.wake(nowMs), savedDeltaMs };
   }
@@ -250,8 +261,10 @@ export class SilenceTrimmer {
     this.isTrimming = false;
     this.silentForMs = null;
     this.silentFrameCount = 0;
-    // A broken clock must not set the cooldown: +Infinity would block trimming for good.
-    if (Number.isFinite(nowMs)) this.lastWakeAtMs = nowMs;
+    // A broken clock must not set the cooldown.
+    if (Number.isFinite(nowMs)) {
+      this.cooldownRemainingMediaMs = this.profile().wakeCooldownMs;
+    }
     if (Math.abs(this.appliedRate - this.baseRate) <= MIN_RATE_CHANGE) {
       return decision(null, false, 0);
     }
@@ -267,15 +280,24 @@ export class SilenceTrimmer {
     nowMs: number,
     profile: SmartSpeedProfile
   ): SilenceSampleDecision {
-    const mediaSinceWakeMs = (nowMs - this.lastWakeAtMs) * this.baseRate;
-    const inCooldown = mediaSinceWakeMs < profile.wakeCooldownMs;
-    if (inCooldown || !isSilent || this.needsSpeechBeforeBoost) {
+    const mediaDtMs = dtMs * this.baseRate;
+    if (this.cooldownRemainingMediaMs > 0) {
+      // Cap to the active profile's cooldown (e.g. if switched Gentle -> Strong) and drain incrementally
+      // using this interval's actual baseRate, never draining across pauses/rebuffers (dtMs === 0).
+      const capped = Math.min(this.cooldownRemainingMediaMs, profile.wakeCooldownMs);
+      this.cooldownRemainingMediaMs = Math.max(0, capped - mediaDtMs);
+      if (this.cooldownRemainingMediaMs > 0) {
+        this.silentForMs = null;
+        this.silentFrameCount = 0;
+        return decision(null, false, 0);
+      }
+    }
+    if (!isSilent || this.needsSpeechBeforeBoost) {
       this.silentForMs = null;
       this.silentFrameCount = 0;
       return decision(null, false, 0);
     }
     // Sum capped frame intervals in podcast media time so holds do not inflate at >1.0x speed.
-    const mediaDtMs = dtMs * this.baseRate;
     if (this.silentForMs === null) {
       // Unbiased half-frame onset credit on normal-cadence frames avoids losing a full poll step.
       const onsetCreditMs =

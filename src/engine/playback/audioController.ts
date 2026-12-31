@@ -821,7 +821,7 @@ class PinePlaybackController {
       this.lastLevelerSampleAtMs = nowMs;
       const gapMs = prevMs !== null ? nowMs - prevMs : NaN;
       const levelerDtMs =
-        Number.isFinite(gapMs) && gapMs > 0 && gapMs <= 500 ? gapMs : 23;
+        Number.isFinite(gapMs) && gapMs >= 0 && gapMs <= 500 ? Math.max(1, gapMs) : 23;
       const { targetLinearGain } = this.voiceBoostLeveler.processRms(rms, levelerDtMs);
       const targetVol = fallbackLevelerVolume(this.baseVolume, targetLinearGain, this.fadeFactor);
       if (Math.abs(targetVol - this.lastVolume) >= 0.008) {
@@ -829,6 +829,8 @@ class PinePlaybackController {
         this.lastVolume = targetVol;
         this.fallbackLevelerEngaged = true;
       }
+    } else if (!runFallbackLeveler) {
+      this.lastLevelerSampleAtMs = null;
     }
     // An empty buffer still reaches Smart Speed: it ends a silent run.
     if (runSmartSpeed) this.applySmartSpeedRms(rms);
@@ -839,10 +841,10 @@ class PinePlaybackController {
    * attached the native effects late (its session id arrives after the player is created).
    */
   private releaseFallbackLeveler(): void {
-    if (!this.fallbackLevelerEngaged) return;
     if (this.voiceBoostEnabled && !isNativeVoiceBoostSupported()) return;
-    this.fallbackLevelerEngaged = false;
     this.lastLevelerSampleAtMs = null;
+    if (!this.fallbackLevelerEngaged) return;
+    this.fallbackLevelerEngaged = false;
     this.voiceBoostLeveler.reset();
     this.setVolume(fallbackLevelerVolume(this.baseVolume, 1, this.fadeFactor));
   }
@@ -876,6 +878,7 @@ class PinePlaybackController {
     if (isStalled) this.smartSpeedAwaitsPlayback = true;
     else if (isEffectivelyPlaying) this.smartSpeedAwaitsPlayback = false;
     if (!isAdvancing) {
+      this.lastLevelerSampleAtMs = null;
       this.endBoostForStatus();
       return;
     }

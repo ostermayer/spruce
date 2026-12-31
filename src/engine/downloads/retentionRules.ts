@@ -16,6 +16,7 @@ import {
   EpisodesToKeepMode,
   GlobalSettings,
   MediaType,
+  normalizeNullableBoolean,
   Playlist,
   Podcast,
   SmartSkipMode,
@@ -83,8 +84,8 @@ export function resolveEffectivePlaybackRules(
   const smartSkipMode: SmartSkipMode = podSmartSkip ?? globalSmartSkip;
   return {
     playbackSpeed: clampSpeedForMediaType(rawSpeed, mediaType),
-    voiceBoost: s?.voiceBoost ?? globalSettings.voiceBoost,
-    smartSpeed: s?.smartSpeed ?? globalSettings.smartSpeed ?? true,
+    voiceBoost: normalizeNullableBoolean(s?.voiceBoost) ?? globalSettings.voiceBoost,
+    smartSpeed: normalizeNullableBoolean(s?.smartSpeed) ?? globalSettings.smartSpeed ?? true,
     smartSkipMode,
     smartSkip: smartSkipMode !== 'off',
     skipIntroSeconds: s?.skipIntroSeconds ?? globalSettings.defaultSkipIntroSeconds,

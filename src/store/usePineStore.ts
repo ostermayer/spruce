@@ -807,7 +807,7 @@ export interface PineStoreState {
   setPlaybackSpeed: (rate: number, saveToCurrentPodcast?: boolean) => Promise<void>;
   clearCurrentPodcastSpeedOverride: () => Promise<void>;
   cyclePlaybackSpeed: () => Promise<number>;
-  setSmartSpeedEnabled: (enabled: boolean, saveToCurrentPodcast?: boolean) => Promise<void>;
+  setSmartSpeedEnabled: (enabled: boolean) => Promise<void>;
   setVoiceBoostEnabled: (enabled: boolean, saveToCurrentPodcast?: boolean) => Promise<void>;
   setSmartSkipMode: (mode: SmartSkipMode, saveToCurrentPodcast?: boolean) => Promise<void>;
   skipActiveAdSegment: () => Promise<void>;
@@ -4024,6 +4024,15 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       const shouldPlay = autoPlay && !loadRes.paused && outcome === 'commit_playing';
       targetPosMs = loadRes.videoPositionMs ?? targetPosMs;
       if (!shouldPlay) audioController.pause();
+      const postLocalState = get();
+      const postLocalPod = findPodcastById(postLocalState.podcasts, ep.podcastId);
+      const postLocalRules = resolveEffectivePlaybackRules(
+        postLocalPod,
+        postLocalState.settings,
+        postLocalState.playback.activeMediaType
+      );
+      audioController.setSmartSpeed(postLocalRules.smartSpeed);
+      audioController.setVoiceBoost(postLocalRules.voiceBoost);
 
       pendingLocalSwitchEpisodeId = null;
       activePlaybackGen = loadRes.generation;
@@ -5076,9 +5085,11 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             return;
           }
           const archivedUrl = link.url;
-          const liveRules = resolveEffectivePlaybackRules(podcast, liveState.settings, ep.mediaType);
-          const feedPassword = podcast?.settings.hasPassword
-            ? await SecureSecrets.getPodcastPassword(podcast.id)
+          const archiveState = get();
+          const livePodcast = findPodcastById(archiveState.podcasts, ep.podcastId);
+          const liveRules = resolveEffectivePlaybackRules(livePodcast, archiveState.settings, ep.mediaType);
+          const feedPassword = livePodcast?.settings.hasPassword
+            ? await SecureSecrets.getPodcastPassword(livePodcast.id)
             : undefined;
           const dropped = () => listenerMovedOn() || currentArchiveLink(link).kind !== 'ok';
           if (dropped() || !(await streamAllowedNow(dropped))) return;
@@ -5088,18 +5099,18 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           const resumeMs = livePositionOr(ep);
           const res = await audioController.loadAndPlay({
             episode: ep,
-            podcast,
+            podcast: livePodcast,
             feedPassword,
             startPositionMs: resumeMs,
             playbackRate: liveRules.playbackSpeed,
             skipForwardSeconds: liveRules.skipForwardSeconds,
             skipBackwardSeconds: liveRules.skipBackwardSeconds,
             autoPlay: true,
-            showLockScreenArtwork: liveState.settings.lockScreenArtwork,
-            remoteMediaSkip: liveState.settings.remoteMediaSkip,
-            volumeAdjustment: liveState.settings.volumeAdjustment,
+            showLockScreenArtwork: archiveState.settings.lockScreenArtwork,
+            remoteMediaSkip: archiveState.settings.remoteMediaSkip,
+            volumeAdjustment: archiveState.settings.volumeAdjustment,
             smartSpeed: liveRules.smartSpeed,
-            smartSpeedLevel: liveState.settings.smartSpeedLevel ?? 'gentle',
+            smartSpeedLevel: archiveState.settings.smartSpeedLevel ?? 'gentle',
             voiceBoost: liveRules.voiceBoost,
             overrideMediaUrl: archivedUrl,
             beforeStream: () => streamAllowedNow(() =>
@@ -5108,6 +5119,11 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           if (!res.superseded) {
             if (lastLoadStartReqId !== askedAtRequest) return;
             if (currentArchiveLink(link).kind !== 'ok') return clearDroppedLoad(askedAtRequest);
+            const postState = get();
+            const postPod = findPodcastById(postState.podcasts, ep.podcastId);
+            const postRules = resolveEffectivePlaybackRules(postPod, postState.settings, ep.mediaType);
+            audioController.setSmartSpeed(postRules.smartSpeed);
+            audioController.setVoiceBoost(postRules.voiceBoost);
             const playing = !res.paused && playRequestCounter === askedAtRequest;
             if (!playing) audioController.pause();
             const positionMs = res.videoPositionMs ?? livePositionOr(ep);
@@ -7116,7 +7132,10 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           get().settings,
           get().playback.activeMediaType
         );
-        const appliedRate = audioController.applyPlaybackRate(rules.playbackSpeed);
+        const appliedRate =
+          patch.playbackSpeed !== undefined
+            ? audioController.applyPlaybackRate(rules.playbackSpeed)
+            : undefined;
         audioController.setVoiceBoost(rules.voiceBoost);
         audioController.setSmartSpeed(rules.smartSpeed);
         if (!rules.smartSpeed) {
@@ -7132,13 +7151,15 @@ export const usePineStore = create<PineStoreState>((set, get) => {
             remoteMediaSkip: get().settings.remoteMediaSkip,
           }
         );
-        set((s) => ({
-          playback: {
-            ...s.playback,
-            playbackSpeed: appliedRate,
-            ...(!rules.smartSpeed ? { smartSpeedTrimming: false } : {}),
-          },
-        }));
+        if (appliedRate !== undefined || !rules.smartSpeed) {
+          set((s) => ({
+            playback: {
+              ...s.playback,
+              ...(appliedRate !== undefined ? { playbackSpeed: appliedRate } : {}),
+              ...(!rules.smartSpeed ? { smartSpeedTrimming: false } : {}),
+            },
+          }));
+        }
       }
 
       if (patch.smartSkipMode !== undefined || patch.smartSkip !== undefined) {
@@ -9162,6 +9183,18 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       clipEndArmed = true;
       const replacedId = get().playback.currentEpisodeId;
 
+      // Reconcile per-podcast / global Smart Speed and Voice Boost against live state in case
+      // settings changed while async pre-flight checks or stream loading ran.
+      const commitState = get();
+      const commitPodcast = findPodcastById(commitState.podcasts, episode.podcastId);
+      const commitRules = resolveEffectivePlaybackRules(
+        commitPodcast,
+        commitState.settings,
+        shownVariant?.type ?? episode.mediaType
+      );
+      audioController.setSmartSpeed(commitRules.smartSpeed);
+      audioController.setVoiceBoost(commitRules.voiceBoost);
+
       set((s) => ({
         playback: {
           ...s.playback,
@@ -9854,14 +9887,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       return nextPreset;
     },
 
-    setSmartSpeedEnabled: async (enabled, saveToCurrentPodcast = false) => {
-      if (saveToCurrentPodcast) {
-        const ep = get().episodes.find((e) => e.id === get().playback.currentEpisodeId);
-        if (ep) {
-          await get().updatePodcastSettings(ep.podcastId, { smartSpeed: enabled });
-          return;
-        }
-      }
+    setSmartSpeedEnabled: async (enabled) => {
       await get().updateGlobalSettings({ smartSpeed: enabled });
     },
 
@@ -10159,7 +10185,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           showLockScreenArtwork: state.settings.lockScreenArtwork,
           remoteMediaSkip: state.settings.remoteMediaSkip,
           volumeAdjustment: state.settings.volumeAdjustment,
-          smartSpeed: state.settings.smartSpeed,
+          smartSpeed: rules.smartSpeed,
           smartSpeedLevel: state.settings.smartSpeedLevel ?? 'gentle',
           voiceBoost: rules.voiceBoost,
           overrideMediaUrl,
@@ -10187,6 +10213,15 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       }
       const keepPlaying = wasPlaying && !loadRes.paused && switchOutcome === 'commit_playing';
       if (!keepPlaying) audioController.pause();
+      const postSwitchState = get();
+      const postSwitchPod = findPodcastById(postSwitchState.podcasts, episode.podcastId);
+      const postSwitchRules = resolveEffectivePlaybackRules(
+        postSwitchPod,
+        postSwitchState.settings,
+        nextMediaType
+      );
+      audioController.setSmartSpeed(postSwitchRules.smartSpeed);
+      audioController.setVoiceBoost(postSwitchRules.voiceBoost);
 
       activePlaybackGen = loadRes.generation;
       activeSourceLocalGen = loadRes.playingLocal ? loadRes.generation : 0;
@@ -10777,7 +10812,8 @@ export const usePineStore = create<PineStoreState>((set, get) => {
         const curPod = curEp
           ? findPodcastById(get().podcasts, curEp.podcastId)
           : undefined;
-        const effectiveSmartSpeed = curPod?.settings.smartSpeed ?? next.smartSpeed;
+        const effectiveSmartSpeed =
+          resolveEffectivePlaybackRules(curPod, next, get().playback.activeMediaType).smartSpeed;
         // Checks only: Android's audio access is asked from the Smart Speed switch alone.
         audioController.setSmartSpeed(effectiveSmartSpeed);
         if (!effectiveSmartSpeed) {

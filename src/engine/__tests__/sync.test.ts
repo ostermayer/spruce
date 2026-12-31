@@ -4758,4 +4758,61 @@ describe('Hidden show sync', () => {
     assert.deepEqual(data.episodeStates.map(e => e.guid), ['g1']);
     assert.deepEqual(data.playlists[0].manualEpisodeIds, ['ep_1']);
   });
+
+  it('canonicalizes missing vs null smartSpeed across mixed-version Pear peers and sanitizes non-booleans', () => {
+    const feedUrl = 'https://example.com/mixed-peer.xml';
+    const baseSettings = { ...DEFAULT_PODCAST_SETTINGS, playbackSpeed: 1.25 };
+    const { smartSpeed: _omitted, ...legacySettings } = baseSettings;
+    const localSnap = {
+      version: 1 as const,
+      deviceId: 'dev_new',
+      generatedAt: T0,
+      subscriptions: {
+        [feedUrl]: {
+          feedUrl,
+          subscribed: true,
+          updatedAt: T0,
+          settingsUpdatedAt: T0,
+          subscribedAt: T0,
+          settings: { ...baseSettings, smartSpeed: null },
+        },
+      },
+      episodes: {},
+      playlists: {},
+    };
+    const remoteOldPeer = {
+      version: 1 as const,
+      deviceId: 'dev_old',
+      generatedAt: T0,
+      subscriptions: {
+        [feedUrl]: {
+          feedUrl,
+          subscribed: true,
+          updatedAt: T0,
+          settingsUpdatedAt: T0,
+          subscribedAt: T0,
+          settings: legacySettings,
+        },
+      },
+      episodes: {},
+      playlists: {},
+    };
+    const merged = mergePearSnapshots(localSnap, remoteOldPeer);
+    assert.equal(merged.changed, false, 'equal-revision peer omitting smartSpeed must not trigger reapply loop');
+    assert.deepEqual(merged.podcastSettingsToUpdate, []);
+
+    const remoteMalformed = {
+      ...remoteOldPeer,
+      subscriptions: {
+        [feedUrl]: {
+          ...remoteOldPeer.subscriptions[feedUrl],
+          updatedAt: T0 + 1000,
+          settingsUpdatedAt: T0 + 1000,
+          settings: { ...baseSettings, smartSpeed: 'false' as unknown as boolean },
+        },
+      },
+    };
+    const sanitized = mergePearSnapshots(localSnap, remoteMalformed);
+    assert.equal(sanitized.podcastSettingsToUpdate[0]?.settings.smartSpeed, null);
+  });
 });

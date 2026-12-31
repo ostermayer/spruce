@@ -11,6 +11,7 @@ import { shareablePlaylists, syncsAsSubscription } from '../library/hiddenShows'
 import {
   Episode,
   EpisodeBookmark,
+  normalizeNullableBoolean,
   Playlist,
   Podcast,
   PodcastOverrideSettings,
@@ -342,10 +343,36 @@ function bookmarksEqual(a: EpisodeBookmark[], b: EpisodeBookmark[]): boolean {
   return true;
 }
 
+function sanitizeSyncedSettings<T extends Partial<PodcastOverrideSettings> | undefined>(
+  settings: T
+): T {
+  if (!settings || typeof settings !== 'object') return settings;
+  const copy: Record<string, unknown> = { ...settings };
+  if ('smartSpeed' in copy) copy.smartSpeed = normalizeNullableBoolean(copy.smartSpeed);
+  if ('voiceBoost' in copy) copy.voiceBoost = normalizeNullableBoolean(copy.voiceBoost);
+  return copy as T;
+}
+
+/**
+ * Canonicalize subscription settings for LWW tie-breaking so older peers omitting newly added
+ * nullable overrides (such as `smartSpeed`) compare equal to upgraded peers storing `null`.
+ */
+function canonicalizeSubscriptionSettings(
+  settings: PearSubscriptionRecord['settings'] | undefined
+): Record<string, unknown> | null {
+  if (!settings) return null;
+  const sanitized = sanitizeSyncedSettings(settings) as Record<string, unknown>;
+  const out: Record<string, unknown> = { ...sanitized };
+  if (out.smartSpeed === null || out.smartSpeed === undefined) {
+    delete out.smartSpeed;
+  }
+  return out;
+}
+
 const subscriptionCanon = (r: PearSubscriptionRecord) => ({
   feedUrl: normalizeFeedUrl(r.feedUrl),
   subscribed: Boolean(r.subscribed),
-  settings: r.settings ?? null,
+  settings: canonicalizeSubscriptionSettings(r.settings),
 });
 
 function settingsRevision(rec: PearSubscriptionRecord): number {
@@ -365,24 +392,28 @@ function mergeSubscribedPair(
   settingsUpdate: PearMergeResult['podcastSettingsToUpdate'][number] | null;
   subscribedAt: number | null;
 } {
+  const sanitizedRem: PearSubscriptionRecord = {
+    ...rem,
+    settings: sanitizeSyncedSettings(rem.settings),
+  };
   const remoteSettingsWin = remoteWinsLww(
     { ...loc, updatedAt: settingsRevision(loc) },
-    { ...rem, updatedAt: settingsRevision(rem) },
+    { ...sanitizedRem, updatedAt: settingsRevision(sanitizedRem) },
     subscriptionCanon
   );
-  const winner = remoteSettingsWin ? rem : loc;
+  const winner = remoteSettingsWin ? sanitizedRem : loc;
   const localSubscribedAt = loc.subscribedAt ?? 0;
-  const remoteSubscribedAt = rem.subscribedAt ?? 0;
+  const remoteSubscribedAt = sanitizedRem.subscribedAt ?? 0;
   const merged: PearSubscriptionRecord = {
     ...winner,
     feedUrl: norm,
-    updatedAt: Math.max(loc.updatedAt, rem.updatedAt),
+    updatedAt: Math.max(loc.updatedAt, sanitizedRem.updatedAt),
     subscribedAt: Math.max(localSubscribedAt, remoteSubscribedAt),
   };
   // A newer remote settings revision is stored even when the values are equal, so a
   // tombstone older than that revision can never unsubscribe the show later.
   const settingsUpdate = remoteSettingsWin
-    ? { feedUrl: norm, settings: rem.settings ?? {}, updatedAt: settingsRevision(rem) }
+    ? { feedUrl: norm, settings: sanitizedRem.settings ?? {}, updatedAt: settingsRevision(sanitizedRem) }
     : null;
   return {
     merged,
@@ -438,15 +469,19 @@ export function mergePearSnapshots(
     }
     if (!remoteWinsLww(loc, rem, subscriptionCanon)) continue;
 
-    mergedSubscriptions[norm] = { ...rem, feedUrl: norm };
+    const sanitizedRem: PearSubscriptionRecord = {
+      ...rem,
+      settings: sanitizeSyncedSettings(rem.settings),
+    };
+    mergedSubscriptions[norm] = { ...sanitizedRem, feedUrl: norm };
     changed = true;
-    if (rem.subscribed) {
+    if (sanitizedRem.subscribed) {
       delete mergedUnsubTombstones[norm];
       feedsToSubscribe.push({
         feedUrl: norm,
-        settings: rem.settings as PodcastOverrideSettings | undefined,
-        updatedAt: settingsRevision(rem),
-        subscribedAt: rem.subscribedAt || rem.updatedAt,
+        settings: sanitizedRem.settings as PodcastOverrideSettings | undefined,
+        updatedAt: settingsRevision(sanitizedRem),
+        subscribedAt: sanitizedRem.subscribedAt || sanitizedRem.updatedAt,
       });
       continue;
     }

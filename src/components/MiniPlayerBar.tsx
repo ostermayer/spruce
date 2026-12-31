@@ -117,8 +117,7 @@ const MiniPlayerSubtitle = React.memo(function MiniPlayerSubtitle({
 
       const speedLabel =
         pb.playbackSpeed !== 1 ? ` • ${formatSpeed(pb.playbackSpeed)}` : '';
-      const trimLabel =
-        s.settings.smartSpeed && pb.smartSpeedTrimming ? ' • ⚡' : '';
+      const trimLabel = pb.smartSpeedTrimming ? ' • ⚡' : '';
 
       cached = `${title ?? 'Spruce'}${timeMeta ? ` • ${timeMeta}` : ''}${speedLabel}${trimLabel}${sleepLabel}`;
       lastShowTitle = title;

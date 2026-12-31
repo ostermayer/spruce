@@ -2260,9 +2260,40 @@ describe('audioController Smart Speed keeps the player at the expected rate', ()
       frames += 1;
     }
     const expectedFrames =
+      1 +
       Math.ceil(SMART_SPEED_PROFILES.gentle.wakeCooldownMs / 50) +
       Math.ceil((SMART_SPEED_PROFILES.gentle.minSilenceHoldMs - 25) / 50);
-    assert.equal(frames, expectedFrames, 'cooldown, then the hold');
+    assert.equal(frames, expectedFrames, 'recovery frame + media cooldown + hold');
+    h.controller.dispose();
+  });
+
+  it('resets the fallback VoiceBoostLeveler clock on short external pauses and rebuffers', async () => {
+    const h = createHarness('android', { nativeVoiceBoostSupported: false });
+    h.controller.setVoiceBoost(true);
+    h.controller.setSmartSpeed(false);
+    await h.controller.loadAndPlay({
+      episode: makeEpisode(),
+      podcast: makePodcast(),
+      startPositionMs: 0,
+      playbackRate: 1.0,
+      skipForwardSeconds: 30,
+      skipBackwardSeconds: 15,
+      autoPlay: true,
+      smartSpeed: false,
+      voiceBoost: true,
+    });
+    const ap = h.getAudioPlayer()!;
+    emitStatus(ap);
+    h.emitLevel(0.1, 25); // normal speech
+    // Simulate a 250 ms external pause/rebuffer, then resume with a single loud frame.
+    emitStatus(ap, { playing: false, isBuffering: true });
+    h.clock.nowMs += 250;
+    emitStatus(ap, { playing: true, isBuffering: false });
+    h.emitLevel(0.4, 25);
+    assert.ok(
+      ap.volume > 0.9,
+      `expected 250 ms pause gap not to over-advance AGC (volume=${ap.volume})`
+    );
     h.controller.dispose();
   });
 

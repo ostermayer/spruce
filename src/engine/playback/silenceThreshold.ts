@@ -55,13 +55,19 @@ const FLOOR_MIN_DB = DIGITAL_SILENCE_DB;
 /** Allow learning noisier room tone (car, Zoom, HVAC) up to -36 dBFS when speech is much louder. */
 const FLOOR_MAX_DB = -36;
 /**
- * Upper bound for noisy-room ceiling lift. Only applies when learned room tone sits near/above
- * the preset's quiet-room `enterDb` AND confirmed speech-to-noise ratio is at least
- * `NOISY_SNR_MIN_DB`, so quiet podcasts and music beds stay protected by `enterDb`.
+ * Upper bound for noisy-room ceiling lift. Only applies when:
+ * - learned room tone sits strictly above `enterDb + NOISY_FLOOR_MIN_EXCESS_DB`
+ * - genuine independent speech (strictly above `-32 dBFS` and not a floor candidate) has been
+ *   observed for at least `NOISY_SPEECH_MIN_MS`
+ * - observed SNR exceeds both `NOISY_SNR_MIN_DB` and `speechMarginDb + 2`
+ * This keeps low-dynamic-range noise, music beds, and quiet guests protected by `enterDb`.
  */
 const NOISY_CEILING_MAX_DB = -34;
-const NOISY_SNR_MIN_DB = 20;
-const NOISY_FLOOR_LIFT_MARGIN_DB = 4;
+const NOISY_FLOOR_MIN_EXCESS_DB = 2;
+const NOISY_FLOOR_LIFT_MARGIN_DB = 2;
+const NOISY_SNR_MIN_DB = 22;
+const NOISY_SPEECH_MIN_DB = -32;
+const NOISY_SPEECH_MIN_MS = 1000;
 const SPEECH_MIN_DB = -50;
 const SPEECH_MAX_DB = -6;
 
@@ -78,13 +84,13 @@ export class AdaptiveThreshold {
   private floorDb = INITIAL_FLOOR_DB;
   private speechDb = INITIAL_SPEECH_DB;
   private hasLearnedFloor = false;
-  private hasLearnedSpeech = false;
+  private observedSpeechMs = 0;
 
   reset(): void {
     this.floorDb = INITIAL_FLOOR_DB;
     this.speechDb = INITIAL_SPEECH_DB;
     this.hasLearnedFloor = false;
-    this.hasLearnedSpeech = false;
+    this.observedSpeechMs = 0;
   }
 
   thresholdDb(limits: ThresholdLimits): number {
@@ -93,11 +99,12 @@ export class AdaptiveThreshold {
       this.speechDb - limits.speechMarginDb
     );
     let ceilingDb = limits.enterDb;
+    const minSnrDb = Math.max(NOISY_SNR_MIN_DB, limits.speechMarginDb + 2);
     if (
       this.hasLearnedFloor &&
-      this.hasLearnedSpeech &&
-      this.floorDb > limits.enterDb - 2 &&
-      this.speechDb - this.floorDb >= NOISY_SNR_MIN_DB
+      this.observedSpeechMs >= NOISY_SPEECH_MIN_MS &&
+      this.floorDb >= limits.enterDb + NOISY_FLOOR_MIN_EXCESS_DB &&
+      this.speechDb - this.floorDb >= minSnrDb
     ) {
       const lifted = Math.min(
         NOISY_CEILING_MAX_DB,
@@ -126,6 +133,9 @@ export class AdaptiveThreshold {
     // Classify against the levels before this frame, so a frame cannot qualify itself.
     const teachesFloor = db < this.speechDb - FLOOR_CANDIDATE_GAP_DB;
     const teachesSpeech = db > this.floorDb + SPEECH_CANDIDATE_GAP_DB;
+    // Only genuinely loud, non-floor frames prove independent speech for noisy-room lift.
+    const provesStrongSpeech =
+      !teachesFloor && db >= NOISY_SPEECH_MIN_DB && db >= this.floorDb + NOISY_SNR_MIN_DB;
     if (teachesFloor) {
       const tauMs = db < this.floorDb ? FLOOR_FALL_TAU_MS : FLOOR_RISE_TAU_MS;
       const next = smoothToward(this.floorDb, db, dtMs, tauMs);
@@ -136,7 +146,9 @@ export class AdaptiveThreshold {
       const tauMs = db > this.speechDb ? SPEECH_RISE_TAU_MS : SPEECH_FALL_TAU_MS;
       const next = smoothToward(this.speechDb, db, dtMs, tauMs);
       this.speechDb = clamp(next, SPEECH_MIN_DB, SPEECH_MAX_DB);
-      this.hasLearnedSpeech = true;
+    }
+    if (provesStrongSpeech) {
+      this.observedSpeechMs = Math.min(NOISY_SPEECH_MIN_MS, this.observedSpeechMs + dtMs);
     }
   }
 }

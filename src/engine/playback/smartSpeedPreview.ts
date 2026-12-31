@@ -7,7 +7,9 @@ import { AUDIO_MAX_SPEED, AUDIO_MIN_SPEED, SmartSpeedLevel } from '../../models/
 import {
   computeTrimBoostRate,
   isSmartSpeedRateCapped,
+  normalizeSmartSpeedLevel,
   SMART_SPEED_PROFILES,
+  smartSpeedProfile,
   SmartSpeedProfile,
 } from './smartSpeedProfiles';
 import { formatSpeedLabel } from './speedSteps';
@@ -114,6 +116,12 @@ const BASE_PAUSE_TOTAL_MS = BASE_SEGMENTS.reduce(
   0
 );
 
+function safePreviewBaseRate(baseRate: number): number {
+  const safe = Number.isFinite(baseRate) && baseRate > 0 ? baseRate : 1.0;
+  const clamped = Math.min(AUDIO_MAX_SPEED, Math.max(AUDIO_MIN_SPEED, safe));
+  return Math.round(clamped * 20) / 20;
+}
+
 /**
  * Effective duration of a pause after applying the real `SMART_SPEED_PROFILES` curve at `baseRate`.
  * At `baseRate > 1.0`, `computeTrimBoostRate` accounts for the `maxBoostRate` ceiling so the
@@ -125,11 +133,12 @@ export function trimmedPauseDurationMs(
   baseRate = 1.0
 ): number {
   if (pauseMs <= 0 || mode === 'off') return Math.max(0, Math.round(pauseMs));
-  const profile = SMART_SPEED_PROFILES[mode];
+  const normalized = normalizeSmartSpeedLevel(mode);
+  const profile = smartSpeedProfile(normalized);
   if (pauseMs <= profile.minSilenceHoldMs) return Math.round(pauseMs);
-  const safeBase = Math.min(AUDIO_MAX_SPEED, Math.max(AUDIO_MIN_SPEED, baseRate || 1.0));
-  if (isSmartSpeedRateCapped(safeBase, mode)) return Math.round(pauseMs);
-  const effectiveMultiplier = computeTrimBoostRate(safeBase, mode) / safeBase;
+  const safeBase = safePreviewBaseRate(baseRate);
+  if (isSmartSpeedRateCapped(safeBase, normalized)) return Math.round(pauseMs);
+  const effectiveMultiplier = computeTrimBoostRate(safeBase, normalized) / safeBase;
   if (effectiveMultiplier <= 1) return Math.round(pauseMs);
   const trimmedTail = (pauseMs - profile.minSilenceHoldMs) / effectiveMultiplier;
   return Math.round(profile.minSilenceHoldMs + trimmedTail);
@@ -166,9 +175,16 @@ export function smartSpeedCappedNotice(
   baseRate: number,
   level: SmartSpeedLevel = 'gentle'
 ): string | null {
-  if (!isSmartSpeedRateCapped(baseRate, level)) return null;
-  const maxLabel = formatSpeedLabel(SMART_SPEED_PROFILES[level].maxBoostRate);
-  return `Paused at ${formatSpeedLabel(baseRate)} — already at the ${maxLabel} audio ceiling.`;
+  const normalized = normalizeSmartSpeedLevel(level);
+  const safeBase = safePreviewBaseRate(baseRate);
+  if (!isSmartSpeedRateCapped(safeBase, normalized)) return null;
+  const maxRate = smartSpeedProfile(normalized).maxBoostRate;
+  const maxLabel = formatSpeedLabel(maxRate);
+  const speedLabel = formatSpeedLabel(safeBase);
+  if (safeBase >= maxRate) {
+    return `Smart Speed can't boost pauses at ${speedLabel} (${maxLabel} audio ceiling).`;
+  }
+  return `Smart Speed needs more headroom below the ${maxLabel} audio ceiling to boost pauses at ${speedLabel}.`;
 }
 
 /** Formats a preview duration like "4.7s" for compact comparison chips. */
@@ -177,10 +193,13 @@ export function formatPreviewSeconds(ms: number): string {
 }
 
 /** Profile-derived cache filename stem so profile tuning automatically invalidates old WAVs. */
-export function previewCacheKey(mode: SmartSpeedPreviewMode): string {
-  if (mode === 'off') return 'off-v2';
-  const p = SMART_SPEED_PROFILES[mode];
-  return `${mode}-${p.minSilenceHoldMs}-${Math.round(p.boostMultiplier * 100)}-v2`;
+export function previewCacheKey(mode: SmartSpeedPreviewMode, baseRate = 1.0): string {
+  const safeBase = safePreviewBaseRate(baseRate);
+  const rateSuffix = safeBase === 1.0 ? '' : `-r${Math.round(safeBase * 100)}`;
+  if (mode === 'off') return `off${rateSuffix}-v2`;
+  const normalized = normalizeSmartSpeedLevel(mode);
+  const p = smartSpeedProfile(normalized);
+  return `${normalized}-${p.minSilenceHoldMs}-${Math.round(p.boostMultiplier * 100)}${rateSuffix}-v2`;
 }
 
 const SAMPLE_RATE = 22050;
@@ -196,8 +215,8 @@ function segmentSampleCount(durationMs: number): number {
 }
 
 /** Exact WAV byte length for cache integrity checks. */
-export function expectedPreviewWavBytes(mode: SmartSpeedPreviewMode): number {
-  const timeline = buildSmartSpeedPreviewTimeline(mode);
+export function expectedPreviewWavBytes(mode: SmartSpeedPreviewMode, baseRate = 1.0): number {
+  const timeline = buildSmartSpeedPreviewTimeline(mode, baseRate);
   const totalSamples = timeline.segments.reduce(
     (sum, seg) => sum + segmentSampleCount(seg.durationMs),
     0
@@ -216,8 +235,11 @@ function writeAscii(view: DataView, offset: number, text: string): void {
  * Phrase bursts use warm harmonic envelopes and stay identical across modes;
  * only the silent gaps between phrases shrink per `SMART_SPEED_PROFILES`.
  */
-export function synthesizeSmartSpeedPreviewWav(mode: SmartSpeedPreviewMode): Uint8Array {
-  const timeline = buildSmartSpeedPreviewTimeline(mode);
+export function synthesizeSmartSpeedPreviewWav(
+  mode: SmartSpeedPreviewMode,
+  baseRate = 1.0
+): Uint8Array {
+  const timeline = buildSmartSpeedPreviewTimeline(mode, baseRate);
   const segmentCounts = timeline.segments.map((seg) => segmentSampleCount(seg.durationMs));
   const totalSamples = segmentCounts.reduce((sum, n) => sum + n, 0);
   const dataBytes = totalSamples * BYTES_PER_SAMPLE;

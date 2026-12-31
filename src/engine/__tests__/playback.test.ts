@@ -48,6 +48,7 @@ import {
   previewCacheKey,
   SMART_SPEED_DESCRIPTIONS,
   SMART_SPEED_LEVEL_ORDER,
+  SmartSpeedPreviewMode,
   smartSpeedCappedNotice,
   synthesizeSmartSpeedPreviewWav,
   trimmedPauseDurationMs,
@@ -5038,13 +5039,19 @@ describe('Smart Speed preview model & WAV generator', () => {
     assert.equal(trimmedPauseDurationMs(300, 'gentle'), 300);
     assert.equal(formatPreviewSeconds(4700), '4.7s');
 
-    // Preview accounts for effective boost ratio at >1.0x base speed and reports when capped at 2.0x
+    // Preview accounts for effective boost ratio at >1.0x base speed and reports when capped at 1.95x/2.0x
     const gentleAt15 = buildSmartSpeedPreviewTimeline('gentle', 1.5);
     const gentleAt20 = buildSmartSpeedPreviewTimeline('gentle', 2.0);
     assert.ok(gentleAt15.savedVsOffMs > 0 && gentleAt15.savedVsOffMs < gentle.savedVsOffMs);
     assert.equal(gentleAt20.savedVsOffMs, 0);
     assert.equal(smartSpeedCappedNotice(1.5, 'gentle'), null);
-    assert.ok(smartSpeedCappedNotice(2.0, 'gentle')?.includes('2x'));
+    assert.match(smartSpeedCappedNotice(1.95, 'gentle') ?? '', /headroom.*2x.*1\.95x/i);
+    assert.match(smartSpeedCappedNotice(2.0, 'gentle') ?? '', /can't boost pauses at 2x.*2x/i);
+    // Unknown/prototype level keys normalize cleanly to gentle instead of throwing.
+    assert.equal(trimmedPauseDurationMs(1900, 'constructor' as SmartSpeedPreviewMode), trimmedPauseDurationMs(1900, 'gentle'));
+    assert.match(smartSpeedCappedNotice(2.0, '__proto__' as 'gentle') ?? '', /2x/);
+    assert.ok(previewCacheKey('gentle', 1.5).includes('-r150'));
+    assert.equal(expectedPreviewWavBytes('gentle', 2.0), expectedPreviewWavBytes('off', 2.0));
   });
 
   it('synthesizes valid 16-bit PCM WAV headers with matching duration ordering', () => {
@@ -5503,6 +5510,10 @@ describe('Smart Speed asks for Android audio access only from its switch', () =>
     assert.doesNotMatch(store, /PermissionsAndroid/);
     // Settings writes still turn the trimmer on; the controller only checks there.
     assert.match(store, /if \(patch\.smartSpeed !== undefined\) \{[^}]*audioController\.setSmartSpeed\(effectiveSmartSpeed\);/);
+    // Media-variant switches pass the resolved per-podcast rule, never the raw global setting.
+    assert.doesNotMatch(store, /smartSpeed:\s*state\.settings\.smartSpeed/);
+    assert.doesNotMatch(store, /smartSpeed:\s*st\.settings\.smartSpeed/);
+    assert.doesNotMatch(store, /smartSpeed:\s*liveState\.settings\.smartSpeed/);
   });
 
   it('only the Smart Speed switch asks, and the controller is the one place that calls Android', () => {

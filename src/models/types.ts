@@ -188,6 +188,11 @@ export interface PodcastOverrideSettings {
   hasPassword?: boolean; // Password itself lives in expo-secure-store, never SQLite
 }
 
+/** Strict nullable-boolean sanitizer shared across DB hydration, backups, Pear sync, and rule resolution. */
+export function normalizeNullableBoolean(value: unknown): boolean | null {
+  return typeof value === 'boolean' ? value : null;
+}
+
 export interface Podcast {
   id: string;
   feedUrl: string;
