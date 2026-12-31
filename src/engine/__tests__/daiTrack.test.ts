@@ -3,30 +3,12 @@ import { it } from 'node:test';
 import { alignDaiTrack, DAI_V2_SLOT_SLACK_SEC, TrackInput } from '../playback/daiTrack';
 import { DAI_FP_HOP_SEC as H, fingerprintPcm } from '../playback/daiFingerprint';
 import { resolveAlignedAdSegments } from '../playback/smartSkip';
-import { buildCut, Cut, CutPart, framesFor, noisy, randomFrames, rng } from './daiFixtures';
+import { buildCut, CutPart, framesFor, noisy, randomFrames, rng, trackFixture as fixture } from './daiFixtures';
 
 const show = [180, 180, 100, 8, 22, 45].map((sec, i) => randomFrames(framesFor(sec), rng(20 + i)));
 const a = { block: 0 }, b = { block: 1 }, c = { block: 2 };
 const ad = (adSec: number, seed = 234) => ({ adSec, seed });
 const cut = (...parts: CutPart[]) => buildCut(show, parts, rng(52));
-
-function fixture(ref: Cut, local: Cut, phase = 0): TrackInput {
-  const words = ref.frames;
-  const quiet = ref.quiet ?? new Uint8Array(words.length);
-  const good = noisy(local.frames, 0.08, rng(567));
-  const other = randomFrames(good.length, rng(89));
-  return {
-    reference: { words, quiet, active: quiet.map(q => 1 - q), durationSec: ref.durationSec, ads: ref.ads, possibleAds: [] },
-    maxDecodedSec: 4000, maxWallMs: 30000, shouldStop: () => false, now: () => 0,
-    decode: async (startSec, durationSec) => {
-      const k = framesFor(startSec);
-      const n = Math.floor((durationSec + 1e-8) / H) - 2;
-      const phases = [0, 1].map(p => (phase === p ? good : other).slice(k, k + n));
-      const mask = local.quiet?.slice(k, k + n) ?? new Uint8Array(phases[0].length);
-      return { startSec, fileDurationSec: local.durationSec, phases, quiet: [mask, mask] };
-    },
-  };
-}
 
 async function aligned(input: TrackInput) {
   const result = await alignDaiTrack(input);

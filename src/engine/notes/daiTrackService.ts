@@ -120,7 +120,7 @@ export interface DaiTrackServiceDeps {
   onFallbackToV1?(episodeKey: string): void;
   /** Cooperative turn yield between probe/edge batches. */
   yieldTurn?(): Promise<void>;
-  /** Maximum decoded listener audio seconds per run (default 3600 s). */
+  /** Maximum decoded listener audio seconds per run (default `decodeLimitSec`: it grows with the episode). */
   maxDecodedSec?: number;
   /** Maximum wall-clock ms per run (default 120,000 ms). */
   maxWallMs?: number;
@@ -141,7 +141,9 @@ export interface DaiTrackService {
   idle(): Promise<void>;
 }
 
-const DEFAULT_MAX_DECODED_SEC = 3600;
+const MIN_DECODE_LIMIT_SEC = 3600;
+/** A long episode with other ads in every slot reads under half of itself; the wall limit still holds. */
+const DECODE_LIMIT_SHARE = 0.75;
 const DEFAULT_MAX_WALL_MS = 120_000;
 const DEFAULT_MIN_RATE_SAMPLE_SEC = 32;
 const MAX_REMEMBERED = 64;
@@ -153,6 +155,11 @@ function remember<T>(map: Map<string, T>, key: string, value: T): void {
   map.delete(key);
   map.set(key, value);
   if (map.size > MAX_REMEMBERED) map.delete(map.keys().next().value as string);
+}
+
+/** The most audio one run may decode, for an episode of this length. */
+export function decodeLimitSec(episodeSec: number): number {
+  return Math.max(MIN_DECODE_LIMIT_SEC, episodeSec * DECODE_LIMIT_SHARE);
 }
 
 function roundTenth(sec: number): number {
@@ -549,7 +556,7 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
             }
             return win;
           },
-          maxDecodedSec: deps.maxDecodedSec ?? DEFAULT_MAX_DECODED_SEC,
+          maxDecodedSec: deps.maxDecodedSec ?? decodeLimitSec(edition.serverDurationSec),
           maxWallMs: deps.maxWallMs ?? DEFAULT_MAX_WALL_MS,
           now: deps.now,
           shouldStop: () => !mayGoOn(),

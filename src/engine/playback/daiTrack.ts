@@ -6,7 +6,8 @@ import { DAI_SPLICE_MARGIN_SEC } from './daiEdges';
 import { DAI_FP_BITS_PER_FRAME as BITS, DAI_FP_HOP_SEC as H, wordErrors } from './daiFingerprint';
 import { DaiAlignStop, DaiFailReason } from './daiSearch';
 import { ShowRun, showRun } from './daiTrackEdges';
-import { interiorVeto, findRuns, MANUAL_SEC, overlaps } from './daiTrackProbes';
+import { tailRun } from './daiTrackTail';
+import { Hit, interiorVeto, findRuns, MANUAL_SEC, overlaps, sameThroughout } from './daiTrackProbes';
 import { ReferenceTrack, ServerAdSpan, Span, TrackInput, TrackReader } from './daiTrackReader';
 
 export type { TrackInput, ReferenceTrack, ServerAdSpan, InsertionEvidenceInput } from './daiTrackReader';
@@ -332,7 +333,8 @@ async function authorizeKnownSlot(
   raw: Span,
   trimmed: Span,
   slot: ServerAdSpan,
-  outer: boolean
+  outer: boolean,
+  sharedPastCue: { start?: Hit; end?: Hit }
 ): Promise<TrackGap[]> {
   const { startSec: start, endSec: end } = trimmed;
   const length = size(raw);
@@ -340,7 +342,10 @@ async function authorizeKnownSlot(
   const matches = await matchServerSlotAdWords(reader, raw, slot);
 
   if (matches.length === 0) {
+    // Both cuts share audio past the cue, yet the ads differ: the cue may have cut into the show.
     const auto =
+      !sharedPastCue.start &&
+      !sharedPastCue.end &&
       slotLen >= DAI_MIN_AD_SEC &&
       length <= DAI_MAX_AUTO_AD_SEC &&
       length <= slotLen + DAI_V2_SLOT_SLACK_SEC;
@@ -367,7 +372,11 @@ async function authorizeKnownSlot(
     uRefE: number;
     isLeadingOuter: boolean;
     isTrailingOuter: boolean;
+    /** It touches a cue that both cuts share audio past, and is not the server's ad: it may begin or end with show. */
+    mayHoldShow: boolean;
   }
+  const differs = (hit: Hit | undefined, fromSec: number, toSec: number) =>
+    hit !== undefined && !sameThroughout(reader, hit, Math.ceil(fromSec / H), Math.floor(toSec / H));
   const unmatchedBySlot: (UnmatchedCandidate | null)[] = [];
   let totalUnmatchedLoc = 0;
   let totalUnmatchedRef = 0;
@@ -387,6 +396,7 @@ async function authorizeKnownSlot(
         uRefE: m.refStartSec,
         isLeadingOuter: i === 0 && outer,
         isTrailingOuter: false,
+        mayHoldShow: i === 0 && differs(sharedPastCue.start, scanRef, m.refStartSec),
       });
     } else {
       unmatchedBySlot.push(null);
@@ -407,6 +417,7 @@ async function authorizeKnownSlot(
       uRefE: slot.endSec,
       isLeadingOuter: false,
       isTrailingOuter: outer,
+      mayHoldShow: differs(sharedPastCue.end, scanRef, slot.endSec),
     };
   }
   const slotUnmatchedWithinBudget = totalUnmatchedLoc <= totalUnmatchedRef + DAI_V2_SLOT_SLACK_SEC;
@@ -427,6 +438,7 @@ async function authorizeKnownSlot(
       : Math.floor(Math.min(end, u.uLocE - DAI_SPLICE_MARGIN_SEC) * TENTHS) / TENTHS;
     if (tEnd - tStart < DAI_MIN_AD_SEC) return;
     const canAuto =
+      !u.mayHoldShow &&
       slotUnmatchedWithinBudget &&
       uRefLen >= DAI_MIN_AD_SEC &&
       uLocLen <= DAI_MAX_AUTO_AD_SEC &&
@@ -625,17 +637,21 @@ async function gapsBetween(reader: TrackReader, left?: ShowRun, right?: ShowRun)
   const trimmed = { startSec: start, endSec: end };
 
   if (slot) {
-    return authorizeKnownSlot(reader, base, raw, trimmed, slot, outer);
+    return authorizeKnownSlot(reader, base, raw, trimmed, slot, outer, {
+      start: a?.shared,
+      end: b?.shared,
+    });
   }
 
   if (isListenerOnly) {
     return classifyUnaccountedSpan(reader, base, 'listenerOnlyInsertion', raw, trimmed);
   }
 
-  // A known slot whose server cue missed the splice by > 0.6 s (<= 2 s) stays a button (1 s inward
-  // plus any reference-side slack, Astra F5 / verification X2 / Neon F4). Outer gaps with positive
-  // unanchored reference slack are withheld rather than anchoring over show (Round 2, Neon F1).
-  const lateSlot = !overlapsPossible ? enclosingKnownSlot(ads, reference, 2) : undefined;
+  // A known slot whose server cue missed the splice by > 0.6 s stays a button, as far off as at an
+  // unreliable edge: a better proven edge never takes a button away (1 s inward plus any
+  // reference-side slack, Astra F5 / verification X2 / Neon F4). Outer gaps with positive unanchored
+  // reference slack are withheld rather than anchoring over show (Round 2, Neon F1).
+  const lateSlot = !overlapsPossible ? enclosingKnownSlot(ads, reference) : undefined;
   if (lateSlot) {
     const leftSlack = Math.max(0, lateSlot.startSec - reference.startSec);
     const rightSlack = Math.max(0, reference.endSec - lateSlot.endSec);
@@ -845,6 +861,9 @@ async function match(reader: TrackReader) {
   const gaps: TrackGap[] = [];
   const aligned = share >= DAI_COVERAGE_MIN && evidence(reader.ref, runs);
   if (aligned) {
+    // Joined after the verdict: a tail rests on the run before it and is no evidence of its own.
+    const tail = await tailRun(reader, chain[chain.length - 1].last, runs[runs.length - 1]);
+    if (tail) runs.push(tail);
     for (let i = 0; i <= runs.length; i += 1) {
       gaps.push(...await gapsBetween(reader, runs[i - 1], runs[i]));
     }

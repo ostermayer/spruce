@@ -32,6 +32,10 @@ const BRIDGE_BER = 0.28;
 /** Tolerate up to ~4.1 s (4 * 16 words) of matching BOTH-quiet conversational silence in `follows()`. */
 const MAX_QUIET_BRIDGE_BLOCKS = 4;
 const MIN_BRIDGE_COMPARED_SHARE = 0.25;
+const SAME_WORDS = 32;
+const SAME_STEP = SAME_WORDS / 2;
+const SAME_MAX_BER = 0.28;
+const SAME_MIN_COMPARED = SAME_WORDS / 4;
 /** Integer half-hop units matching `1.5 * H` (3 half-hops = 96 ms), immune to float drift at large k. */
 const SHIFT_SLOP_HALF_HOPS = 3;
 /**
@@ -413,6 +417,24 @@ function follows(reader: TrackReader, a: Hit, b: Hit) {
   return totalWords > 0 && totalCompared >= totalWords * MIN_BRIDGE_COMPARED_SHARE;
 }
 
+/** Every two-second window of server words `[from, to)` agrees at the probe's offset; both-quiet words are neutral. */
+export function sameThroughout(reader: TrackReader, hit: Hit, from: number, to: number): boolean {
+  const { ref, phases, quiet } = reader;
+  const offset = hit.k - hit.r;
+  for (let start = from; start < to; start += SAME_STEP) {
+    const first = Math.max(from, Math.min(start, to - SAME_WORDS));
+    let errors = 0;
+    let compared = 0;
+    for (let r = first; r < Math.min(to, first + SAME_WORDS); r += 1) {
+      if (ref.quiet[r] && quiet[hit.p][r + offset]) continue;
+      errors += wordErrors(ref.words[r], phases[hit.p][r + offset]);
+      compared += 1;
+    }
+    if (compared >= SAME_MIN_COMPARED && errors > compared * DAI_FP_BITS_PER_FRAME * SAME_MAX_BER) return false;
+  }
+  return true;
+}
+
 function groups(reader: TrackReader, starts: number[], hits: Map<number, Hit>) {
   const out: Group[] = [];
   for (const [i, k] of starts.entries()) {
@@ -503,6 +525,48 @@ function coarseStrideOf(reader: TrackReader): number {
   return Math.max(2 * N, Math.min(STRIDE, adaptive));
 }
 
+/** The probe agrees where its neighbors say it lies. Quiet speech counts; silence and drones do not. */
+function agreesAt(reader: TrackReader, k: number, near: Hit): Hit | undefined {
+  const { ref, phases, quiet, ready } = reader;
+  const r = near.r + k - near.k;
+  if (r < 0 || r + N > ref.words.length || k + N > ready.length || ready.subarray(k, k + N).includes(0)) return undefined;
+  const values = new Set<number>();
+  let errors = 0;
+  let compared = 0;
+  for (let i = 0; i < N; i += 1) {
+    if (ref.quiet[r + i] && quiet[near.p][k + i]) continue;
+    errors += wordErrors(ref.words[r + i], phases[near.p][k + i]);
+    compared += 1;
+    values.add(ref.words[r + i]);
+  }
+  const agrees = compared >= ACTIVE_SHARE * N && values.size >= MIN_DISTINCT && errors <= MAX_BER * compared * DAI_FP_BITS_PER_FRAME;
+  return agrees ? { k, p: near.p, r, errors } : undefined;
+}
+
+/**
+ * A soft-spoken minute is too quiet to be found alone, but between two probes at one offset its
+ * place is known. Confirming it there spares decoding the two minutes around it.
+ */
+function confirmBetween(reader: TrackReader, coarse: readonly number[], hits: Map<number, Hit>) {
+  let left: Hit | undefined;
+  let missed: number[] = [];
+  for (const k of coarse) {
+    const right = hits.get(k);
+    if (!right) {
+      missed.push(k);
+      continue;
+    }
+    if (left && missed.length > 0 && !inspect(reader, left, right)) {
+      for (const at of missed) {
+        const hit = agreesAt(reader, at, left);
+        if (hit) hits.set(at, hit);
+      }
+    }
+    left = right;
+    missed = [];
+  }
+}
+
 export async function findRuns(reader: TrackReader) {
   const step = coarseStrideOf(reader);
   const coarse: number[] = [];
@@ -510,6 +574,7 @@ export async function findRuns(reader: TrackReader) {
   coarse.push(reader.lastStart);
   const initial = await probeList(reader, coarse, true);
   if (!initial.size) return [];
+  confirmBetween(reader, coarse, initial);
   const starts = await refine(reader, coarse, initial, step);
   const hits = await probeList(reader, starts, false, initial);
   const valid: Group[] = [];
