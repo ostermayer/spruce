@@ -107,10 +107,11 @@ Measure first, on a real iPhone and Android phone (Xcode Instruments Power Profi
 
 ### Smart Speed stage 2
 
-Goal, from the 1.0.2 item: overhaul the audio engine and the Smart Speed DSP pipeline so silence trimming never clips speech or degrades audio quality, delivering best-in-class playback fidelity on both iOS and Android. Stage 1 shipped in 1.0.2 (ADR-039). Podcast-time holds, noisy rooms, quicker presets and a setting for each show follow in the next build (ADR-063).
+Goal, from the 1.0.2 item: overhaul the audio engine and the Smart Speed DSP pipeline so silence trimming never clips speech or degrades audio quality, delivering best-in-class playback fidelity on both iOS and Android. Stage 1 shipped in 1.0.2 (ADR-039). Podcast-time holds, quicker presets and a setting for each show follow in the next build (ADR-063).
 
-- [ ] Listen on an iPhone and an Android phone: a noisy recording on Gentle, and first syllables after a pause at 1x and 1.5x (list in [modules/playback.md](modules/playback.md)).
+- [ ] Listen on an iPhone and an Android phone: first syllables after a pause at 1x and 1.5x (list in [modules/playback.md](modules/playback.md)).
 
+- [ ] Trim pauses in noisy recordings (video calls, cars) without touching a quiet guest. It needs more than the level, so it belongs to stage 2 (ADR-063).
 - [ ] Stage 2: native lookahead ([plan](plans/2026-12-12-smart-speed-native.md)), pending the iPhone measurement spike.
 
 ### Reuse results across feed changes

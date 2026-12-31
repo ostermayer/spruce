@@ -529,7 +529,7 @@ Date: 2026-12-12.
 
 ## ADR-039: Smart Speed stage 1: wake on any frame above an adaptive threshold capped at the old preset level
 
-Date: 2026-12-12. ADR-063 changes the ceiling in noisy rooms, the clock, the presets and the saved-time rules.
+Date: 2026-12-12. ADR-063 changes the clock, the presets and the saved-time rules.
 
 **Context.** Smart Speed clipped words. While trimming, it woke only 6 dB above the enter level (-39 dBFS on Gentle), so soft onsets, fricatives and quiet speakers between -45 and -39 dBFS played at the boosted rate. Its "adaptive room-noise floor" was clamped so that it could never change the threshold (NAT-23), and the fixed thresholds put the speech of quietly mastered shows below the silence level. The full fix, a native lookahead, needs a device spike first ([plans/2026-12-12-smart-speed-native.md](plans/2026-12-12-smart-speed-native.md)).
 
@@ -1079,15 +1079,15 @@ Date: 2026-12-30. Amends ADR-051 (Tier A edges, decode limit, result version).
 - An ad longer than the server's slot by more than 2 s stays a button, as before.
 - When the listener has the server's ad, the skip is as right as the server's cue.
 
-## ADR-063: Smart Speed counts podcast time, trims noisy rooms, and each show can have its own setting
+## ADR-063: Smart Speed counts podcast time, and each show can have its own setting
 
 Date: 2026-12-31. Changes ADR-039.
 
-**Context.** Three things made Smart Speed save little time. Holds and cooldowns ran in clock time, so at 2x a pause had to be twice as long before it was trimmed. Recordings with loud room tone (video calls, cars) never went under the fixed ceiling, so none of their pauses were trimmed. The presets were careful enough that many listeners heard no difference. Smart Speed was also one switch for every show, and it counted time as saved when the meter had stopped.
+**Context.** Two things made Smart Speed save little time. Holds and cooldowns ran in clock time, so at 2x a pause had to be twice as long before it was trimmed. The presets were careful enough that many listeners heard no difference. Smart Speed was also one switch for every show, and it counted time as saved when the meter had stopped.
 
 **Decision.**
 - The hold, the cooldown and the level learning count podcast time. Gap, stall and boost limits stay in clock time, because they guard against a broken meter.
-- The ceiling may rise above `enterDb`, never above -34 dBFS, only for a loud learned floor and recent speech that is clearly louder. The exact conditions are in [modules/playback.md](modules/playback.md). The evidence expires after 6 s of audio without strong speech, digital silence included. A gated recording (200 ms of digital silence, also as short gaps) gets no lift for 2 minutes: without room tone, a quiet guest taught the floor, and the branch sped up more than half of that guest's speech in a simulation (review: Neon, Astra).
+- `enterDb` stays the ceiling (ADR-039). A higher ceiling for recordings with loud room tone was built and taken out before release. The meter gives one level per frame, and a quiet guest under a loud host has the level of room tone. Every version of the rule sped up a quiet guest in some pattern (reviews: Neon, Astra). It can return in stage 2, which sees the audio itself.
 - Presets are quicker: Gentle 450 ms hold, 450 ms cooldown, 1.6x; Balanced 380, 340, 1.8x; Strong 300, 240, 2.0x. A boost needs two silent frames.
 - Time counts as saved only when a level shows that the boost played.
 - A show can turn Smart Speed on or off for itself; null follows the global switch. At equal revisions Pear prefers an explicit choice over a missing one, because an older version drops the field.
@@ -1095,6 +1095,7 @@ Date: 2026-12-31. Changes ADR-039.
 - A synced or restored show setting changes the playing speed only when that show's speed changed. The listener's own choice always applies.
 
 **Consequences.**
-- ADR-039's promise that Smart Speed never trims more than the old presets no longer holds. Tests protect quiet speech, low-contrast audio and 21 dB SNR recordings, but only synthetic levels were tested. The listening tests in modules/playback.md are still to do on a phone.
+- No level above the old ceiling is trimmed. A very quiet voice under it, which Strong could already trim, can be trimmed a little sooner. Pauses start to shorten sooner, and faster. Pauses in noisy recordings still play at normal speed.
+- Only synthetic levels were tested. The listening tests in modules/playback.md are still to do on a phone.
 - The decision still follows the audio by one meter frame. A higher boost makes a clipped first syllable easier to hear until stage 2.
 - An older version on a second phone ignores a show's Smart Speed setting. If both phones edit the show at the same revision, the explicit choice wins.

@@ -2251,157 +2251,40 @@ describe('Smart Speed (silenceTrimmer)', () => {
     assert.ok(pause.every((d) => !d.isTrimming && d.savedDeltaMs === 0));
   });
 
-  it('lifts threshold above enterDb on noisy high-SNR podcasts while protecting low-DR audio, music beds, and quiet guests', () => {
-    // Noisy Zoom/car recording: speech -14 dBFS, room tone -38 dBFS (24 dB SNR >= 24 dB).
-    const noisy = new SmartSpeedFeed('gentle');
-    let trimmedNoisy = false;
-    for (let cycle = 0; cycle < 15; cycle++) {
-      noisy.run(-14, 1500);
-      for (const d of noisy.run(-38, 1500)) {
-        trimmedNoisy ||= d.isTrimming;
-      }
-    }
-    assert.ok(trimmedNoisy, 'noisy -38 dBFS high-SNR room tone should trim once learned');
-    assert.ok(noisy.threshold() > SMART_SPEED_PROFILES.gentle.enterDb);
-    assert.ok(noisy.threshold() <= -34, 'noisy ceiling stays strictly capped at -34 dBFS');
-    // Speech at -20 dBFS still wakes immediately.
-    assert.equal(noisy.frame(-20).isTrimming, false);
-
-    // Regression (Astra #1): alternating -44/-42 dBFS low-dynamic-range audio with NO speech must never boost.
-    const lowDr = new SmartSpeedFeed('gentle');
-    let lowDrBoosts = 0;
-    for (let cycle = 0; cycle < 30; cycle++) {
-      for (const d of lowDr.run(-44, 1500)) if (d.nextRate !== null && d.isTrimming) lowDrBoosts += 1;
-      for (const d of lowDr.run(-42, 500)) if (d.nextRate !== null && d.isTrimming) lowDrBoosts += 1;
-    }
-    assert.equal(lowDrBoosts, 0, 'low-dynamic-range -44/-42 noise must not falsely qualify for noisy lift');
-
-    // Regression (DeepSeek #2): speech -14 dBFS over -34 dBFS music bed (20 dB SNR) stays protected on all presets.
-    for (const level of SMART_SPEED_LEVELS) {
-      const musicBed = new SmartSpeedFeed(level);
-      let trimmedMusic = false;
-      for (let cycle = 0; cycle < 15; cycle++) {
-        musicBed.run(-14, 1500);
-        for (const d of musicBed.run(-34, 1500)) {
-          trimmedMusic ||= d.isTrimming;
-        }
-      }
-      assert.equal(trimmedMusic, false, `${level}: -34 dBFS music bed (20 dB SNR) must not be trimmed`);
-      assert.ok(musicBed.threshold() <= SMART_SPEED_PROFILES[level].enterDb);
-    }
-
-    // Regression (GLM #2): loud host (-18), very quiet guest (-43), room tone (-44) must not trim quiet guest.
-    const quietGuest = new SmartSpeedFeed('gentle');
-    let trimmedGuest = false;
-    for (let cycle = 0; cycle < 15; cycle++) {
-      quietGuest.run(-18, 1500);
-      quietGuest.run(-44, 1500);
-      for (const d of quietGuest.run(-43, 1500)) {
-        trimmedGuest ||= d.isTrimming;
-      }
-    }
-    assert.equal(trimmedGuest, false, 'quiet -43 dBFS guest must not be trimmed under Gentle');
-
-    // Regression (Astra R2 #2): noisy -40 dBFS room tone preserves monotonic preset strength (Strong >= Balanced >= Gentle).
-    const noisyCounts: Record<SmartSpeedLevel, number> = { gentle: 0, balanced: 0, strong: 0 };
-    for (const level of SMART_SPEED_LEVELS) {
-      const f = new SmartSpeedFeed(level);
-      for (let cycle = 0; cycle < 15; cycle++) {
-        f.run(-14, 1500);
-        for (const d of f.run(-40, 1500)) if (d.isTrimming) noisyCounts[level] += 1;
-      }
-    }
-    assert.ok(noisyCounts.gentle > 0, 'gentle trims -40 noisy pauses');
-    assert.ok(noisyCounts.balanced >= noisyCounts.gentle, `balanced (${noisyCounts.balanced}) >= gentle (${noisyCounts.gentle})`);
-    assert.ok(noisyCounts.strong >= noisyCounts.balanced, `strong (${noisyCounts.strong}) >= balanced (${noisyCounts.balanced})`);
-
-    // Regression (Astra R2 #3 & R3 #2): -13 speech / -34 background (real 21 dB SNR < 22 dB)
-    // must stay protected across both equal-duty and longer speech intervals (3s speech / 1.5s bg).
-    for (const speechMs of [1500, 3000]) {
-      for (const level of SMART_SPEED_LEVELS) {
-        const bed21 = new SmartSpeedFeed(level);
-        let trimmed21 = false;
-        for (let cycle = 0; cycle < 20; cycle++) {
-          bed21.run(-13, speechMs);
-          for (const d of bed21.run(-34, 1500)) trimmed21 ||= d.isTrimming;
-        }
-        assert.equal(trimmed21, false, `${level} (${speechMs}ms speech): -13/-34 (21 dB SNR) must stay protected`);
-      }
-    }
-
-    // Regression (Astra R3 #3): noisy-room lift expires after sustained unqualified low-DR audio.
-    const decaying = new SmartSpeedFeed('gentle');
-    for (let cycle = 0; cycle < 15; cycle++) {
-      decaying.run(-14, 1500);
-      decaying.run(-38, 1500);
-    }
-    assert.ok(decaying.threshold() > SMART_SPEED_PROFILES.gentle.enterDb);
-    let lateTrims = 0;
-    for (let cycle = 0; cycle < 20; cycle++) {
-      decaying.run(-36, 1500);
-      const frames = decaying.run(-40, 1500);
-      if (cycle >= 3) {
-        for (const d of frames) if (d.isTrimming) lateTrims += 1;
-      }
-    }
-    assert.equal(lateTrims, 0, 'sustained -36/-40 low-DR audio must expire noisy-room lift');
-    assert.ok(decaying.threshold() <= SMART_SPEED_PROFILES.gentle.enterDb);
-
-    // Digital silence teaches no level, but it ages the evidence too: quiet speech after it stays.
-    const silenced = new SmartSpeedFeed('gentle');
-    for (let cycle = 0; cycle < 15; cycle++) {
-      silenced.run(-14, 1500);
-      silenced.run(-38, 1500);
-    }
-    assert.ok(silenced.threshold() > SMART_SPEED_PROFILES.gentle.enterDb);
-    silenced.run(-90, 8000);
-    assert.ok(silenced.threshold() <= SMART_SPEED_PROFILES.gentle.enterDb);
-    silenced.run(-36, 1500);
-    const quietTrims = silenced.run(-40, 1500).filter((d) => d.isTrimming).length;
-    assert.equal(quietTrims, 0, 'quiet speech after a long digital silence must not trim');
-  });
-
-  it('never takes a quiet guest for the room tone of a noisy recording', () => {
-    // Neon R5 #1: gated pauses are digital silence, so the guest was the only level that taught
-    // the floor, and more than half of the guest's speech played boosted.
-    const trims = (level: SmartSpeedLevel, turn: [number, number][], guestDb: number) => {
-      const feed = new SmartSpeedFeed(level);
-      let count = 0;
-      for (let cycle = 0; cycle < 40; cycle++) {
-        for (const [db, ms] of turn) {
-          const boosted = feed.run(db, ms).filter((d) => d.isTrimming).length;
-          if (db === guestDb) count += boosted;
-        }
-      }
-      return count;
+  it('never trims above the preset ceiling: quiet guests, music beds and loud room tone stay', () => {
+    // The level alone cannot tell a quiet guest from room tone, so there is no lift for noisy
+    // recordings (ADR-063). Each pattern broke one version of such a lift.
+    const patterns: Record<string, { turn: [number, number][]; keep: number[] }> = {
+      'guest after a gated pause': { turn: [[-12, 3000], [-90, 500], [-37, 4000]], keep: [-37] },
+      'guest at -40 after a gated pause': { turn: [[-12, 3000], [-90, 500], [-40, 4000]], keep: [-40] },
+      'guest between short gated gaps': {
+        turn: [[-12, 3000], [-90, 100], [-38, 800], [-90, 100], [-36, 800], [-90, 100], [-38, 800]],
+        keep: [-38, -36],
+      },
+      'guest after one short gated gap': {
+        turn: [[-12, 3000], [-90, 100], [-37, 500], [-39, 1000], [-37, 500]], keep: [-37, -39],
+      },
+      'guest right after the host': {
+        turn: [[-12, 3000], [-42, 800], [-12, 3000], [-37, 2000], [-39, 1000], [-37, 2000], [-42, 800]],
+        keep: [-37, -39],
+      },
+      'guest after a long silence': { turn: [[-14, 1500], [-90, 8000], [-36, 1500], [-40, 1500]], keep: [-36, -40] },
+      'music bed': { turn: [[-14, 1500], [-34, 1500]], keep: [-34] },
+      'low contrast': { turn: [[-36, 1500], [-40, 1500]], keep: [-36, -40] },
     };
-    for (const level of ['gentle', 'balanced', 'strong'] as const) {
-      for (const guestDb of [-34, -36, -37, -38, -40]) {
-        const gated: [number, number][] = [[-12, 3000], [-90, 500], [guestDb, 4000]];
-        assert.equal(trims(level, gated, guestDb), 0, `${level}: gated guest at ${guestDb}`);
+    for (const level of SMART_SPEED_LEVELS) {
+      for (const [name, { turn, keep }] of Object.entries(patterns)) {
+        const feed = new SmartSpeedFeed(level);
+        let trimmed = 0;
+        for (let cycle = 0; cycle < 40; cycle++) {
+          for (const [db, ms] of turn) {
+            const boosted = feed.run(db, ms).filter((d) => d.isTrimming).length;
+            if (keep.includes(db)) trimmed += boosted;
+          }
+        }
+        assert.equal(trimmed, 0, `${level}: ${name}`);
+        assert.ok(feed.threshold() <= SMART_SPEED_PROFILES[level].enterDb, `${level}: ${name}`);
       }
-      const handoff: [number, number][] = [[-12, 3000], [-42, 800], [-12, 3000], [-38, 5000], [-42, 800]];
-      assert.equal(trims(level, handoff, -38), 0, `${level}: guest right after the host`);
-      const shortGaps: [number, number][] = [[-12, 3000], [-90, 100], [-38, 800], [-90, 100], [-36, 800], [-90, 100], [-38, 800]];
-      assert.equal(trims(level, shortGaps, -38) + trims(level, shortGaps, -36), 0, `${level}: guest between short gated gaps`);
-      const bursts: [number, number][] = [[-14, 3000], [-41, 100], [-38, 1500]];
-      assert.ok(trims(level, bursts, -38) > 0, `${level}: a noisy room with short dips still trims`);
-      const noisy: [number, number][] = [[-14, 3000], [-38, 1500]];
-      assert.ok(trims(level, noisy, -38) > 0, `${level}: a real noisy room still trims`);
-    }
-  });
-
-  it('one zero level after a meter outage does not mark a recording as gated', () => {
-    for (const rate of [1, 1.5]) {
-      const feed = new SmartSpeedFeed('gentle');
-      feed.trimmer.setBaseRate(rate);
-      const cycle = () => { feed.run(-14, 3000); return feed.run(-38, 1500).some((d) => d.isTrimming); };
-      for (let i = 0; i < 40; i++) cycle();
-      assert.ok(cycle(), 'the noisy room trims');
-      feed.nowMs += 1000;
-      feed.frame(-90);
-      cycle();
-      assert.ok(cycle(), `${rate}x: it still trims after one zero level`);
     }
   });
 
