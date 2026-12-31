@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
+import ts from 'typescript';
 import {
   comparePodcastsByPriority,
   DEFAULT_PRIORITY_LEVEL,
@@ -376,24 +377,140 @@ describe('Settings → Unplayed Order', () => {
 });
 
 describe('Podcast Settings → Priority placement', () => {
-  it('places Priority at the top of the per-podcast settings menu before Downloads and Playback', () => {
-    const settingsSrc = fs.readFileSync(
-      path.resolve(__dirname, '../../..', 'src/app/podcast/[id]/settings.tsx'),
-      'utf8'
+  it('places Priority as the first section for both podcasts and imported media with valid row separators', () => {
+    const filePath = path.resolve(__dirname, '../../..', 'src/app/podcast/[id]/settings.tsx');
+    const settingsSrc = fs.readFileSync(filePath, 'utf8');
+    const sourceFile = ts.createSourceFile(
+      filePath,
+      settingsSrc,
+      ts.ScriptTarget.Latest,
+      true,
+      ts.ScriptKind.TSX
     );
-    const scrollStart = settingsSrc.indexOf('<ScrollView');
-    assert.ok(scrollStart !== -1, 'ScrollView must exist');
-    const prioritySectionIdx = settingsSrc.indexOf('<GroupedSection title="Priority"', scrollStart);
-    const priorityRowIdx = settingsSrc.indexOf("onPress={() => setPicker('priority')}", scrollStart);
-    const downloadsSectionIdx = settingsSrc.indexOf('title="Downloads & Retention"', scrollStart);
-    const playbackSectionIdx = settingsSrc.indexOf('title="Playback & Skipping"', scrollStart);
-    const notificationsSectionIdx = settingsSrc.indexOf('title="Notes & Notifications"', scrollStart);
 
-    assert.ok(prioritySectionIdx !== -1, 'Priority section must exist');
-    assert.ok(priorityRowIdx > prioritySectionIdx, 'Priority row must live inside Priority section');
-    assert.ok(downloadsSectionIdx > priorityRowIdx, 'Priority must appear before Downloads & Retention');
-    assert.ok(playbackSectionIdx > downloadsSectionIdx, 'Downloads & Retention must appear before Playback & Skipping');
-    assert.ok(notificationsSectionIdx > playbackSectionIdx, 'Notes & Notifications must remain after Playback & Skipping');
-    assert.equal(settingsSrc.indexOf('Notifications & Priority'), -1);
+    const tagNameOf = (node: ts.JsxElement | ts.JsxSelfClosingElement): string =>
+      (ts.isJsxElement(node) ? node.openingElement : node).tagName.getText(sourceFile);
+
+    const propOf = (
+      node: ts.JsxElement | ts.JsxSelfClosingElement,
+      name: string
+    ): ts.JsxAttribute | undefined => {
+      const attrs = (ts.isJsxElement(node) ? node.openingElement : node).attributes.properties;
+      for (const attr of attrs) {
+        if (ts.isJsxAttribute(attr) && attr.name.getText(sourceFile) === name) {
+          return attr;
+        }
+      }
+      return undefined;
+    };
+
+    const stringPropOf = (
+      node: ts.JsxElement | ts.JsxSelfClosingElement,
+      name: string
+    ): string | undefined => {
+      const init = propOf(node, name)?.initializer;
+      if (init && ts.isStringLiteral(init)) return init.text;
+      return undefined;
+    };
+
+    const findScrollView = (node: ts.Node): ts.JsxElement | undefined => {
+      if (ts.isJsxElement(node) && tagNameOf(node) === 'ScrollView') return node;
+      return ts.forEachChild(node, findScrollView);
+    };
+
+    const scrollView = findScrollView(sourceFile);
+    assert.ok(scrollView, 'ScrollView must exist in PodcastSettingsScreen');
+
+    for (const isImportedMedia of [false, true]) {
+      for (const archiveEnabled of [false, true]) {
+        const flags: Record<string, boolean> = {
+          '!podcast.isImportedMedia': !isImportedMedia,
+          archiveEnabled,
+          'ps.hasPassword': false,
+        };
+
+        const collectVisibleJsx = (
+          node: ts.Node
+        ): (ts.JsxElement | ts.JsxSelfClosingElement)[] => {
+          if (ts.isJsxExpression(node) && node.expression) {
+            return collectVisibleJsx(node.expression);
+          }
+          if (ts.isParenthesizedExpression(node)) {
+            return collectVisibleJsx(node.expression);
+          }
+          if (ts.isConditionalExpression(node)) {
+            const cond = node.condition.getText(sourceFile);
+            assert.equal(typeof flags[cond], 'boolean', `Unhandled JSX branch condition: ${cond}`);
+            return collectVisibleJsx(flags[cond] ? node.whenTrue : node.whenFalse);
+          }
+          if (ts.isJsxFragment(node)) {
+            return node.children.flatMap(collectVisibleJsx);
+          }
+          if (ts.isJsxElement(node) || ts.isJsxSelfClosingElement(node)) {
+            return [node];
+          }
+          return [];
+        };
+
+        const sections: ts.JsxElement[] = Array.from(scrollView.children)
+          .flatMap(collectVisibleJsx)
+          .filter((el): el is ts.JsxElement => ts.isJsxElement(el) && tagNameOf(el) === 'GroupedSection');
+
+        assert.ok(sections.length >= 3, 'Expected at least 3 sections');
+        assert.equal(
+          stringPropOf(sections[0], 'title'),
+          'Priority',
+          'Priority section must be first in ScrollView'
+        );
+
+        const priorityRows = Array.from(sections[0].children)
+          .flatMap(collectVisibleJsx)
+          .filter((el) => tagNameOf(el) === 'SettingsRow');
+        assert.deepEqual(
+          priorityRows.map((r) => stringPropOf(r, 'title')),
+          ['Priority']
+        );
+        assert.ok(
+          propOf(priorityRows[0], 'onPress')?.getText(sourceFile).includes("setPicker('priority')"),
+          'Priority row inside first section must open the priority picker'
+        );
+        assert.ok(Boolean(propOf(priorityRows[0], 'isLast')), 'Lone Priority row must set isLast');
+
+        const sectionTitles = sections.map((s) => stringPropOf(s, 'title') ?? '(untitled)');
+        assert.equal(
+          sectionTitles.includes('Notifications & Priority'),
+          false,
+          'Old Notifications & Priority title must be removed'
+        );
+        assert.equal(
+          sectionTitles.includes('Notes & Notifications'),
+          !isImportedMedia,
+          'Notes & Notifications section must render only for subscribed podcasts'
+        );
+
+        for (const section of sections) {
+          const rows = Array.from(section.children)
+            .flatMap(collectVisibleJsx)
+            .filter((el) => tagNameOf(el) === 'SettingsRow');
+          if (stringPropOf(section, 'title') === 'Notes & Notifications') {
+            assert.deepEqual(
+              rows.map((r) => stringPropOf(r, 'title')),
+              [
+                'Transcribe Episodes',
+                ...(archiveEnabled ? ['Include in Archive'] : []),
+                'New Episode Alerts',
+              ]
+            );
+          }
+          rows.forEach((row, index) => {
+            assert.equal(
+              Boolean(propOf(row, 'isLast')),
+              index === rows.length - 1,
+              `Section "${stringPropOf(section, 'title') ?? '(untitled)'}" row ${index} isLast mismatch`
+            );
+          });
+        }
+      }
+    }
   });
 });
