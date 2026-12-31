@@ -14,7 +14,14 @@ import type { NoteAdSegment } from './notesModel';
 import { safeJsonParse } from './noteRows';
 import { NotesDatabase } from './notesSchema';
 
-export const DAI_TRACK_ALIGN_VERSION = 2;
+/** 3: ads whose edge falls in a pause are known, and a short outro after the last ad is joined. */
+export const DAI_TRACK_ALIGN_VERSION = 3;
+
+/** Version 2 was only more careful, so its results stay in use until a run of this version ends. */
+const USABLE_TRACK_VERSIONS: readonly number[] = [2, DAI_TRACK_ALIGN_VERSION];
+const USABLE_TRACK_VERSIONS_SQL = USABLE_TRACK_VERSIONS.join(', ');
+
+export const isUsableTrackVersion = (version: number): boolean => USABLE_TRACK_VERSIONS.includes(version);
 
 export type DaiAlignmentStatus = 'aligned' | 'divergent' | 'failed';
 export type DaiTrackTier = 'A' | 'B';
@@ -58,6 +65,14 @@ export interface DaiTrackAlignmentRecord {
   showRuns: DaiShowRunSpan[];
   attempts: number;
   updatedAt: number;
+  failedRerun?: DaiFailedRerun;
+}
+
+/** Newer runs that failed over a settled result, which stays in use. */
+export interface DaiFailedRerun {
+  /** What they tried: the aligner's version, the track, the ad times and the library. */
+  edition: string;
+  attempts: number;
 }
 
 export type AnyDaiAlignmentRecord = DaiAlignmentRecord | DaiTrackAlignmentRecord;
@@ -126,9 +141,14 @@ const UPSERT_TRACK_SQL = `INSERT INTO dai_track_alignments (${TRACK_COLUMNS}) VA
     show_runs_json = excluded.show_runs_json, attempts = excluded.attempts, updated_at = excluded.updated_at
   WHERE NOT (
     excluded.status = 'failed' AND
-    dai_track_alignments.version = excluded.version AND
+    dai_track_alignments.version IN (${USABLE_TRACK_VERSIONS_SQL}) AND
     dai_track_alignments.status IN ('aligned', 'divergent')
   )`;
+
+/** Only on the row it belongs to: one deleted or replaced meanwhile must not come back. */
+const COUNT_FAILED_RERUN_SQL = `UPDATE dai_track_alignments SET reason = ?, attempts = ?, updated_at = ?
+  WHERE episode_key = ? AND content_hash = ? AND version = ? AND track_sha256 = ? AND timeline_digest = ?
+    AND ad_library_sha256 = ? AND status = ?`;
 
 const PRUNE_TRACK_SQL = `DELETE FROM dai_track_alignments WHERE rowid IN
   (SELECT rowid FROM dai_track_alignments ORDER BY updated_at DESC LIMIT -1 OFFSET ?)`;
@@ -187,6 +207,8 @@ function toRecord(row: StoredRow): DaiAlignmentRecord | null {
 
 function toTrackRecord(row: StoredTrackRow): DaiTrackAlignmentRecord | null {
   if (!STATUSES.has(row.status) || !TIERS.has(row.tier)) return null;
+  // A settled row has no reason of its own, so the column holds what a newer run failed on.
+  const failedRerun = row.status !== 'failed' && row.reason ? { edition: row.reason, attempts: row.attempts } : undefined;
   return {
     episodeKey: row.episode_key,
     contentHash: row.content_hash,
@@ -203,6 +225,7 @@ function toTrackRecord(row: StoredTrackRow): DaiTrackAlignmentRecord | null {
     showRuns: parseShowRuns(row.show_runs_json),
     attempts: row.attempts,
     updatedAt: row.updated_at,
+    ...(failedRerun ? { failedRerun } : {}),
   };
 }
 
@@ -260,6 +283,22 @@ export async function upsertDaiTrackAlignmentRow(db: NotesDatabase, r: DaiTrackA
   await db.runAsync(PRUNE_TRACK_SQL, [DAI_ALIGNMENT_ROWS_KEPT]);
 }
 
+/** Counts a newer run that failed beside the settled result `r`, when that is still the file's row. */
+export async function countFailedRerun(db: NotesDatabase, r: DaiTrackAlignmentRecord, failed: DaiFailedRerun, now: number): Promise<void> {
+  await db.runAsync(COUNT_FAILED_RERUN_SQL, [
+    failed.edition,
+    failed.attempts,
+    now,
+    r.episodeKey,
+    r.contentHash,
+    r.version,
+    r.trackSha256,
+    r.timelineDigest,
+    r.adLibrarySha256,
+    r.status,
+  ]);
+}
+
 export async function selectDaiTrackAlignmentRow(
   db: NotesDatabase,
   episodeKey: string,
@@ -311,8 +350,8 @@ export async function selectSettledDaiRows(db: NotesDatabase): Promise<DaiAlignm
  */
 export async function selectSettledDaiTrackRows(db: NotesDatabase): Promise<DaiTrackAlignmentRecord[]> {
   const rows = await db.getAllAsync<StoredTrackRow>(
-    `SELECT ${TRACK_COLUMNS} FROM dai_track_alignments WHERE status IN ('aligned', 'divergent') AND version = ?`,
-    [DAI_TRACK_ALIGN_VERSION]
+    `SELECT ${TRACK_COLUMNS} FROM dai_track_alignments WHERE status IN ('aligned', 'divergent') AND version IN (${USABLE_TRACK_VERSIONS_SQL})`,
+    []
   );
   return rows.map(toTrackRecord).filter((r): r is DaiTrackAlignmentRecord => r !== null);
 }
@@ -359,7 +398,7 @@ export interface AlignedAdTimes {
   divergentFiles: Record<string, true>;
   /** Verified continuous show runs from v2 full-track alignment (absent on v1 rows). */
   alignedShowRunsByFile?: Record<string, DaiShowRunSpan[]>;
-  /** Highest settled alignment version applied for each file key (1 or 2). */
+  /** Highest settled alignment version applied for each file key (1, or a full-track one). */
   alignedVersionByFile?: Record<string, number>;
 }
 
@@ -384,7 +423,7 @@ export function withV1InCharge(maps: AlignedAdTimes, record: DaiAlignmentRecord)
 }
 
 function isSupportedVersion(r: AnyDaiAlignmentRecord): boolean {
-  return isTrackAlignmentRecord(r) ? r.version === DAI_TRACK_ALIGN_VERSION : r.version === DAI_ALIGN_VERSION;
+  return isTrackAlignmentRecord(r) ? isUsableTrackVersion(r.version) : r.version === DAI_ALIGN_VERSION;
 }
 
 /**

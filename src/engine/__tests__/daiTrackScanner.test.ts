@@ -523,6 +523,7 @@ describe('A2 native anchor scanner: golden parity & invariants', () => {
       },
       contentHash: async () => 'a'.repeat(64),
       load: async () => null,
+      countFailedRerun: async () => {},
       save: async () => {},
       apply: () => {},
       loadTrack: async () => {

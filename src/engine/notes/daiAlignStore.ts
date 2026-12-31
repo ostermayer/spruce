@@ -216,6 +216,7 @@ export function createDaiAlignStore(get: () => DaiAlignState, set: (patch: Parti
     contentHash: contentHashOf,
     load: (episodeKey, contentHash) => NotesStorage.loadDaiTrackAlignment(episodeKey, contentHash),
     save: (record) => NotesStorage.saveDaiTrackAlignment(record),
+    countFailedRerun: (record, failed) => NotesStorage.countFailedDaiRerun(record, failed),
     apply,
     loadTrack: ({ episodeKey, descriptor, expectedTimelineDigest, mayFetchNetwork: mayNet, shouldStop }) =>
       loadOrFetchDaiTrack({

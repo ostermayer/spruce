@@ -6,6 +6,7 @@ import { lookupUpdate } from '../notes/adTimesMaps';
 import { upsertAdTimestampsRow } from '../notes/adTimestampRows';
 import { createDaiAlignService, DAI_MAX_ATTEMPTS, DaiAlignServiceDeps, DaiLocalFile } from '../notes/daiAlignService';
 import {
+  countFailedRerun,
   DAI_ALIGNMENT_ROWS_KEPT,
   DAI_TRACK_ALIGN_VERSION,
   DaiAlignmentRecord,
@@ -250,6 +251,34 @@ describe('Notes database: DAI alignments (schemas 10, 11 and 12)', () => {
       { v2Enabled: true, tierBEnabled: true }
     );
     assert.deepEqual(tierBOnMaps.alignedAdSegmentsByFile[k3], v2TierB.adSegments);
+  });
+
+  it('keeps version 2 full-track results in use until a new run replaces them, never by a failed one', async () => {
+    const db = nodeNotesDatabase(new DatabaseSync(':memory:'));
+    await migrateNotesDatabase(db);
+    const maps = { alignedAdSegmentsByFile: {}, alignedPossibleAdSegmentsByFile: {}, divergentFiles: {} };
+    const loaded = async () => withAlignedRecords(maps, await selectAllSettledDaiRows(db));
+    const other = 'd'.repeat(64);
+    await upsertDaiTrackAlignmentRow(db, trackRecord({ version: 2 }));
+    await upsertDaiTrackAlignmentRow(db, trackRecord({ version: 2, contentHash: other, status: 'divergent', adSegments: [], possibleAdSegments: [] }));
+    await upsertDaiTrackAlignmentRow(db, trackRecord({ status: 'failed', reason: 'budget', adSegments: [], possibleAdSegments: [] }));
+    const failedRerun = { edition: 'v3|track|times|', attempts: 2 };
+    const row = trackRecord({ version: 2 });
+    await countFailedRerun(db, { ...row, timelineDigest: '7'.repeat(64) }, failedRerun, row.updatedAt + 1);
+    await countFailedRerun(db, trackRecord({ version: 2, contentHash: 'e'.repeat(64) }), failedRerun, row.updatedAt + 1);
+    assert.deepEqual(await selectDaiTrackAlignmentRow(db, KEY, HASH), row, 'the count of another row is dropped');
+    assert.equal(await selectDaiTrackAlignmentRow(db, KEY, 'e'.repeat(64)), null, 'and makes no row');
+    await countFailedRerun(db, row, failedRerun, row.updatedAt + 1);
+    const kept = await selectDaiTrackAlignmentRow(db, KEY, HASH);
+    assert.deepEqual(kept, { ...row, attempts: 2, updatedAt: row.updatedAt + 1, failedRerun });
+    const before = await loaded();
+    assert.equal(before.alignedAdSegmentsByFile[alignedFileKey(KEY, HASH)][0].startSec, 12.3);
+    assert.equal(before.divergentFiles[alignedFileKey(KEY, other)], true);
+    await upsertDaiTrackAlignmentRow(db, trackRecord({ adSegments: [{ startSec: 20, endSec: 60, source: 'ai' }] }));
+    assert.equal((await loaded()).alignedAdSegmentsByFile[alignedFileKey(KEY, HASH)][0].startSec, 20);
+    assert.equal((await selectDaiTrackAlignmentRow(db, KEY, HASH))?.failedRerun, undefined);
+    await upsertDaiTrackAlignmentRow(db, trackRecord({ version: 1 }));
+    assert.deepEqual((await loaded()).alignedAdSegmentsByFile, {}, 'a version before 2 is not used');
   });
 
   it('Round 2 Astra F7 & F8: selectAllSettledDaiRows propagates v2 query errors and UPSERT_TRACK_SQL never overwrites settled v2 rows with failed', async () => {

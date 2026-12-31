@@ -11,6 +11,8 @@ export interface Splice {
   earliestSec: number;
   latestSec: number;
   reliable: boolean;
+  /** Both cuts hold the same audio past the server's cue, so the cue alone says where the show ends. The probe that proves it. */
+  shared?: Hit;
 }
 
 export interface ShowRun {
@@ -23,7 +25,8 @@ export interface ShowRun {
   anchorShiftDriftSec?: number;
 }
 
-const CONTEXT = 14;
+export const CUE_CONTEXT_WORDS = 14;
+const CONTEXT = CUE_CONTEXT_WORDS;
 const ACTIVE_CONTEXT = 10;
 const AGREE = 0.28;
 const DISAGREE = 0.4;
@@ -45,11 +48,22 @@ const PAST_CUE = 1;
 const EARLY_CUE_MAX_SEC = 2;
 /** Read far enough past a known boundary to prove disagreement even after 1.5 s early cue or splice silence. */
 const SCAN_PAST_CUE = EARLY_CUE_MAX_SEC + (CONTEXT + MAX_EDGE_SILENCE) * H;
+/** Audio both cuts share is judged from just before the cue to the scan's end, pauses included. */
+const SHARED_WORDS = CONTEXT + Math.ceil(SCAN_PAST_CUE / H);
+/** About 1.8 s of distinct speech-level words: a pause or a tone alone never proves shared audio. */
+export const SHARED_MIN_DISTINCT = 2 * CONTEXT;
+const SHARED_WINDOW_MAX = (AGREE + DISAGREE) / 2;
+/** How far before a splice the speech must be when the show itself ends in a pause or a fade. */
+const FADE_REACH = N / 2;
+/** Words under speech level match by chance more easily than speech, so they must match better. */
+const FADE_AGREE = 0.2;
 const MAX_SCAN = Math.ceil(60 / H) + N;
 const MID = N / 2;
 const RADIUS = 2 * H;
 
-interface Sample { error: number; active: boolean; silent: boolean }
+interface Sample { word: number; error: number; active: boolean; silent: boolean }
+interface Support { ok: boolean; silenceWords: number }
+const UNSUPPORTED: Support = { ok: false, silenceWords: 0 };
 interface Side {
   hit: Hit;
   dir: 1 | -1;
@@ -81,6 +95,7 @@ function widened(bits: Uint8Array): Uint8Array {
 
 function samples(reader: TrackReader, { hit, dir, boundary }: Side) {
   const { ref, phases, quiet, ready } = reader;
+  const words: number[] = [];
   const rawErrors: number[] = [];
   const rawActive: boolean[] = [];
   const refQuietRaw: number[] = [];
@@ -93,6 +108,7 @@ function samples(reader: TrackReader, { hit, dir, boundary }: Side) {
     if (dir * (r * H - boundary) > SCAN_PAST_CUE) break;
     const rq = ref.quiet[r] ? 1 : 0;
     const lq = quiet[hit.p][k] ? 1 : 0;
+    words.push(ref.words[r]);
     rawErrors.push(wordErrors(ref.words[r], phases[hit.p][k]) / BITS);
     rawActive.push(Boolean(ref.active[r] && !rq && !lq));
     refQuietRaw.push(rq);
@@ -102,6 +118,7 @@ function samples(reader: TrackReader, { hit, dir, boundary }: Side) {
   const refWide = widened(Uint8Array.from(refQuietRaw));
   const locWide = widened(Uint8Array.from(locQuietRaw));
   const out: Sample[] = rawErrors.map((error, idx) => ({
+    word: words[idx],
     error,
     active: rawActive[idx],
     // Neutral only where BOTH cuts are quiet (widened by QUIET_REACH_WORDS, Carbon F1).
@@ -140,26 +157,65 @@ function peakOf(data: Sample[], hit: Hit) {
   return { peak, radius };
 }
 
-function supported(data: Sample[], peak: number, reached: boolean): { ok: boolean; silenceWords: number } {
+const meanError = (list: readonly Sample[]) => list.reduce((sum, s) => sum + s.error, 0) / list.length;
+const compared = (list: readonly Sample[]) => list.filter(s => !s.silent);
+const speech = (list: readonly Sample[]) => list.filter(s => s.active && !s.silent);
+const distinctWords = (list: readonly Sample[]) => new Set(list.map(s => s.word)).size;
+
+/**
+ * Audio that both cuts share past the cue has no change point, so the scan ends at an arbitrary
+ * place, often inside an ad's own pause. The whole stretch around the cue is the evidence: enough
+ * distinct speech-level words, and no second of it that disagrees.
+ */
+function sharedSupport(data: Sample[], peak: number): Support {
+  const stretch = data.slice(Math.max(0, peak - SHARED_WORDS), peak);
+  const spoken = speech(stretch);
+  if (distinctWords(spoken) < SHARED_MIN_DISTINCT || meanError(spoken) > AGREE) return UNSUPPORTED;
+  for (let i = 0; i + CONTEXT <= stretch.length; i += 1) {
+    const window = compared(stretch.slice(i, i + CONTEXT));
+    if (window.length >= ACTIVE_CONTEXT && meanError(window) > SHARED_WINDOW_MAX) return UNSUPPORTED;
+  }
+  return { ok: true, silenceWords: 0 };
+}
+
+/** Speech that agrees right up to the splice. */
+function endsInSpeech(before: Sample[]): boolean {
+  if (speech(before).length < ACTIVE_CONTEXT) return false;
+  return meanError(compared(before)) <= AGREE;
+}
+
+/**
+ * A show that ends in a pause or a fade before the splice: its quiet words must match closely and
+ * vary, speech must agree just before them, and what follows must be speech-level and different.
+ * A codec can spoil a pause, so a change between two quiet stretches proves nothing.
+ */
+function endsInFade(data: Sample[], beforeEnd: number, afterStart: number): boolean {
+  const fade = compared(data.slice(Math.max(0, beforeEnd - CONTEXT - MAX_EDGE_SILENCE), beforeEnd)).slice(-CONTEXT);
+  if (fade.length < CONTEXT || meanError(fade) > FADE_AGREE || distinctWords(fade) < ACTIVE_CONTEXT) return false;
+  const spokenBefore = speech(data.slice(Math.max(0, beforeEnd - FADE_REACH), beforeEnd));
+  if (spokenBefore.length < ACTIVE_CONTEXT || meanError(spokenBefore) > AGREE) return false;
+  const spokenAfter = speech(data.slice(afterStart, afterStart + 2 * CONTEXT));
+  return spokenAfter.length >= ACTIVE_CONTEXT && meanError(spokenAfter) >= DISAGREE;
+}
+
+/** Shared audio can also reach the scan's end in a short silence, which adds nothing to the peak. */
+function silentTail(data: Sample[], peak: number): number {
+  const tail = data.slice(peak);
+  return tail.length <= MAX_EDGE_SILENCE && tail.every(s => s.silent) ? tail.length : 0;
+}
+
+/** A real change point: agreement right before it, disagreement right after it. */
+function changeSupport(data: Sample[], peak: number): Support {
   let beforeEnd = peak;
   while (beforeEnd > 0 && peak - beforeEnd < MAX_EDGE_SILENCE && data[beforeEnd - 1].silent) beforeEnd -= 1;
-  const before = data.slice(Math.max(0, beforeEnd - CONTEXT), beforeEnd);
-  if (before.filter(s => s.active).length < ACTIVE_CONTEXT) return { ok: false, silenceWords: 0 };
-  const beforeNonSilent = before.filter(s => !s.silent);
-  if (beforeNonSilent.length < ACTIVE_CONTEXT) return { ok: false, silenceWords: 0 };
-  const beforeMean = beforeNonSilent.reduce((sum, s) => sum + s.error, 0) / beforeNonSilent.length;
-  if (beforeMean > AGREE) return { ok: false, silenceWords: 0 };
-  if (reached) return { ok: true, silenceWords: peak - beforeEnd };
-
   let afterStart = peak;
   while (afterStart < data.length && afterStart - peak < MAX_EDGE_SILENCE && data[afterStart].silent) afterStart += 1;
   const after = data.slice(afterStart, afterStart + CONTEXT);
-  if (after.length < CONTEXT) return { ok: false, silenceWords: 0 };
-  const afterNonSilent = after.filter(s => !s.silent);
-  if (afterNonSilent.length < ACTIVE_CONTEXT) return { ok: false, silenceWords: 0 };
-  const afterMean = afterNonSilent.reduce((sum, s) => sum + s.error, 0) / afterNonSilent.length;
-  const ok = afterMean >= DISAGREE;
-  return { ok, silenceWords: Math.max(afterStart - peak, peak - beforeEnd) };
+  const heardAfter = compared(after);
+  if (after.length < CONTEXT || heardAfter.length < ACTIVE_CONTEXT || meanError(heardAfter) < DISAGREE) return UNSUPPORTED;
+  const before = data.slice(Math.max(0, beforeEnd - CONTEXT), beforeEnd);
+  if (!endsInSpeech(before) && !endsInFade(data, beforeEnd, afterStart)) return UNSUPPORTED;
+  return { ok: true, silenceWords: Math.max(afterStart - peak, peak - beforeEnd) };
 }
 
 /** Tight `[from, until)` on the listener grid covering the anchor and its splice plus support context. */
@@ -187,7 +243,7 @@ async function splice(reader: TrackReader, side: Side): Promise<Splice> {
   const raw = (hit.r + MID + dir * peak + (dir > 0 ? 1 : 2)) * H;
   const remaining = dir * (boundary - raw);
   // Truly identical audio running all the way past the scan end: clamp to boundary + PAST_CUE safety.
-  const reached = peak >= data.length - 1 && (outer ? remaining <= REACH : remaining <= -PAST_CUE + REACH);
+  const reached = peak + silentTail(data, peak) >= data.length - 1 && (outer ? remaining <= REACH : remaining <= -PAST_CUE + REACH);
   // For a known server ad boundary (!outer), a real change point up to EARLY_CUE_MAX_SEC past the
   // whole-second cue still recognizes that slot while placing listenerSec at the true splice (X2).
   const atBoundary =
@@ -198,7 +254,7 @@ async function splice(reader: TrackReader, side: Side): Promise<Splice> {
   const referenceSec = atBoundary ? boundary : Math.max(0, Math.min(reader.ref.durationSec, raw));
   const correction = reader.clockOffset(hit.k + MID + dir * (peak - 1));
   const listenerSec = Math.max(0, Math.min(reader.fileSec, (reached ? boundary : raw) + shift(hit) + correction));
-  const sup = supported(data, peak, reached);
+  const sup = reached ? sharedSupport(data, peak) : changeSupport(data, peak);
   const effectiveRadius = Math.max(radius, sup.silenceWords);
   const uncertainty = RADIUS + effectiveRadius * H + (reached && !outer ? PAST_CUE : 0);
   return {
@@ -206,6 +262,21 @@ async function splice(reader: TrackReader, side: Side): Promise<Splice> {
     earliestSec: Math.max(0, listenerSec - uncertainty),
     latestSec: Math.min(reader.fileSec, listenerSec + uncertainty),
     reliable: effectiveRadius < MAX_PLATEAU && sup.ok,
+    ...(reached && !outer ? { shared: hit } : {}),
+  };
+}
+
+/** A cue placed by audio both cuts share, on the clock of the probe that proves it. */
+export function sharedSplice(reader: TrackReader, hit: Hit, referenceSec: number): Splice {
+  const at = Math.round(referenceSec / H) + hit.k - hit.r;
+  const listenerSec = Math.min(reader.fileSec, referenceSec + shift(hit) + reader.clockOffset(at));
+  const uncertainty = RADIUS + H + PAST_CUE;
+  return {
+    listenerSec, referenceSec,
+    earliestSec: Math.max(0, listenerSec - uncertainty),
+    latestSec: Math.min(reader.fileSec, listenerSec + uncertainty),
+    reliable: true,
+    shared: hit,
   };
 }
 
