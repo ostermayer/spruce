@@ -1173,6 +1173,43 @@ describe('DAI full-track: daiTrackService worker', () => {
     assert.deepEqual(h.fallbacks, [EP_KEY], 'must trigger v1 fallback instead of leaving zero alignment');
   });
 
+  it('makes a version 2 result again, and keeps it in use when the new run fails', async () => {
+    const old: DaiTrackAlignmentRecord = {
+      episodeKey: EP_KEY,
+      contentHash: HASH,
+      trackSha256: encodedServer.descriptor.sha256,
+      timelineDigest: encodedServer.descriptor.timelineDigest,
+      adLibrarySha256: '',
+      version: 2,
+      tier: 'A',
+      status: 'aligned',
+      coverage: 0.99,
+      adSegments: [],
+      possibleAdSegments: [{ startSec: 193, endSec: 236, confidence: 0.6, source: 'ai' }],
+      showRuns: [],
+      attempts: 2,
+      updatedAt: 1,
+    };
+    for (const fails of [false, true]) {
+      const stored = new Map([[`${EP_KEY}|${HASH}`, old]]);
+      const h = makeTrackHarness(listenerCut, stored);
+      if (fails) h.deps.maxDecodedSec = 20;
+      const service = createDaiTrackService(h.deps);
+      service.noteFile(FILE);
+      service.noteEdition(makeEdition());
+      await service.idle();
+      const kept = stored.get(`${EP_KEY}|${HASH}`)!;
+      if (fails) {
+        assert.equal(kept, old);
+        assert.deepEqual(h.applied, [old]);
+      } else {
+        assert.equal(kept.version, DAI_TRACK_ALIGN_VERSION);
+        assert.equal(kept.attempts, 1);
+        assert.deepEqual(h.applied, [kept]);
+      }
+    }
+  });
+
   it('Final check Carbon F3: ABA edition switch (E1 queued -> E2 runs -> reverts to E1 mid-run) re-queues and applies E1', async () => {
     const epA = computeEpisodeKey({ feedUrl: 'https://feeds.example.com/show.xml', guid: 'ep-blocker-a' });
     const fileA: DaiLocalFile = { episodeKey: epA, episodeId: 'ep-a', fileUri: 'file:///downloads/ep-a.mp3', contentHash: HASH_2 };

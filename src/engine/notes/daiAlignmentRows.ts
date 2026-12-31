@@ -14,7 +14,14 @@ import type { NoteAdSegment } from './notesModel';
 import { safeJsonParse } from './noteRows';
 import { NotesDatabase } from './notesSchema';
 
-export const DAI_TRACK_ALIGN_VERSION = 2;
+/** 3: ads whose edge falls in a pause are known, and a short outro after the last ad is joined. */
+export const DAI_TRACK_ALIGN_VERSION = 3;
+
+/** Version 2 was only more careful, so its results stay in use until a run of this version ends. */
+const USABLE_TRACK_VERSIONS: readonly number[] = [2, DAI_TRACK_ALIGN_VERSION];
+const USABLE_TRACK_VERSIONS_SQL = USABLE_TRACK_VERSIONS.join(', ');
+
+export const isUsableTrackVersion = (version: number): boolean => USABLE_TRACK_VERSIONS.includes(version);
 
 export type DaiAlignmentStatus = 'aligned' | 'divergent' | 'failed';
 export type DaiTrackTier = 'A' | 'B';
@@ -126,7 +133,7 @@ const UPSERT_TRACK_SQL = `INSERT INTO dai_track_alignments (${TRACK_COLUMNS}) VA
     show_runs_json = excluded.show_runs_json, attempts = excluded.attempts, updated_at = excluded.updated_at
   WHERE NOT (
     excluded.status = 'failed' AND
-    dai_track_alignments.version = excluded.version AND
+    dai_track_alignments.version IN (${USABLE_TRACK_VERSIONS_SQL}) AND
     dai_track_alignments.status IN ('aligned', 'divergent')
   )`;
 
@@ -311,8 +318,8 @@ export async function selectSettledDaiRows(db: NotesDatabase): Promise<DaiAlignm
  */
 export async function selectSettledDaiTrackRows(db: NotesDatabase): Promise<DaiTrackAlignmentRecord[]> {
   const rows = await db.getAllAsync<StoredTrackRow>(
-    `SELECT ${TRACK_COLUMNS} FROM dai_track_alignments WHERE status IN ('aligned', 'divergent') AND version = ?`,
-    [DAI_TRACK_ALIGN_VERSION]
+    `SELECT ${TRACK_COLUMNS} FROM dai_track_alignments WHERE status IN ('aligned', 'divergent') AND version IN (${USABLE_TRACK_VERSIONS_SQL})`,
+    []
   );
   return rows.map(toTrackRecord).filter((r): r is DaiTrackAlignmentRecord => r !== null);
 }
@@ -359,7 +366,7 @@ export interface AlignedAdTimes {
   divergentFiles: Record<string, true>;
   /** Verified continuous show runs from v2 full-track alignment (absent on v1 rows). */
   alignedShowRunsByFile?: Record<string, DaiShowRunSpan[]>;
-  /** Highest settled alignment version applied for each file key (1 or 2). */
+  /** Highest settled alignment version applied for each file key (1, or a full-track one). */
   alignedVersionByFile?: Record<string, number>;
 }
 
@@ -384,7 +391,7 @@ export function withV1InCharge(maps: AlignedAdTimes, record: DaiAlignmentRecord)
 }
 
 function isSupportedVersion(r: AnyDaiAlignmentRecord): boolean {
-  return isTrackAlignmentRecord(r) ? r.version === DAI_TRACK_ALIGN_VERSION : r.version === DAI_ALIGN_VERSION;
+  return isTrackAlignmentRecord(r) ? isUsableTrackVersion(r.version) : r.version === DAI_ALIGN_VERSION;
 }
 
 /**

@@ -30,6 +30,7 @@ import {
   DaiShowRunSpan,
   DaiTrackAlignmentRecord,
   DaiTrackTier,
+  isUsableTrackVersion,
 } from './daiAlignmentRows';
 import { DaiTrackFetchOutcome } from './daiTrackClient';
 import { NoteAdSegment } from './notesModel';
@@ -247,6 +248,7 @@ function recordOf(params: {
   const { file, edition, adLibrarySha256, tier, result, previous, now } = params;
   const sameInputs =
     previous !== null &&
+    previous.version === DAI_TRACK_ALIGN_VERSION &&
     previous.trackSha256 === edition.daiTrack.sha256 &&
     previous.timelineDigest === edition.daiTrack.timelineDigest &&
     previous.adLibrarySha256 === adLibrarySha256;
@@ -602,7 +604,7 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
     // disabled Tier B, fall back to v1 instead of leaving no active alignment (Round 2, Astra F18).
     const settledPrevious =
       stored !== null &&
-      stored.version === DAI_TRACK_ALIGN_VERSION &&
+      isUsableTrackVersion(stored.version) &&
       (stored.status === 'aligned' || stored.status === 'divergent')
         ? stored
         : null;

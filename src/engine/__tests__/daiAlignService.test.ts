@@ -252,6 +252,24 @@ describe('Notes database: DAI alignments (schemas 10, 11 and 12)', () => {
     assert.deepEqual(tierBOnMaps.alignedAdSegmentsByFile[k3], v2TierB.adSegments);
   });
 
+  it('keeps version 2 full-track results in use until a new run replaces them, never by a failed one', async () => {
+    const db = nodeNotesDatabase(new DatabaseSync(':memory:'));
+    await migrateNotesDatabase(db);
+    const maps = { alignedAdSegmentsByFile: {}, alignedPossibleAdSegmentsByFile: {}, divergentFiles: {} };
+    const loaded = async () => withAlignedRecords(maps, await selectAllSettledDaiRows(db));
+    const other = 'd'.repeat(64);
+    await upsertDaiTrackAlignmentRow(db, trackRecord({ version: 2 }));
+    await upsertDaiTrackAlignmentRow(db, trackRecord({ version: 2, contentHash: other, status: 'divergent', adSegments: [], possibleAdSegments: [] }));
+    await upsertDaiTrackAlignmentRow(db, trackRecord({ status: 'failed', reason: 'budget', adSegments: [], possibleAdSegments: [] }));
+    const before = await loaded();
+    assert.equal(before.alignedAdSegmentsByFile[alignedFileKey(KEY, HASH)][0].startSec, 12.3);
+    assert.equal(before.divergentFiles[alignedFileKey(KEY, other)], true);
+    await upsertDaiTrackAlignmentRow(db, trackRecord({ adSegments: [{ startSec: 20, endSec: 60, source: 'ai' }] }));
+    assert.equal((await loaded()).alignedAdSegmentsByFile[alignedFileKey(KEY, HASH)][0].startSec, 20);
+    await upsertDaiTrackAlignmentRow(db, trackRecord({ version: 1 }));
+    assert.deepEqual((await loaded()).alignedAdSegmentsByFile, {}, 'a version before 2 is not used');
+  });
+
   it('Round 2 Astra F7 & F8: selectAllSettledDaiRows propagates v2 query errors and UPSERT_TRACK_SQL never overwrites settled v2 rows with failed', async () => {
     const raw = new DatabaseSync(':memory:');
     const db = nodeNotesDatabase(raw);
