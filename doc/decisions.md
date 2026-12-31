@@ -1057,3 +1057,22 @@ Date: 2026-12-26. (ADR-058 to ADR-060 are server decisions.)
 - A final with ads but without anchors or a full track replaces the episode's times, but a download aligned before keeps its aligned times: they are exact for that file, and the new ones may not be.
 - New times that come during playback are used from the next status tick. An ad already skipped to its end is not skipped again, and an ad the listener undid stays undone.
 - No new text in the app.
+
+## ADR-062: A pause near a cue does not make a known ad doubtful
+
+Date: 2026-12-30. Amends ADR-051 (Tier A edges, decode limit, result version).
+
+**Context.** On a real phone, Smart Skip on Auto offered the button for ads that were sure. An edge needed 10 speech-level words among the last 14 before the point where the scan stopped. When the listener has the server's own ad, the scan stops about 4.4 s inside it, which is an arbitrary place: a breath there made the edge doubtful. When the ad is another one, the show often fades or pauses just before it, and that failed the same test. A 3-hour episode also ran out of its 3,600 s decode limit, because each minute probe that fell in quiet speech had the two minutes around it decoded.
+
+**Decision.**
+- An edge is judged on what proves it: shared audio past the cue on the whole stretch around the cue, and a change after a pause on closely matching, varied quiet words, with agreeing speech before them and different speech-level audio after them. Silence, a drone, or quiet audio on both sides of a change proves nothing. No threshold for speech was lowered.
+- Audio that both cuts share past a cue, next to an ad that is not the server's, may be show that a wrong cue cut into. That part gets the button. It was skipped before when the scan happened to end in speech.
+- A short outro after the last ad, too short for its own probes, is joined to the show when everything from the ad's start to the end of both files is the same. It is added after the verdict, so it is no evidence that the episode is the right one.
+- A missed minute probe between two probes at one offset is confirmed at that offset. A minute whose audio differs is still decoded and inspected.
+- The decode limit is 75% of the episode, and at least 3,600 s. The wall limits and the slow-codec stop are unchanged.
+- `DAI_TRACK_ALIGN_VERSION` is 3. Results of version 2 stay in use, also over a failed new run, until a run of version 3 ends. Without them a file known to be another cut could take times that are not its own.
+
+**Consequences.**
+- An episode aligned before is aligned once more when it is next played or downloaded, if its track can be fetched. A failed run over a kept version 2 result is remembered for the session only, so it runs again in the next one.
+- An ad longer than the server's slot by more than 2 s stays a button, as before.
+- When the listener has the server's ad, the skip is as right as the server's cue.
