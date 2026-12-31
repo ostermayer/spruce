@@ -102,6 +102,27 @@ describe('an ad both cuts share', () => {
   });
 });
 
+describe('a shared ad beside a new one', () => {
+  const orders = (sharedSec: number): ((seed: number) => CutPart[])[] => [
+    seed => [a, ad(sharedSec, 75), ad(AD, seed), b],
+    seed => [a, ad(AD, seed), ad(sharedSec, 75), b],
+  ];
+  const actionsFor = async (parts: (seed: number) => CutPart[]) =>
+    (await gapsOf(trackFixture(cut(...parts(71)), cut(...parts(72))))).map(g => g.action);
+
+  it('is skipped with it from 30 s of shared audio, and is a button under that', async () => {
+    for (const parts of orders(31)) assert.deepEqual(await actionsFor(parts), ['auto']);
+    for (const parts of orders(29)) assert.deepEqual(await actionsFor(parts), ['button']);
+  });
+
+  it('is skipped alone when the new one is longer than the server\'s', async () => {
+    const [server, local] = [ad(AD, 71), ad(70, 72)].map(other => cut(a, ad(35, 75), other, b));
+    const gaps = await gapsOf(trackFixture(server, local));
+    assert.deepEqual(gaps.map(g => g.action), ['auto', 'button']);
+    assert.ok(gaps[0].endSec <= 215, JSON.stringify(gaps));
+  });
+});
+
 describe('a show that fades before another ad', () => {
   const swapped = (local = cut(a, ad(AD, 72), b)) => trackFixture(cut(a, ad(), b), local);
 
@@ -132,8 +153,8 @@ describe('a show that fades before another ad', () => {
 });
 
 describe('a wrong server cue', () => {
-  it('that starts early never skips the show before a different ad', async () => {
-    for (const early of [3, 5, 7, 12.5, 13, 20, 35]) {
+  it('that starts under 30 s early never skips the show before a different ad', async () => {
+    for (const early of [3, 5, 7, 12.5, 13, 20, 29]) {
       for (const paused of [true, false]) {
         for (const adSec of [AD, 70]) {
           const input = trackFixture(cut(a, ad(), b), cut(a, ad(adSec, 72), b));
@@ -147,16 +168,17 @@ describe('a wrong server cue', () => {
     }
   });
 
-  it('that starts early before a pod with one new spot offers the slot as a button', async () => {
+  it('that starts early before a pod with one new spot offers the part from the cue as a button', async () => {
     const [server, local] = [71, 72].map(seed => cut(a, ad(30, seed), ad(30, 75), b));
     const input = trackFixture(server, local);
     input.reference.ads = [{ startSec: 175, endSec: 240 }];
     const gaps = await gapsOf(soften(input, [178.6, 180]));
-    assert.deepEqual(gaps.map(g => g.action), ['button']);
+    assert.deepEqual(gaps.map(g => g.action), ['button', 'auto']);
+    assert.ok(gaps[1].startSec >= 210, JSON.stringify(gaps));
   });
 
-  it('that ends late never skips the show after a different ad', async () => {
-    for (const late of [3, 5, 7, 12.5, 13, 20, 35]) {
+  it('that ends under 30 s late never skips the show after a different ad', async () => {
+    for (const late of [3, 5, 7, 12.5, 13, 20, 29]) {
       for (const paused of [true, false]) {
         const input = trackFixture(cut(a, ad(), b), cut(a, ad(AD, 72), b));
         input.reference.ads = [{ startSec: SLOT.startSec, endSec: SLOT.endSec + late }];
@@ -165,6 +187,38 @@ describe('a wrong server cue', () => {
           assert.ok(gap.endSec <= SLOT.endSec, `${late} ${paused}: ${JSON.stringify(gap)}`);
         }
       }
+    }
+  });
+
+  /**
+   * NOT SAFE, and accepted (ADR-062): audio both cuts share is told from show by its length alone.
+   * These cases skip show. They are here so that nobody takes the rule for a proof.
+   */
+  it('KNOWN LEAK: 30 s or more wrong, or a little wrong in front of a shared ad, it does skip show', async () => {
+    const swapped = (startSec: number, endSec: number) => {
+      const input = trackFixture(cut(a, ad(), b), cut(a, ad(AD, 72), b));
+      input.reference.ads = [{ startSec, endSec }];
+      return input;
+    };
+    const podAfterShow = (early: number) => {
+      const [server, local] = [71, 72].map(seed => cut(a, ad(30, 75), ad(30, seed), b));
+      const input = trackFixture(server, local);
+      input.reference.ads = [{ startSec: 180 - early, endSec: 240 }];
+      return input;
+    };
+    const cases: [string, TrackInput, Range, number][] = [
+      ['31 s early', swapped(149, 220), [180, 220], 29.3],
+      ['35 s early', swapped(145, 220), [180, 220], 33.3],
+      ['31 s late', swapped(180, 251), [180, 220], 29.2],
+      ['35 s late', swapped(180, 255), [180, 220], 33.3],
+      ['5 s early, then a shared ad', podAfterShow(5), [180, 240], 3.3],
+      ['20 s early, then a shared ad', podAfterShow(20), [180, 240], 18.3],
+    ];
+    for (const [name, input, [adStart, adEnd], leakSec] of cases) {
+      const [gap, ...rest] = await autosOf(input);
+      assert.equal(rest.length, 0, name);
+      const show = Math.max(0, adStart - gap.startSec) + Math.max(0, gap.endSec - adEnd);
+      assert.ok(Math.abs(show - leakSec) < 0.2, `${name}: ${show} s of show`);
     }
   });
 

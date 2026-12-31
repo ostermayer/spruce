@@ -41,6 +41,12 @@ export interface TrackResult {
  * unmatched audio) to cover whole-second server cue rounding (±0.5 s × 2) and splice jitter (~1 s).
  */
 export const DAI_V2_SLOT_SLACK_SEC = 2.0;
+/**
+ * Audio both cuts share at a cue, beside a spot that differs, is taken for a shared ad from this
+ * length on: as show, the cue would be this wrong. Not a proof: a cue that wrong, or a smaller cue
+ * error in front of a real shared ad, still skips show (ADR-062).
+ */
+export const DAI_SHARED_AD_MIN_SEC = 30;
 
 const CLOCK_SEC = 1;
 const MIN_INTERIOR_SEC = 60;
@@ -346,9 +352,10 @@ function holdsWholeSlot(matches: readonly SlotAdMatch[], slot: ServerAdSpan): bo
  *   (slack applied AT MOST ONCE per slot). Everything else gets the Skip Ad button (or nothing if < 10 s).
  * - Adjacent authorized auto pieces merge ONLY when their underlying raw intervals touch (`<= 1 hop`)
  *   and the merged duration stays `<= DAI_MAX_AUTO_AD_SEC` (Astra F4, F13).
- * - Audio that both cuts share past a cue may be show the cue cut into. Unless the listener
- *   has the server's whole slot, nothing that continues it is skipped automatically: no match at its offset, and no
- *   unmatched audio beside it. A match at another offset was spliced in, so it is an ad (ADR-062).
+ * - Audio that both cuts share past a cue may be show the cue cut into. Unless the listener has
+ *   the server's whole slot, a match at its offset under `DAI_SHARED_AD_MIN_SEC` is not skipped
+ *   automatically, and neither is unmatched audio beside it. A match at another offset was spliced
+ *   in, so it is an ad (ADR-062).
  */
 async function authorizeKnownSlot(
   reader: TrackReader,
@@ -403,8 +410,10 @@ async function authorizeKnownSlot(
     /** It touches audio that both cuts share past a cue, so it may begin or end with show. */
     mayHoldShow: boolean;
   }
-  const continuesShared = (m: SlotAdMatch | undefined) =>
-    m !== undefined && sharedHits.some(hit => sameHalfWordOffset(m.offset, halfWordOffset(hit)));
+  const mayBeShow = (m: SlotAdMatch | undefined) =>
+    m !== undefined &&
+    m.locEndSec - m.locStartSec < DAI_SHARED_AD_MIN_SEC &&
+    sharedHits.some(hit => sameHalfWordOffset(m.offset, halfWordOffset(hit)));
   const unmatchedBySlot: (UnmatchedCandidate | null)[] = [];
   let totalUnmatchedLoc = 0;
   let totalUnmatchedRef = 0;
@@ -424,7 +433,7 @@ async function authorizeKnownSlot(
         uRefE: m.refStartSec,
         isLeadingOuter: i === 0 && outer,
         isTrailingOuter: false,
-        mayHoldShow: (i === 0 && doubtful.start !== undefined) || continuesShared(matches[i - 1]) || continuesShared(m),
+        mayHoldShow: (i === 0 && doubtful.start !== undefined) || mayBeShow(matches[i - 1]) || mayBeShow(m),
       });
     } else {
       unmatchedBySlot.push(null);
@@ -445,7 +454,7 @@ async function authorizeKnownSlot(
       uRefE: slot.endSec,
       isLeadingOuter: false,
       isTrailingOuter: outer,
-      mayHoldShow: doubtful.end !== undefined || continuesShared(matches[matches.length - 1]),
+      mayHoldShow: doubtful.end !== undefined || mayBeShow(matches[matches.length - 1]),
     };
   }
   const slotUnmatchedWithinBudget = totalUnmatchedLoc <= totalUnmatchedRef + DAI_V2_SLOT_SLACK_SEC;
@@ -496,7 +505,7 @@ async function authorizeKnownSlot(
       pieces.push({
         startSec: mStart,
         endSec: mEnd,
-        action: mEnd - mStart <= DAI_MAX_AUTO_AD_SEC && !continuesShared(m) ? 'auto' : 'button',
+        action: mEnd - mStart <= DAI_MAX_AUTO_AD_SEC && !mayBeShow(m) ? 'auto' : 'button',
         raw: { startSec: m.locStartSec, endSec: m.locEndSec },
       });
     }
