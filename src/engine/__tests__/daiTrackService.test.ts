@@ -1260,6 +1260,50 @@ describe('DAI full-track: daiTrackService worker', () => {
     }
   });
 
+  it('counts a failed re-run once per play and across sessions when its ad library cannot be had (review 2: Neon F2)', async () => {
+    const rowKey = `${EP_KEY}|${HASH}`;
+    const adLibrary = { v: 1 as const, bucketId: BUCKET_ID, sha256: AD_LIB_SHA, spots: 1, bytes: 2048 };
+    for (const status of ['unavailable', 'invalid', 'deferred'] as const) {
+      for (const reason of ['budget', 'timeout'] as const) {
+        const stored = new Map<string, DaiTrackAlignmentRecord>([[rowKey, {
+          episodeKey: EP_KEY,
+          contentHash: HASH,
+          trackSha256: encodedServer.descriptor.sha256,
+          timelineDigest: encodedServer.descriptor.timelineDigest,
+          adLibrarySha256: '',
+          version: 2,
+          tier: 'A',
+          status: 'aligned',
+          coverage: 0.99,
+          adSegments: [],
+          possibleAdSegments: [],
+          showRuns: [],
+          attempts: 1,
+          updatedAt: 1,
+        }]]);
+        const runs: number[] = [];
+        for (let i = 0; i < DAI_MAX_ATTEMPTS + 2; i += 1) {
+          const h = makeTrackHarness(listenerCut, stored);
+          h.deps.tierBEnabled = () => true;
+          h.deps.createTierBVerifier = async () => ({ status });
+          if (reason === 'budget') h.deps.maxDecodedSec = 20;
+          else h.deps.decode = async () => { throw Object.assign(new Error('slow'), { code: 'ERR_AUDIO_WINDOW_TIMEOUT' }); };
+          const release = h.deps.releaseDecoder;
+          let ran = 0;
+          h.deps.releaseDecoder = () => { ran += 1; release(); };
+          const service = createDaiTrackService(h.deps);
+          service.noteFile(FILE);
+          service.noteEdition(makeEdition({ adLibrary }));
+          await service.idle();
+          runs.push(ran);
+          assert.ok(h.applied.length > 0, 'the kept result is in use');
+        }
+        assert.deepEqual(runs, [1, 1, 1, 0, 0], `${status} ${reason}`);
+        assert.equal(stored.get(rowKey)?.failedRerun?.attempts, DAI_MAX_ATTEMPTS);
+      }
+    }
+  });
+
   it('a version 2 result is in use whenever its track cannot be read, and v1 runs only for other times', async () => {
     const old: DaiTrackAlignmentRecord = {
       episodeKey: EP_KEY,

@@ -337,7 +337,8 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
     const fullTargetKey = `${fileKey}|${targetIdentity}`;
 
     await executeRunJob(episodeKey, file, edition, fileKey, expectedAdLibSha, targetIdentity, tierAIdentity, fullTargetKey);
-    return { edition, fullKey: fullTargetKey };
+    // As it is now: a library found missing meanwhile was left out of the run, which is no reason for another.
+    return { edition, fullKey: `${fileKey}|${editionIdentity(edition, expectedAdLibShaFor(edition))}` };
   };
 
   const executeRunJob = async (
@@ -391,13 +392,24 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
       deps.onFallbackToV1?.(episodeKey);
     };
 
-    const rerunEdition = `v${DAI_TRACK_ALIGN_VERSION}|${targetIdentity}`;
-    const failedBefore = settledPrevious?.failedRerun?.edition === rerunEdition ? settledPrevious.failedRerun.attempts : 0;
-    if (failedBefore >= DAI_MAX_ATTEMPTS) {
-      failedSessionById.set(fullTargetKey, { attempts: failedBefore, permanent: true });
+    /** Failed runs over the kept row, with the library a run really used: none when it cannot be had. */
+    const failuresWith = (adLibSha: string) => {
+      const identity = editionIdentity(edition, adLibSha);
+      const key = `${fileKey}|${identity}`;
+      const rerunEdition = `v${DAI_TRACK_ALIGN_VERSION}|${identity}`;
+      const session = failedSessionById.get(key);
+      const stored = settledPrevious?.failedRerun?.edition === rerunEdition ? settledPrevious.failedRerun.attempts : 0;
+      const attempts = Math.max(stored, session?.attempts ?? 0);
+      return { key, rerunEdition, attempts, stop: Boolean(session?.permanent) || attempts >= DAI_MAX_ATTEMPTS };
+    };
+    const stoppedByFailures = (adLibSha: string): boolean => {
+      const { key, attempts, stop } = failuresWith(adLibSha);
+      if (settledPrevious === null || !stop) return false;
+      failedSessionById.set(key, { attempts, permanent: true });
       keepWhatIsThere();
-      return;
-    }
+      return true;
+    };
+    if (stoppedByFailures(expectedAdLibSha)) return;
 
     const storedSettlesTierA = Boolean(
       stored && stored.status !== 'failed' && isTrackSettled(stored, edition, '')
@@ -525,6 +537,7 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
     }
 
     if (!mayGoOn()) return;
+    if (stoppedByFailures(activeAdLibSha)) return;
 
     const maxDecodeRate = deps.maxDecodeMsPerAudioSec ?? 0;
     const minRateSampleSec = deps.minRateSampleSec ?? DEFAULT_MIN_RATE_SAMPLE_SEC;
@@ -630,9 +643,10 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
     // for a newer edition (GLM F1). The row keeps its verdict and counts the failures beside it, so
     // the re-runs stop in later sessions too; the session's count holds when that write fails.
     if (record.status === 'failed' && settledPrevious !== null) {
-      const attempts = Math.max(failedBefore, failedSessionById.get(fullTargetKey)?.attempts ?? 0) + 1;
+      const { key, rerunEdition, attempts: before } = failuresWith(activeAdLibSha);
+      const attempts = before + 1;
       const permanent = record.reason !== 'timeout' || attempts >= DAI_MAX_ATTEMPTS;
-      failedSessionById.set(fullTargetKey, { attempts, permanent });
+      failedSessionById.set(key, { attempts, permanent });
       await deps.save({ ...settledPrevious, failedRerun: { edition: rerunEdition, attempts } }).catch(() => {});
       if (isRunStillCurrent()) keepWhatIsThere();
       return;

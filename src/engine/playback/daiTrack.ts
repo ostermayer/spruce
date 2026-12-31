@@ -81,6 +81,8 @@ interface SlotAdMatch {
   offset: number;
 }
 
+const continuesHit = (m: SlotAdMatch, hit: Hit) => sameHalfWordOffset(m.offset, halfWordOffset(hit));
+
 /**
  * Finds ordered non-overlapping listener audio stretches inside `raw` that verbatim match the
  * server's own confirmed ad words in `slot` (Astra F2). Prevents an expanded known slot (e.g.
@@ -330,13 +332,22 @@ function sharedEndToEnd(reader: TrackReader, raw: Span, slot: ServerAdSpan, hit:
   const moved = shift(hit) + reader.clockOffset(hit.k);
   if (Math.abs(raw.startSec - slot.startSec - moved) > SHARED_CLOCK_SEC) return false;
   if (Math.abs(raw.endSec - slot.endSec - moved) > SHARED_CLOCK_SEC) return false;
+  // No margin is kept at the file's own start and end, so no new audio may stand there.
+  const slotEnd = slot.endSec === reader.ref.durationSec ? reader.ref.trackDurationSec ?? slot.endSec : slot.endSec;
+  if (raw.startSec === 0 && slot.startSec + moved > H) return false;
+  if (raw.endSec === reader.fileSec && raw.endSec - slotEnd - moved > H) return false;
   const last = Math.min(reader.ref.words.length, reader.ready.length - hit.k + hit.r);
   return sameThroughout(reader, hit, Math.ceil(slot.startSec / H), Math.min(last, Math.floor(slot.endSec / H)));
 }
 
-/** All but `DAI_V2_SLOT_SLACK_SEC` of the server's slot is in the listener's file, whatever was added to it. */
-function holdsWholeSlot(matches: readonly SlotAdMatch[], slot: ServerAdSpan): boolean {
-  const held = matches.reduce((sum, m) => sum + m.refEndSec - m.refStartSec, 0);
+/**
+ * All but `DAI_V2_SLOT_SLACK_SEC` of the server's slot continues the audio shared at this cue. A part at
+ * another offset does not count: something was put in between, perhaps where the show really ends.
+ */
+function holdsWholeSlot(matches: readonly SlotAdMatch[], slot: ServerAdSpan, cue: Hit): boolean {
+  const held = matches
+    .filter(m => continuesHit(m, cue))
+    .reduce((sum, m) => sum + m.refEndSec - m.refStartSec, 0);
   return size(slot) - held <= DAI_V2_SLOT_SLACK_SEC;
 }
 
@@ -353,7 +364,7 @@ function holdsWholeSlot(matches: readonly SlotAdMatch[], slot: ServerAdSpan): bo
  * - Adjacent authorized auto pieces merge ONLY when their underlying raw intervals touch (`<= 1 hop`)
  *   and the merged duration stays `<= DAI_MAX_AUTO_AD_SEC` (Astra F4, F13).
  * - Audio that both cuts share past a cue may be show the cue cut into. Unless the listener has
- *   the server's whole slot, a match at its offset under `DAI_SHARED_AD_MIN_SEC` is not skipped
+ *   the server's whole slot at that cue's offset, a match at its offset under `DAI_SHARED_AD_MIN_SEC` is not skipped
  *   automatically, and neither is unmatched audio beside it. A match at another offset was spliced
  *   in, so it is an ad (ADR-062).
  */
@@ -375,7 +386,8 @@ async function authorizeKnownSlot(
     return [{ ...base, startSec: start, endSec: end, kind: 'knownSlotAd', action: 'auto', ...(sponsor ? { sponsor } : {}) }];
   }
   const matches = await matchServerSlotAdWords(reader, raw, slot);
-  const doubtful: typeof sharedPastCue = holdsWholeSlot(matches, slot) ? {} : sharedPastCue;
+  const inDoubt = (hit: Hit | undefined) => (hit && !holdsWholeSlot(matches, slot, hit) ? hit : undefined);
+  const doubtful: typeof sharedPastCue = { start: inDoubt(sharedPastCue.start), end: inDoubt(sharedPastCue.end) };
   const sharedHits = [doubtful.start, doubtful.end].filter((hit): hit is Hit => hit !== undefined);
 
   if (matches.length === 0) {
@@ -413,7 +425,7 @@ async function authorizeKnownSlot(
   const mayBeShow = (m: SlotAdMatch | undefined) =>
     m !== undefined &&
     m.locEndSec - m.locStartSec < DAI_SHARED_AD_MIN_SEC &&
-    sharedHits.some(hit => sameHalfWordOffset(m.offset, halfWordOffset(hit)));
+    sharedHits.some(hit => continuesHit(m, hit));
   const unmatchedBySlot: (UnmatchedCandidate | null)[] = [];
   let totalUnmatchedLoc = 0;
   let totalUnmatchedRef = 0;

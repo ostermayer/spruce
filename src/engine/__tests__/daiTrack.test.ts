@@ -990,12 +990,12 @@ it('Round 2 Astra F1/F2 (C10-C13): strict 2 s single-per-slot slack protects col
 it('Round 2 Astra F3/F4/F5: trims/splits verbatim slot matches on editorial inserts and never snaps across > 1 hop raw gaps', async () => {
   const s1 = randomFrames(framesFor(180), rng(930));
   const s2 = randomFrames(framesFor(180), rng(931));
-  const adA = randomFrames(framesFor(25), rng(932));
-  const adB = randomFrames(framesFor(25), rng(933));
+  const adA = randomFrames(framesFor(35), rng(932));
+  const adB = randomFrames(framesFor(35), rng(933));
   const editorialMid = randomFrames(framesFor(4), rng(934));
 
-  // Astra F3 & F4: 4 s editorial speech inserted inside a 50 s verbatim ad (server had 25 s + 25 s = 50 s;
-  // listener has 25 s adA + 4 s editorialMid + 25 s adB). Total unmatched = 4 s > 2 s slack -> split into TWO
+  // Astra F3 & F4: 4 s editorial speech inserted inside a 70 s verbatim ad (server had 35 s + 35 s = 70 s;
+  // listener has 35 s adA + 4 s editorialMid + 35 s adB; under 30 s each part could be show, ADR-062). Total unmatched = 4 s > 2 s slack -> split into TWO
   // auto-skips separated by the 4 s gap, never bridged by authorizeKnownSlot or resolveAlignedAdSegments!
   const refWords = concatWords(s1, adA, adB, s2);
   const locWords = concatWords(s1, adA, editorialMid, adB, s2);

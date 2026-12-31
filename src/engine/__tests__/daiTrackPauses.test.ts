@@ -123,6 +123,34 @@ describe('a shared ad beside a new one', () => {
   });
 });
 
+describe('a shared ad at the edge of the file', () => {
+  it('is skipped without new audio before it (review 2: Neon F3)', async () => {
+    const server = cut(ad(30), a, b);
+    assert.equal((await autosOf(trackFixture(server, cut(ad(30), a, b))))[0].startSec, 0);
+    for (const leadSec of [0.192, 0.448]) {
+      const [gap] = await autosOf(trackFixture(server, cut(ad(leadSec, 77), ad(30), a, b)));
+      assert.ok(gap.startSec >= leadSec && gap.endSec > 28, `${leadSec}: ${JSON.stringify(gap)}`);
+    }
+  });
+
+  it('is skipped without new audio after it (review 2: Neon F3)', async () => {
+    const server = cut(a, b, ad(30));
+    const adEnd = server.durationSec;
+    for (const [offSec, extraSec] of [[0, 0], [0, 0.192], [0, 0.448], [0.9, 0.448], [0.9, 1.344]]) {
+      const local = cut(a, b, ad(30), ...(extraSec ? [ad(extraSec, 77)] : []));
+      const input = trackFixture(server, local);
+      input.reference.trackDurationSec = adEnd;
+      input.reference.durationSec = adEnd + offSec;
+      input.reference.ads = [{ startSec: server.ads[0].startSec, endSec: adEnd + offSec }];
+      const autos = await autosOf(input);
+      const name = `${offSec} ${extraSec}: ${JSON.stringify(autos)}`;
+      assert.equal(autos.length, 1, name);
+      assert.ok(autos[0].endSec <= adEnd + 0.001 && autos[0].endSec > adEnd - 1, name);
+      if (!extraSec) assert.equal(autos[0].endSec, local.durationSec, name);
+    }
+  });
+});
+
 describe('a show that fades before another ad', () => {
   const swapped = (local = cut(a, ad(AD, 72), b)) => trackFixture(cut(a, ad(), b), local);
 
@@ -186,6 +214,22 @@ describe('a wrong server cue', () => {
         for (const gap of await autosOf(input)) {
           assert.ok(gap.endSec <= SLOT.endSec, `${late} ${paused}: ${JSON.stringify(gap)}`);
         }
+      }
+    }
+  });
+
+  it('never skips show when a new spot parts it from the slot\'s own ad (review 2: Neon F1)', async () => {
+    const spot = ad(30, 75), added = ad(30, 76);
+    const cases: [string, Cut, Cut, Range, Range[]][] = [
+      ['15 s early', cut(a, spot, b), cut(a, added, spot, b), [165, 210], [[180, 240]]],
+      ['15 s late', cut(a, spot, b), cut(a, spot, added, b), [180, 225], [[180, 240]]],
+      ['a cue with no ad', cut(a, b), cut(a, added, b), [165, 193], [[180, 210]]],
+    ];
+    for (const [name, server, local, [startSec, endSec], ads] of cases) {
+      const input = trackFixture(server, local);
+      input.reference.ads = [{ startSec, endSec }];
+      for (const gap of await autosOf(input)) {
+        assert.ok(ads.some(([from, to]) => gap.startSec >= from && gap.endSec <= to), `${name}: ${JSON.stringify(gap)}`);
       }
     }
   });
