@@ -243,6 +243,22 @@ describe('a short outro after the last ad', () => {
     }
   });
 
+  it('ends where the track ends, when the ad times name another length (review: GLM F3)', async () => {
+    /** The server's length for the ad times is `offSec` from its track's own. */
+    const measured = (local: Cut, offSec: number) => {
+      const input = trackFixture(server(), local);
+      input.reference.trackDurationSec = input.reference.durationSec;
+      input.reference.durationSec += offSec;
+      return input;
+    };
+    for (const offSec of [-0.9, -0.6, 0.6, 0.9]) {
+      await assertSkipsAd(measured(server(), offSec), LAST);
+      for (const local of [cut(a, b, ad(), outro, ad(Math.abs(offSec), 73)), cut(a, b, ad(AD, 72), outro), cut(a, b, ad())]) {
+        assert.deepEqual(await autosOf(measured(local, offSec)), [], `${offSec} ${local.durationSec}`);
+      }
+    }
+  });
+
   it('proves nothing by silence alone', async () => {
     const silent = () => silence(server(), [LAST.endSec, LAST.endSec + 11]);
     assert.deepEqual(await autosOf(trackFixture(silent(), silent())), []);

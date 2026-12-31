@@ -300,7 +300,7 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
   const unavailableAdLibraries = new Set<string>();
   /** Per-library cooldown from server `Retry-After` on retryable `503`/`429` responses. */
   const adLibraryRetryAfterMs = new Map<string, number>();
-  /** Session-only failure tracking for editions that must not overwrite an already-settled SQLite v2 row (GLM F1). */
+  /** This session's failures of editions that must not overwrite an already-settled SQLite v2 row (GLM F1). */
   const failedSessionById = new Map<string, { attempts: number; permanent: boolean }>();
   const queued = new Set<string>();
   let chain: Promise<void> = Promise.resolve();
@@ -390,6 +390,14 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
       }
       deps.onFallbackToV1?.(episodeKey);
     };
+
+    const rerunEdition = `v${DAI_TRACK_ALIGN_VERSION}|${targetIdentity}`;
+    const failedBefore = settledPrevious?.failedRerun?.edition === rerunEdition ? settledPrevious.failedRerun.attempts : 0;
+    if (failedBefore >= DAI_MAX_ATTEMPTS) {
+      failedSessionById.set(fullTargetKey, { attempts: failedBefore, permanent: true });
+      keepWhatIsThere();
+      return;
+    }
 
     const storedSettlesTierA = Boolean(
       stored && stored.status !== 'failed' && isTrackSettled(stored, edition, '')
@@ -619,13 +627,14 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
     });
 
     // Never overwrite a previously settled aligned/divergent v2 row in SQLite with a failed re-run
-    // for a newer edition (GLM F1); keep the durable verdict on disk and track failure in session memory.
+    // for a newer edition (GLM F1). The row keeps its verdict and counts the failures beside it, so
+    // the re-runs stop in later sessions too; the session's count holds when that write fails.
     if (record.status === 'failed' && settledPrevious !== null) {
-      const prevSession = failedSessionById.get(fullTargetKey);
-      const attempts = (prevSession?.attempts ?? 0) + 1;
+      const attempts = Math.max(failedBefore, failedSessionById.get(fullTargetKey)?.attempts ?? 0) + 1;
       const permanent = record.reason !== 'timeout' || attempts >= DAI_MAX_ATTEMPTS;
       failedSessionById.set(fullTargetKey, { attempts, permanent });
-      keepWhatIsThere();
+      await deps.save({ ...settledPrevious, failedRerun: { edition: rerunEdition, attempts } }).catch(() => {});
+      if (isRunStillCurrent()) keepWhatIsThere();
       return;
     }
 

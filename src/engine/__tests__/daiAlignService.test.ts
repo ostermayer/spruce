@@ -261,11 +261,16 @@ describe('Notes database: DAI alignments (schemas 10, 11 and 12)', () => {
     await upsertDaiTrackAlignmentRow(db, trackRecord({ version: 2 }));
     await upsertDaiTrackAlignmentRow(db, trackRecord({ version: 2, contentHash: other, status: 'divergent', adSegments: [], possibleAdSegments: [] }));
     await upsertDaiTrackAlignmentRow(db, trackRecord({ status: 'failed', reason: 'budget', adSegments: [], possibleAdSegments: [] }));
+    const failedRerun = { edition: 'v3|track|times|', attempts: 2 };
+    await upsertDaiTrackAlignmentRow(db, trackRecord({ version: 2, failedRerun }));
+    const kept = await selectDaiTrackAlignmentRow(db, KEY, HASH);
+    assert.deepEqual([kept?.version, kept?.status, kept?.failedRerun], [2, 'aligned', failedRerun]);
     const before = await loaded();
     assert.equal(before.alignedAdSegmentsByFile[alignedFileKey(KEY, HASH)][0].startSec, 12.3);
     assert.equal(before.divergentFiles[alignedFileKey(KEY, other)], true);
     await upsertDaiTrackAlignmentRow(db, trackRecord({ adSegments: [{ startSec: 20, endSec: 60, source: 'ai' }] }));
     assert.equal((await loaded()).alignedAdSegmentsByFile[alignedFileKey(KEY, HASH)][0].startSec, 20);
+    assert.equal((await selectDaiTrackAlignmentRow(db, KEY, HASH))?.failedRerun, undefined);
     await upsertDaiTrackAlignmentRow(db, trackRecord({ version: 1 }));
     assert.deepEqual((await loaded()).alignedAdSegmentsByFile, {}, 'a version before 2 is not used');
   });

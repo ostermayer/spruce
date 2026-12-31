@@ -153,6 +153,7 @@ NIP-47. Owner request, 2026-12-09. Spruce would pay zaps itself through the user
   - Where the listener's break opens or closes with the server's own ad, the edge words agree to their far end and the skip stops about 1.5 s short (a longer look past the far end could find the splice).
   - A pre-roll or post-roll more than 15 s longer than the server's is the button (3 of 51 real ads).
   - On iOS an MP3 whose sample rate changes mid-file (a stitched file) reads only to the change (AVFoundation), so it does not align.
+  - The full-track pass does not see audio replaced by other audio of the same length when it lies between two agreeing minute probes. It counts as show, so an ad there gets no button and hides the feed's sponsor chapter (GLM F1, ADR-062). Finding it needs more decoding.
   - A stretch of show shorter than 1 s between an ad and a second insertion inside the inset can still be skipped.
   - iOS 27 deprecates the `AVAssetReader` calls the reader uses (macOS 27 SDK warns; the iOS build does not yet).
   - The old WIP's variants, Notes pricing for re-edited cuts and `cutDivergent` stay out until data shows a need.

@@ -65,6 +65,14 @@ export interface DaiTrackAlignmentRecord {
   showRuns: DaiShowRunSpan[];
   attempts: number;
   updatedAt: number;
+  failedRerun?: DaiFailedRerun;
+}
+
+/** Newer runs that failed over a settled result, which stays in use. */
+export interface DaiFailedRerun {
+  /** What they tried: the aligner's version, the track, the ad times and the library. */
+  edition: string;
+  attempts: number;
 }
 
 export type AnyDaiAlignmentRecord = DaiAlignmentRecord | DaiTrackAlignmentRecord;
@@ -194,6 +202,8 @@ function toRecord(row: StoredRow): DaiAlignmentRecord | null {
 
 function toTrackRecord(row: StoredTrackRow): DaiTrackAlignmentRecord | null {
   if (!STATUSES.has(row.status) || !TIERS.has(row.tier)) return null;
+  // A settled row has no reason of its own, so the column holds what a newer run failed on.
+  const failedRerun = row.status !== 'failed' && row.reason ? { edition: row.reason, attempts: row.attempts } : undefined;
   return {
     episodeKey: row.episode_key,
     contentHash: row.content_hash,
@@ -210,6 +220,7 @@ function toTrackRecord(row: StoredTrackRow): DaiTrackAlignmentRecord | null {
     showRuns: parseShowRuns(row.show_runs_json),
     attempts: row.attempts,
     updatedAt: row.updated_at,
+    ...(failedRerun ? { failedRerun } : {}),
   };
 }
 
@@ -256,12 +267,12 @@ export async function upsertDaiTrackAlignmentRow(db: NotesDatabase, r: DaiTrackA
     r.version,
     r.tier,
     r.status,
-    r.reason ?? null,
+    r.failedRerun?.edition ?? r.reason ?? null,
     r.coverage,
     JSON.stringify(r.adSegments),
     JSON.stringify(r.possibleAdSegments),
     JSON.stringify(r.showRuns),
-    r.attempts,
+    r.failedRerun?.attempts ?? r.attempts,
     r.updatedAt,
   ]);
   await db.runAsync(PRUNE_TRACK_SQL, [DAI_ALIGNMENT_ROWS_KEPT]);

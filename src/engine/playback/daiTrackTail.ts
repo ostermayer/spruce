@@ -40,7 +40,8 @@ export async function tailRun(reader: TrackReader, last: Hit, run: ShowRun): Pro
   if (!found) return undefined;
   const { slot, tail } = found;
   const start = sharedSplice(reader, last, tail.startSec);
-  const listenerEnd = start.listenerSec + tail.endSec - tail.startSec;
+  // The ad times may name another length than the track has. The audio ends where the track ends.
+  const listenerEnd = start.listenerSec + (reader.ref.trackDurationSec ?? tail.endSec) - tail.startSec;
   if (Math.abs(listenerEnd - reader.fileSec) > DAI_EDGE_SNAP_SEC) return undefined;
 
   const offset = last.k - last.r;

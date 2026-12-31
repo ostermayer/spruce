@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 import { lookupUpdate } from '../notes/adTimesMaps';
 import { createAdTimesService } from '../notes/adTimesService';
-import { DaiLocalFile } from '../notes/daiAlignService';
+import { DAI_MAX_ATTEMPTS, DaiLocalFile } from '../notes/daiAlignService';
 import { DAI_TRACK_ALIGN_VERSION, DaiTrackAlignmentRecord } from '../notes/daiAlignmentRows';
 import { DAI_TIER_B_ENABLED, DAI_TRACK_V2_ENABLED } from '../notes/daiFlags';
 import {
@@ -1200,13 +1200,63 @@ describe('DAI full-track: daiTrackService worker', () => {
       await service.idle();
       const kept = stored.get(`${EP_KEY}|${HASH}`)!;
       if (fails) {
-        assert.equal(kept, old);
+        const { failedRerun, ...result } = kept;
+        assert.deepEqual(result, old);
+        assert.equal(failedRerun?.attempts, 1);
         assert.deepEqual(h.applied, [old]);
       } else {
         assert.equal(kept.version, DAI_TRACK_ALIGN_VERSION);
         assert.equal(kept.attempts, 1);
         assert.deepEqual(h.applied, [kept]);
       }
+    }
+  });
+
+  it('stops a failing new run over a kept result after a few tries, also across sessions (review: GLM F2)', async () => {
+    const rowKey = `${EP_KEY}|${HASH}`;
+    for (const sameTimes of [true, false]) {
+      const old: DaiTrackAlignmentRecord = {
+        episodeKey: EP_KEY,
+        contentHash: HASH,
+        trackSha256: encodedServer.descriptor.sha256,
+        timelineDigest: sameTimes ? encodedServer.descriptor.timelineDigest : '9'.repeat(64),
+        adLibrarySha256: '',
+        version: 2,
+        tier: 'A',
+        status: 'aligned',
+        coverage: 0.99,
+        adSegments: [{ startSec: 193, endSec: 236, confidence: 0.92, source: 'ai' }],
+        possibleAdSegments: [],
+        showRuns: [],
+        attempts: 2,
+        updatedAt: 1,
+      };
+      const stored = new Map([[rowKey, old]]);
+      /** One launch of the app and one play; whether it decoded. */
+      const session = async (maxDecodedSec?: number) => {
+        const h = makeTrackHarness(listenerCut, stored);
+        h.deps.maxDecodedSec = maxDecodedSec;
+        const service = createDaiTrackService(h.deps);
+        service.noteFile(FILE);
+        service.noteEdition(makeEdition());
+        await service.idle();
+        if (maxDecodedSec) {
+          assert.deepEqual(h.applied.map((r) => r.adSegments), [old.adSegments]);
+          assert.equal(h.fallbacks.length, sameTimes ? 0 : 1);
+        }
+        return h.decodeCalls > 0;
+      };
+      const ran: boolean[] = [];
+      for (let i = 0; i < DAI_MAX_ATTEMPTS + 2; i += 1) ran.push(await session(20));
+      assert.deepEqual(ran, [true, true, true, false, false]);
+      const { failedRerun, ...result } = stored.get(rowKey)!;
+      assert.deepEqual(result, old);
+
+      // Failures of another edition, or of an older version, do not count.
+      stored.set(rowKey, { ...old, failedRerun: { ...failedRerun!, edition: 'other' } });
+      assert.equal(await session(), true);
+      assert.equal(stored.get(rowKey)?.version, DAI_TRACK_ALIGN_VERSION);
+      assert.equal(stored.get(rowKey)?.failedRerun, undefined);
     }
   });
 
