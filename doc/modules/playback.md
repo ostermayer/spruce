@@ -354,7 +354,7 @@ Edges and pauses (`daiTrackEdges.ts`, `daiTrackTail.ts`; ADR-062). Words under s
 - **A change right after speech**: 10 speech-level words of the last 14 agree, and the next 14 disagree.
 - **A change right after a pause or fade**: the last 14 heard words agree closely (BER at most 0.2) and vary, speech agrees within 4 s before, and what follows is speech-level and disagrees.
 
-Audio beside a cue of the first kind that is not the server's own ad throughout is never skipped automatically: the cue may have cut into the show. `tailRun` joins a short outro (at most about 20 s) after the last ad when the listener's audio is the server's from the ad's start to the end of both files. `confirmBetween` accepts a soft-spoken minute probe at the offset its two neighbors share, so `refine` does not decode around it. `decodeLimitSec` allows 75% of the episode, and at least 3,600 s.
+Audio that continues past a cue of the first kind, and what lies beside it, is skipped automatically only when the listener has the server's whole slot (all but 2 s of it): otherwise the cue may have cut into the show. A match at another offset was spliced in, so it stays automatic. `sameThroughout` accepts only decoded audio, and lets a silence of about 2 s through between agreeing windows. `tailRun` joins a short outro (at most about 20 s) after the last ad when the listener's audio is the server's from the ad's start to the end of both files. `confirmBetween` accepts a soft-spoken minute probe at the offset its two neighbors share, so `refine` does not decode around it; one unproven probe leaves the whole stretch to `refine`. `decodeLimitSec` allows 75% of the episode, and at least 3,600 s.
 
 ## Chapters and gestures
 
