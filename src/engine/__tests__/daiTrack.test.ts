@@ -3,30 +3,12 @@ import { it } from 'node:test';
 import { alignDaiTrack, DAI_V2_SLOT_SLACK_SEC, TrackInput } from '../playback/daiTrack';
 import { DAI_FP_HOP_SEC as H, fingerprintPcm } from '../playback/daiFingerprint';
 import { resolveAlignedAdSegments } from '../playback/smartSkip';
-import { buildCut, Cut, CutPart, framesFor, noisy, randomFrames, rng } from './daiFixtures';
+import { buildCut, CutPart, framesFor, noisy, randomFrames, rng, trackFixture as fixture } from './daiFixtures';
 
 const show = [180, 180, 100, 8, 22, 45].map((sec, i) => randomFrames(framesFor(sec), rng(20 + i)));
 const a = { block: 0 }, b = { block: 1 }, c = { block: 2 };
 const ad = (adSec: number, seed = 234) => ({ adSec, seed });
 const cut = (...parts: CutPart[]) => buildCut(show, parts, rng(52));
-
-function fixture(ref: Cut, local: Cut, phase = 0): TrackInput {
-  const words = ref.frames;
-  const quiet = ref.quiet ?? new Uint8Array(words.length);
-  const good = noisy(local.frames, 0.08, rng(567));
-  const other = randomFrames(good.length, rng(89));
-  return {
-    reference: { words, quiet, active: quiet.map(q => 1 - q), durationSec: ref.durationSec, ads: ref.ads, possibleAds: [] },
-    maxDecodedSec: 4000, maxWallMs: 30000, shouldStop: () => false, now: () => 0,
-    decode: async (startSec, durationSec) => {
-      const k = framesFor(startSec);
-      const n = Math.floor((durationSec + 1e-8) / H) - 2;
-      const phases = [0, 1].map(p => (phase === p ? good : other).slice(k, k + n));
-      const mask = local.quiet?.slice(k, k + n) ?? new Uint8Array(phases[0].length);
-      return { startSec, fileDurationSec: local.durationSec, phases, quiet: [mask, mask] };
-    },
-  };
-}
 
 async function aligned(input: TrackInput) {
   const result = await alignDaiTrack(input);
@@ -1008,12 +990,12 @@ it('Round 2 Astra F1/F2 (C10-C13): strict 2 s single-per-slot slack protects col
 it('Round 2 Astra F3/F4/F5: trims/splits verbatim slot matches on editorial inserts and never snaps across > 1 hop raw gaps', async () => {
   const s1 = randomFrames(framesFor(180), rng(930));
   const s2 = randomFrames(framesFor(180), rng(931));
-  const adA = randomFrames(framesFor(25), rng(932));
-  const adB = randomFrames(framesFor(25), rng(933));
+  const adA = randomFrames(framesFor(35), rng(932));
+  const adB = randomFrames(framesFor(35), rng(933));
   const editorialMid = randomFrames(framesFor(4), rng(934));
 
-  // Astra F3 & F4: 4 s editorial speech inserted inside a 50 s verbatim ad (server had 25 s + 25 s = 50 s;
-  // listener has 25 s adA + 4 s editorialMid + 25 s adB). Total unmatched = 4 s > 2 s slack -> split into TWO
+  // Astra F3 & F4: 4 s editorial speech inserted inside a 70 s verbatim ad (server had 35 s + 35 s = 70 s;
+  // listener has 35 s adA + 4 s editorialMid + 35 s adB; under 30 s each part could be show, ADR-062). Total unmatched = 4 s > 2 s slack -> split into TWO
   // auto-skips separated by the 4 s gap, never bridged by authorizeKnownSlot or resolveAlignedAdSegments!
   const refWords = concatWords(s1, adA, adB, s2);
   const locWords = concatWords(s1, adA, editorialMid, adB, s2);
@@ -1049,13 +1031,12 @@ it('Round 2 Astra F13: adjacent authorized slot auto pieces never merge past DAI
   const s1 = randomFrames(framesFor(180), rng(940));
   const s2 = randomFrames(framesFor(180), rng(941));
   const adVerb = randomFrames(framesFor(200), rng(942));
-  const adRef2 = randomFrames(framesFor(180), rng(943));
-  const adLoc2 = randomFrames(framesFor(180), rng(944));
-  // Server slot is 380 s (200 s verbatim + 180 s swapped); each piece is <= 360 s, combined 380 s > 360 s.
-  const refWords = concatWords(s1, adVerb, adRef2, s2);
-  const locWords = concatWords(s1, adVerb, adLoc2, s2);
+  const [adRef1, adLoc1, adRef2, adLoc2] = [943, 944, 945, 946].map(seed => randomFrames(framesFor(90), rng(seed)));
+  // Server slot is 380 s (200 s verbatim between two swapped 90 s spots, so both cues are splices); each piece is <= 360 s, combined 380 s > 360 s.
+  const refWords = concatWords(s1, adRef1, adVerb, adRef2, s2);
+  const locWords = concatWords(s1, adLoc1, adVerb, adLoc2, s2);
   const res = await aligned(directFixture(refWords, locWords, {
-    ads: [{ startSec: s1.length * H, endSec: (s1.length + adVerb.length + adRef2.length) * H }],
+    ads: [{ startSec: s1.length * H, endSec: (s1.length + adRef1.length + adVerb.length + adRef2.length) * H }],
   }));
   const autos = actions(res).filter(g => g.action === 'auto');
   assert.ok(autos.length >= 1);

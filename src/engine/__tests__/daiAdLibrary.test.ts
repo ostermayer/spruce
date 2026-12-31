@@ -519,6 +519,7 @@ describe('daiAdLibraryClient & Tier B off switch', () => {
         decode: async (_uri, startSec, durationSec) => dec(startSec, durationSec),
         contentHash: async () => HASH,
         load: async () => null,
+        countFailedRerun: async () => {},
         save: async (rec) => {
           saved.push({
             tier: rec.tier,

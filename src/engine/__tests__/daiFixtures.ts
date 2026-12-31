@@ -10,6 +10,7 @@
 import { DAI_ANCHOR_SPAN_SEC, DaiAnchors, parseDaiAnchors } from '../playback/daiAnchors';
 import { DAI_FP_HOP_SEC, encodeFrames, encodeQuietMask } from '../playback/daiFingerprint';
 import { DecodedWindow, DecodeWindow } from '../playback/daiSearch';
+import type { TrackInput } from '../playback/daiTrack';
 
 export const ANCHOR_FRAMES = 124;
 /** Under this a block gets one centred anchor. */
@@ -237,4 +238,23 @@ export function inward(ads: readonly { startSec: number; endSec: number }[], dur
     startSec: a.startSec > 0.05 ? a.startSec + marginSec : a.startSec,
     endSec: a.endSec < durationSec - 0.05 ? a.endSec - marginSec : a.endSec,
   }));
+}
+
+/** A full-track run of `local` against `ref`, re-encoded, with the other phase as noise. */
+export function trackFixture(ref: Cut, local: Cut, phase = 0): TrackInput {
+  const words = ref.frames;
+  const quiet = ref.quiet ?? new Uint8Array(words.length);
+  const good = noisy(local.frames, 0.08, rng(567));
+  const other = randomFrames(good.length, rng(89));
+  return {
+    reference: { words, quiet, active: quiet.map(q => 1 - q), durationSec: ref.durationSec, ads: ref.ads, possibleAds: [] },
+    maxDecodedSec: 4000, maxWallMs: 30000, shouldStop: () => false, now: () => 0,
+    decode: async (startSec, durationSec) => {
+      const k = framesFor(startSec);
+      const n = Math.floor((durationSec + 1e-8) / DAI_FP_HOP_SEC) - 2;
+      const phases = [0, 1].map(p => (phase === p ? good : other).slice(k, k + n));
+      const mask = local.quiet?.slice(k, k + n) ?? new Uint8Array(phases[0].length);
+      return { startSec, fileDurationSec: local.durationSec, phases, quiet: [mask, mask] };
+    },
+  };
 }
