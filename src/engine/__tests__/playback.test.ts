@@ -48,6 +48,7 @@ import {
   previewCacheKey,
   SMART_SPEED_DESCRIPTIONS,
   SMART_SPEED_LEVEL_ORDER,
+  smartSpeedCappedNotice,
   synthesizeSmartSpeedPreviewWav,
   trimmedPauseDurationMs,
 } from '../playback/smartSpeedPreview';
@@ -5036,6 +5037,14 @@ describe('Smart Speed preview model & WAV generator', () => {
     assert.ok(balanced.totalDurationMs > strong.totalDurationMs);
     assert.equal(trimmedPauseDurationMs(300, 'gentle'), 300);
     assert.equal(formatPreviewSeconds(4700), '4.7s');
+
+    // Preview accounts for effective boost ratio at >1.0x base speed and reports when capped at 2.0x
+    const gentleAt15 = buildSmartSpeedPreviewTimeline('gentle', 1.5);
+    const gentleAt20 = buildSmartSpeedPreviewTimeline('gentle', 2.0);
+    assert.ok(gentleAt15.savedVsOffMs > 0 && gentleAt15.savedVsOffMs < gentle.savedVsOffMs);
+    assert.equal(gentleAt20.savedVsOffMs, 0);
+    assert.equal(smartSpeedCappedNotice(1.5, 'gentle'), null);
+    assert.ok(smartSpeedCappedNotice(2.0, 'gentle')?.includes('2x'));
   });
 
   it('synthesizes valid 16-bit PCM WAV headers with matching duration ordering', () => {
@@ -5493,7 +5502,7 @@ describe('Smart Speed asks for Android audio access only from its switch', () =>
     assert.doesNotMatch(store, /requestSmartSpeedPermission/);
     assert.doesNotMatch(store, /PermissionsAndroid/);
     // Settings writes still turn the trimmer on; the controller only checks there.
-    assert.match(store, /if \(patch\.smartSpeed !== undefined\) \{[^}]*audioController\.setSmartSpeed\(next\.smartSpeed\);/);
+    assert.match(store, /if \(patch\.smartSpeed !== undefined\) \{[^}]*audioController\.setSmartSpeed\(effectiveSmartSpeed\);/);
   });
 
   it('only the Smart Speed switch asks, and the controller is the one place that calls Android', () => {
@@ -5515,16 +5524,19 @@ describe('Smart Speed asks for Android audio access only from its switch', () =>
   it('both screens show and change Smart Speed through the shared switch', () => {
     for (const file of ['src/app/player.tsx', 'src/app/settings/global.tsx']) {
       const screen = read(file);
-      assert.match(screen, /= useSmartSpeedSwitch\(\);/, file);
+      assert.match(screen, /= useSmartSpeedSwitch\([^)]*\);/, file);
       assert.doesNotMatch(screen, /settings\.smartSpeed\b/, `${file} reads the raw setting`);
       assert.doesNotMatch(screen, /\{ smartSpeed: /, `${file} writes the raw setting`);
     }
+    const podcastSettings = read('src/app/podcast/[id]/settings.tsx');
+    assert.match(podcastSettings, /usePodcastSmartSpeedOverride\(podcastId\)/);
+    assert.doesNotMatch(podcastSettings, /\{ smartSpeed: /, 'podcast settings writes via override hook');
   });
 
   it('round 1 item 2: each switch checks again when it mounts, and so does voice search', () => {
     const player = read('src/app/player.tsx');
     assert.equal(
-      (player.match(/= useSmartSpeedSwitch\(\);/g) ?? []).length,
+      (player.match(/= useSmartSpeedSwitch\([^)]*\);/g) ?? []).length,
       2,
       'the player (its button) and the speed sheet each hold the switch'
     );

@@ -66,10 +66,19 @@ async function offerAudioAccessSettings(): Promise<void> {
  * The one Smart Speed switch behavior, for the player, its speed sheet and Settings. Each use
  * checks access again (never asks) when it mounts: Android can allow it without Spruce leaving
  * the screen (split screen).
+ *
+ * When `podcastId` is passed and that show has an explicit per-podcast `smartSpeed` override,
+ * reads and saves that override; otherwise reads and saves the global Smart Speed setting.
  */
-export function useSmartSpeedSwitch(): SmartSpeedSwitch {
-  const setting = usePineStore((s) => s.settings.smartSpeed);
+export function useSmartSpeedSwitch(podcastId?: string): SmartSpeedSwitch {
+  const globalSetting = usePineStore((s) => s.settings.smartSpeed);
+  const podcastOverride = usePineStore((s) =>
+    podcastId ? (s.podcasts.find((p) => p.id === podcastId)?.settings.smartSpeed ?? null) : null
+  );
+  const hasOverride = podcastOverride !== null && podcastOverride !== undefined;
+  const setting = hasOverride ? podcastOverride : globalSetting;
   const setSmartSpeedEnabled = usePineStore((s) => s.setSmartSpeedEnabled);
+  const updatePodcastSettings = usePineStore((s) => s.updatePodcastSettings);
   const audioAccess = useSyncExternalStore(
     subscribeSmartSpeedAudioAccess,
     getSmartSpeedAudioAccess,
@@ -87,15 +96,63 @@ export function useSmartSpeedSwitch(): SmartSpeedSwitch {
     (next: boolean) =>
       changeSmartSpeed(next, {
         platform: Platform.OS,
-        save: setSmartSpeedEnabled,
-        settingIsOn: () => usePineStore.getState().settings.smartSpeed,
+        save: async (enabled) => {
+          if (podcastId && hasOverride) {
+            await updatePodcastSettings(podcastId, { smartSpeed: enabled });
+            return;
+          }
+          await setSmartSpeedEnabled(enabled);
+        },
+        settingIsOn: () => {
+          const state = usePineStore.getState();
+          if (podcastId) {
+            const pod = state.podcasts.find((p) => p.id === podcastId);
+            if (pod && pod.settings.smartSpeed !== null && pod.settings.smartSpeed !== undefined) {
+              return pod.settings.smartSpeed;
+            }
+          }
+          return state.settings.smartSpeed;
+        },
         checkAccess: () => audioController.checkSmartSpeedAccess(),
         explain: () => askWhileOnScreen(AUDIO_ACCESS_EXPLANATION, screenHost),
         request: () => audioController.requestSmartSpeedPermission(),
         offerSettings: offerAudioAccessSettings,
         cancelStranded,
       }),
-    [setSmartSpeedEnabled]
+    [podcastId, hasOverride, setSmartSpeedEnabled, updatePodcastSettings]
   );
   return { value: smartSpeedActive({ setting, platform: Platform.OS, audioAccess }), onChange };
+}
+
+/**
+ * Sets a per-podcast Smart Speed override (`true` / `false` / `null` for global) while running
+ * the same Android audio-access prompt flow whenever the resulting effective setting is `true`.
+ */
+export function usePodcastSmartSpeedOverride(
+  podcastId: string
+): (next: boolean | null) => Promise<boolean | null> {
+  const updatePodcastSettings = usePineStore((s) => s.updatePodcastSettings);
+  return useCallback(
+    (next: boolean | null) => {
+      const effectiveNext =
+        next === null ? usePineStore.getState().settings.smartSpeed : next;
+      return changeSmartSpeed(effectiveNext, {
+        platform: Platform.OS,
+        save: async () => {
+          await updatePodcastSettings(podcastId, { smartSpeed: next });
+        },
+        settingIsOn: () => {
+          const state = usePineStore.getState();
+          const pod = state.podcasts.find((p) => p.id === podcastId);
+          return pod?.settings.smartSpeed ?? state.settings.smartSpeed;
+        },
+        checkAccess: () => audioController.checkSmartSpeedAccess(),
+        explain: () => askWhileOnScreen(AUDIO_ACCESS_EXPLANATION, screenHost),
+        request: () => audioController.requestSmartSpeedPermission(),
+        offerSettings: offerAudioAccessSettings,
+        cancelStranded,
+      });
+    },
+    [podcastId, updatePodcastSettings]
+  );
 }

@@ -183,6 +183,7 @@ export function normalizeBackupPodcast(raw: unknown, nowMs = Date.now()): Podcas
   if (!normalizeFeedUrl(feedUrl)) return null;
   const subscribedAt = timestampOr(raw.subscribedAt, 0);
   const { notSubscribed, restoredPlaylistRefs, ...shared } = raw;
+  const normalizedSettings = normalizeAgainstDefaults(DEFAULT_PODCAST_SETTINGS, raw.settings);
   return {
     ...(shared as unknown as Podcast),
     id: listedPodcastId(raw) ?? stableId('pod', normalizeFeedUrl(feedUrl)),
@@ -200,7 +201,13 @@ export function normalizeBackupPodcast(raw: unknown, nowMs = Date.now()): Podcas
     subscribedAt,
     peerSubscribedAt: restoredPeerSubscribedAt(raw.peerSubscribedAt, subscribedAt, nowMs),
     updatedAt: timestampOr(raw.updatedAt, 0),
-    settings: normalizeAgainstDefaults(DEFAULT_PODCAST_SETTINGS, raw.settings),
+    settings: {
+      ...normalizedSettings,
+      voiceBoost:
+        typeof normalizedSettings.voiceBoost === 'boolean' ? normalizedSettings.voiceBoost : null,
+      smartSpeed:
+        typeof normalizedSettings.smartSpeed === 'boolean' ? normalizedSettings.smartSpeed : null,
+    },
   };
 }
 

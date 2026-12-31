@@ -143,7 +143,7 @@ function SmartSpeedSheetContent({
                 Smart Speed Strength
               </Text>
               <Text style={[styles.subtitle, { color: theme.colors.textSecondary }]}>
-                Only speeds up pauses, never voices. Tap Hear for a short pacing example.
+                Shortens silent pauses while keeping natural speech pacing. Tap Hear for a short pacing example.
               </Text>
               {previewError ? (
                 <Text style={[styles.errorText, { color: theme.colors.destructive }]}>

@@ -30,6 +30,7 @@ import { notificationsSettingsGuidance } from '../../../engine/utils/confirmatio
 import { safeDecodeParam } from '../../../engine/utils/formatters';
 import { formatSpeedLabel } from '../../../engine/playback/speedSteps';
 import { SpeedPickerModal } from '../../../components/SpeedPicker';
+import { usePodcastSmartSpeedOverride } from '../../../components/useSmartSpeedSwitch';
 import { requestNotificationPermissionIfNeeded } from '../../../engine/refresh/backgroundTask';
 import {
   isPodcastExcludedFromNotes,
@@ -88,6 +89,7 @@ type PickerKind =
   | 'episodesToKeep'
   | 'autoDeletePlayed'
   | 'voiceBoost'
+  | 'smartSpeed'
   | 'smartSkipMode'
   | 'skipIntro'
   | 'skipOutro'
@@ -116,6 +118,7 @@ export default function PodcastSettingsScreen() {
   );
   const settings = usePineStore((s) => s.settings);
   const updatePodcastSettings = usePineStore((s) => s.updatePodcastSettings);
+  const setPodcastSmartSpeed = usePodcastSmartSpeedOverride(podcastId);
   const setPodcastPriorityLevel = usePineStore((s) => s.setPodcastPriorityLevel);
   const previewRetentionCleanup = usePineStore((s) => s.previewRetentionCleanup);
   const refreshPodcast = usePineStore((s) => s.refreshPodcast);
@@ -242,6 +245,33 @@ export default function PodcastSettingsScreen() {
               label: 'Off (Raw Audio)',
               selected: ps.voiceBoost === false,
               onPress: () => updatePodcastSettings(podcastId, { voiceBoost: false }),
+            },
+          ],
+        };
+      case 'smartSpeed':
+        return {
+          title: 'Smart Speed (Trim Silence)',
+          items: [
+            {
+              label: `Use Global (${settings.smartSpeed ? 'On' : 'Off'})`,
+              selected: ps.smartSpeed === null || ps.smartSpeed === undefined,
+              onPress: () => {
+                setPodcastSmartSpeed(null).catch(() => {});
+              },
+            },
+            {
+              label: 'On (Trim Silence)',
+              selected: ps.smartSpeed === true,
+              onPress: () => {
+                setPodcastSmartSpeed(true).catch(() => {});
+              },
+            },
+            {
+              label: 'Off (Original Pacing)',
+              selected: ps.smartSpeed === false,
+              onPress: () => {
+                setPodcastSmartSpeed(false).catch(() => {});
+              },
             },
           ],
         };
@@ -494,6 +524,19 @@ export default function PodcastSettingsScreen() {
                 : `Global (${settings.voiceBoost ? 'On' : 'Off'})`
           }
           onPress={() => setPicker('voiceBoost')}
+          theme={theme}
+        />
+        <SettingsRow
+          icon="flash-outline"
+          title="Smart Speed (Trim Silence)"
+          value={
+            ps.smartSpeed === true
+              ? 'On'
+              : ps.smartSpeed === false
+                ? 'Off'
+                : `Global (${settings.smartSpeed ? 'On' : 'Off'})`
+          }
+          onPress={() => setPicker('smartSpeed')}
           theme={theme}
         />
         <SettingsRow

@@ -52,7 +52,16 @@ const SPEECH_RISE_TAU_MS = 1000;
 const SPEECH_FALL_TAU_MS = 8000;
 /** Only frames at or above DIGITAL_SILENCE_DB teach the floor, so it cannot go lower. */
 const FLOOR_MIN_DB = DIGITAL_SILENCE_DB;
-const FLOOR_MAX_DB = -40;
+/** Allow learning noisier room tone (car, Zoom, HVAC) up to -36 dBFS when speech is much louder. */
+const FLOOR_MAX_DB = -36;
+/**
+ * Upper bound for noisy-room ceiling lift. Only applies when learned room tone sits near/above
+ * the preset's quiet-room `enterDb` AND confirmed speech-to-noise ratio is at least
+ * `NOISY_SNR_MIN_DB`, so quiet podcasts and music beds stay protected by `enterDb`.
+ */
+const NOISY_CEILING_MAX_DB = -34;
+const NOISY_SNR_MIN_DB = 20;
+const NOISY_FLOOR_LIFT_MARGIN_DB = 4;
 const SPEECH_MIN_DB = -50;
 const SPEECH_MAX_DB = -6;
 
@@ -68,10 +77,14 @@ function smoothToward(current: number, target: number, dtMs: number, tauMs: numb
 export class AdaptiveThreshold {
   private floorDb = INITIAL_FLOOR_DB;
   private speechDb = INITIAL_SPEECH_DB;
+  private hasLearnedFloor = false;
+  private hasLearnedSpeech = false;
 
   reset(): void {
     this.floorDb = INITIAL_FLOOR_DB;
     this.speechDb = INITIAL_SPEECH_DB;
+    this.hasLearnedFloor = false;
+    this.hasLearnedSpeech = false;
   }
 
   thresholdDb(limits: ThresholdLimits): number {
@@ -79,7 +92,20 @@ export class AdaptiveThreshold {
       this.floorDb + limits.floorMarginDb,
       this.speechDb - limits.speechMarginDb
     );
-    return clamp(adaptive, THRESHOLD_FLOOR_DB, limits.enterDb);
+    let ceilingDb = limits.enterDb;
+    if (
+      this.hasLearnedFloor &&
+      this.hasLearnedSpeech &&
+      this.floorDb > limits.enterDb - 2 &&
+      this.speechDb - this.floorDb >= NOISY_SNR_MIN_DB
+    ) {
+      const lifted = Math.min(
+        NOISY_CEILING_MAX_DB,
+        this.floorDb + Math.min(NOISY_FLOOR_LIFT_MARGIN_DB, limits.floorMarginDb)
+      );
+      ceilingDb = Math.max(ceilingDb, lifted);
+    }
+    return clamp(adaptive, THRESHOLD_FLOOR_DB, ceilingDb);
   }
 
   state(limits: ThresholdLimits): AdaptiveThresholdState {
@@ -104,11 +130,13 @@ export class AdaptiveThreshold {
       const tauMs = db < this.floorDb ? FLOOR_FALL_TAU_MS : FLOOR_RISE_TAU_MS;
       const next = smoothToward(this.floorDb, db, dtMs, tauMs);
       this.floorDb = clamp(next, FLOOR_MIN_DB, FLOOR_MAX_DB);
+      this.hasLearnedFloor = true;
     }
     if (teachesSpeech) {
       const tauMs = db > this.speechDb ? SPEECH_RISE_TAU_MS : SPEECH_FALL_TAU_MS;
       const next = smoothToward(this.speechDb, db, dtMs, tauMs);
       this.speechDb = clamp(next, SPEECH_MIN_DB, SPEECH_MAX_DB);
+      this.hasLearnedSpeech = true;
     }
   }
 }

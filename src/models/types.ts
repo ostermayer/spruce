@@ -171,6 +171,7 @@ export interface PodcastOverrideSettings {
   autoDeletePlayed: AutoDeletePlayedMode;
   playbackSpeed: number | null; // null = use global
   voiceBoost?: boolean | null; // null/undefined = use global
+  smartSpeed?: boolean | null; // null/undefined = use global
   smartSkipMode?: SmartSkipMode | null; // null/undefined = use global ('auto' | 'manual' | 'off')
   smartSkip?: boolean | null; // legacy boolean override kept for backward compatibility
   skipIntroSeconds: number | null; // null = use global
@@ -504,6 +505,7 @@ export const DEFAULT_PODCAST_SETTINGS: PodcastOverrideSettings = {
   autoDeletePlayed: 'global',
   playbackSpeed: null,
   voiceBoost: null,
+  smartSpeed: null,
   smartSkipMode: null,
   skipIntroSeconds: null,
   skipOutroSeconds: null,

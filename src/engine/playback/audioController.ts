@@ -203,6 +203,7 @@ class PinePlaybackController {
   private fadeFactor = 1;
   private silenceTrimmer = new SilenceTrimmer();
   private voiceBoostLeveler = new VoiceBoostLeveler();
+  private lastLevelerSampleAtMs: number | null = null;
   private voiceBoostEnabled = true;
   private lastNativeVoiceBoostActive: boolean | null = null;
   private lastNativeSmartSpeedSampling: boolean | null = null;
@@ -578,6 +579,7 @@ class PinePlaybackController {
       // The fallback leveler may have lowered the volume. Native support can change with the
       // call above, so undo it unconditionally, and keep any sleep-timer fade.
       this.fallbackLevelerEngaged = false;
+      this.lastLevelerSampleAtMs = null;
       this.setVolume(fallbackLevelerVolume(this.baseVolume, 1, this.fadeFactor));
     }
     this.syncNativeSampling();
@@ -814,9 +816,15 @@ class PinePlaybackController {
 
     const rms = computePcmRms(sample.channels);
     if (runFallbackLeveler && rms !== null) {
-      const { targetLinearGain } = this.voiceBoostLeveler.processRms(rms);
+      const nowMs = smartSpeedNowMs();
+      const prevMs = this.lastLevelerSampleAtMs;
+      this.lastLevelerSampleAtMs = nowMs;
+      const gapMs = prevMs !== null ? nowMs - prevMs : NaN;
+      const levelerDtMs =
+        Number.isFinite(gapMs) && gapMs > 0 && gapMs <= 500 ? gapMs : 23;
+      const { targetLinearGain } = this.voiceBoostLeveler.processRms(rms, levelerDtMs);
       const targetVol = fallbackLevelerVolume(this.baseVolume, targetLinearGain, this.fadeFactor);
-      if (Math.abs(targetVol - this.lastVolume) >= 0.02) {
+      if (Math.abs(targetVol - this.lastVolume) >= 0.008) {
         this.audioPlayer.volume = targetVol;
         this.lastVolume = targetVol;
         this.fallbackLevelerEngaged = true;
@@ -834,6 +842,7 @@ class PinePlaybackController {
     if (!this.fallbackLevelerEngaged) return;
     if (this.voiceBoostEnabled && !isNativeVoiceBoostSupported()) return;
     this.fallbackLevelerEngaged = false;
+    this.lastLevelerSampleAtMs = null;
     this.voiceBoostLeveler.reset();
     this.setVolume(fallbackLevelerVolume(this.baseVolume, 1, this.fadeFactor));
   }
@@ -1338,6 +1347,7 @@ class PinePlaybackController {
     // A show's own Voice Boost or Smart Speed may start sampling: an old denial checks again.
     if (getSmartSpeedAudioAccess() !== true) this.refreshAudioAccessIfUsed();
     this.voiceBoostLeveler.reset();
+    this.lastLevelerSampleAtMs = null;
     this.pendingVideoPlaybackRate = null;
     this.lastVolume = this.baseVolume;
 
@@ -1668,6 +1678,7 @@ class PinePlaybackController {
     this.syncNativeSmartSpeedSampling(false);
     this.syncNativeVoiceBoostActive(false);
     this.syncVideoTimeUpdateInterval(false);
+    this.lastLevelerSampleAtMs = null;
     this.endSmartSpeedBoost();
     if (this.activeBackend === 'video') {
       this.videoPlayer?.pause();
@@ -1702,6 +1713,7 @@ class PinePlaybackController {
     this.syncNativeSmartSpeedSampling(false);
     this.syncNativeVoiceBoostActive(false);
     this.voiceBoostLeveler.reset();
+    this.lastLevelerSampleAtMs = null;
     this.audioPlayer?.pause();
     if (this.videoPlayer) {
       this.clearVideoMediaItem(this.videoPlayer);

@@ -3,8 +3,14 @@
  * Zero React Native / Expo imports so 100% unit-testable in Node.
  */
 
-import { SmartSpeedLevel } from '../../models/types';
-import { SMART_SPEED_PROFILES, SmartSpeedProfile } from './smartSpeedProfiles';
+import { AUDIO_MAX_SPEED, AUDIO_MIN_SPEED, SmartSpeedLevel } from '../../models/types';
+import {
+  computeTrimBoostRate,
+  isSmartSpeedRateCapped,
+  SMART_SPEED_PROFILES,
+  SmartSpeedProfile,
+} from './smartSpeedProfiles';
+import { formatSpeedLabel } from './speedSteps';
 
 export type SmartSpeedPreviewMode = 'off' | SmartSpeedLevel;
 
@@ -108,25 +114,35 @@ const BASE_PAUSE_TOTAL_MS = BASE_SEGMENTS.reduce(
   0
 );
 
-/** Effective duration of a pause after applying the real `SMART_SPEED_PROFILES` curve. */
+/**
+ * Effective duration of a pause after applying the real `SMART_SPEED_PROFILES` curve at `baseRate`.
+ * At `baseRate > 1.0`, `computeTrimBoostRate` accounts for the `maxBoostRate` ceiling so the
+ * preview reflects the real relative boost available at that playback speed.
+ */
 export function trimmedPauseDurationMs(
   pauseMs: number,
-  mode: SmartSpeedPreviewMode
+  mode: SmartSpeedPreviewMode,
+  baseRate = 1.0
 ): number {
   if (pauseMs <= 0 || mode === 'off') return Math.max(0, Math.round(pauseMs));
   const profile = SMART_SPEED_PROFILES[mode];
   if (pauseMs <= profile.minSilenceHoldMs) return Math.round(pauseMs);
-  const trimmedTail = (pauseMs - profile.minSilenceHoldMs) / profile.boostMultiplier;
+  const safeBase = Math.min(AUDIO_MAX_SPEED, Math.max(AUDIO_MIN_SPEED, baseRate || 1.0));
+  if (isSmartSpeedRateCapped(safeBase, mode)) return Math.round(pauseMs);
+  const effectiveMultiplier = computeTrimBoostRate(safeBase, mode) / safeBase;
+  if (effectiveMultiplier <= 1) return Math.round(pauseMs);
+  const trimmedTail = (pauseMs - profile.minSilenceHoldMs) / effectiveMultiplier;
   return Math.round(profile.minSilenceHoldMs + trimmedTail);
 }
 
-/** Builds the deterministic phrase/pause timeline for any preview mode. */
+/** Builds the deterministic phrase/pause timeline for any preview mode and playback speed. */
 export function buildSmartSpeedPreviewTimeline(
-  mode: SmartSpeedPreviewMode
+  mode: SmartSpeedPreviewMode,
+  baseRate = 1.0
 ): SmartSpeedPreviewTimeline {
   const segments: PreviewSegment[] = BASE_SEGMENTS.map((seg) =>
     seg.kind === 'pause'
-      ? { kind: 'pause', durationMs: trimmedPauseDurationMs(seg.durationMs, mode) }
+      ? { kind: 'pause', durationMs: trimmedPauseDurationMs(seg.durationMs, mode, baseRate) }
       : { ...seg }
   );
   let phraseDurationMs = 0;
@@ -143,6 +159,16 @@ export function buildSmartSpeedPreviewTimeline(
     pauseDurationMs,
     savedVsOffMs: Math.max(0, BASE_PAUSE_TOTAL_MS - pauseDurationMs),
   };
+}
+
+/** Plain-English note when `baseRate` leaves no headroom below `maxBoostRate`, else `null`. */
+export function smartSpeedCappedNotice(
+  baseRate: number,
+  level: SmartSpeedLevel = 'gentle'
+): string | null {
+  if (!isSmartSpeedRateCapped(baseRate, level)) return null;
+  const maxLabel = formatSpeedLabel(SMART_SPEED_PROFILES[level].maxBoostRate);
+  return `Paused at ${formatSpeedLabel(baseRate)} — already at the ${maxLabel} audio ceiling.`;
 }
 
 /** Formats a preview duration like "4.7s" for compact comparison chips. */
