@@ -374,3 +374,26 @@ describe('Settings → Unplayed Order', () => {
     );
   });
 });
+
+describe('Podcast Settings → Priority placement', () => {
+  it('places Priority at the top of the per-podcast settings menu before Downloads and Playback', () => {
+    const settingsSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../..', 'src/app/podcast/[id]/settings.tsx'),
+      'utf8'
+    );
+    const scrollStart = settingsSrc.indexOf('<ScrollView');
+    assert.ok(scrollStart !== -1, 'ScrollView must exist');
+    const prioritySectionIdx = settingsSrc.indexOf('<GroupedSection title="Priority"', scrollStart);
+    const priorityRowIdx = settingsSrc.indexOf("onPress={() => setPicker('priority')}", scrollStart);
+    const downloadsSectionIdx = settingsSrc.indexOf('title="Downloads & Retention"', scrollStart);
+    const playbackSectionIdx = settingsSrc.indexOf('title="Playback & Skipping"', scrollStart);
+    const notificationsSectionIdx = settingsSrc.indexOf('title="Notes & Notifications"', scrollStart);
+
+    assert.ok(prioritySectionIdx !== -1, 'Priority section must exist');
+    assert.ok(priorityRowIdx > prioritySectionIdx, 'Priority row must live inside Priority section');
+    assert.ok(downloadsSectionIdx > priorityRowIdx, 'Priority must appear before Downloads & Retention');
+    assert.ok(playbackSectionIdx > downloadsSectionIdx, 'Downloads & Retention must appear before Playback & Skipping');
+    assert.ok(notificationsSectionIdx > playbackSectionIdx, 'Notes & Notifications must remain after Playback & Skipping');
+    assert.equal(settingsSrc.indexOf('Notifications & Priority'), -1);
+  });
+});
