@@ -5,7 +5,7 @@
  * - `floorDb`, the room tone: it falls fast and rises slowly, so a breath or a noise burst does
  *   not lift it. Only frames well below the speech level teach it.
  * - `speechDb`: it rises fast and falls slowly. Only frames well above the floor teach it.
- * Digital silence (below -80 dBFS) teaches neither level.
+ * Digital silence (below -80 dBFS) teaches neither level; it only ages the strong-speech evidence.
  *
  *   threshold = clamp(min(floor + floorMargin, speech - speechMargin), -72 dBFS, ceiling)
  */
@@ -136,7 +136,11 @@ export class AdaptiveThreshold {
    */
   learn(db: number, dtMs: number): void {
     const isUsable = Number.isFinite(dtMs) && dtMs > 0 && Number.isFinite(db);
-    if (!isUsable || db < DIGITAL_SILENCE_DB) return;
+    if (!isUsable) return;
+    if (db < DIGITAL_SILENCE_DB) {
+      this.ageStrongSpeech(dtMs);
+      return;
+    }
     // Classify against the levels before this frame, so a frame cannot qualify itself.
     const teachesFloor = db < this.speechDb - FLOOR_CANDIDATE_GAP_DB;
     const teachesSpeech = db > this.floorDb + SPEECH_CANDIDATE_GAP_DB;
@@ -157,11 +161,14 @@ export class AdaptiveThreshold {
     if (provesStrongSpeech) {
       this.observedSpeechMs = Math.min(NOISY_SPEECH_MIN_MS, this.observedSpeechMs + dtMs);
       this.msSinceStrongSpeech = 0;
-    } else if (Number.isFinite(this.msSinceStrongSpeech)) {
-      this.msSinceStrongSpeech += dtMs;
-      if (this.msSinceStrongSpeech > NOISY_SPEECH_FRESH_MS) {
-        this.observedSpeechMs = 0;
-      }
+    } else {
+      this.ageStrongSpeech(dtMs);
     }
+  }
+
+  /** Time without strong speech, digital silence included, ends the noisy-room lift. */
+  private ageStrongSpeech(dtMs: number): void {
+    this.msSinceStrongSpeech += dtMs;
+    if (this.msSinceStrongSpeech > NOISY_SPEECH_FRESH_MS) this.observedSpeechMs = 0;
   }
 }

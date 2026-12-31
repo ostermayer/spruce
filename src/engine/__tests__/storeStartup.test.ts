@@ -5629,6 +5629,42 @@ describe('Perf quick wins R2: Android badge notification safety (F1), background
     assert.deepEqual(appliedRates, [2.0]);
     assert.equal((store.getState().playback as { playbackSpeed: number }).playbackSpeed, 1.5);
   });
+
+  it('a remote show settings snapshot with an unchanged speed keeps the speed of the playing video', async () => {
+    const { store, player } = playbackRuntime();
+    const appliedRates: number[] = [];
+    player.applyPlaybackRate = (rate: number) => {
+      appliedRates.push(rate);
+      return rate;
+    };
+    const settings = { ...DEFAULT_PODCAST_SETTINGS, playbackSpeed: null };
+    store.setState({
+      initialized: true,
+      podcasts: [{ ...podcastFixture('pod_remote'), settings }],
+      episodes: [episodeFixture('ep_remote', { podcastId: 'pod_remote', mediaType: 'video' })],
+      settings: { ...(store.getState().settings as object), defaultPlaybackSpeed: 2.0 },
+      playback: {
+        ...(store.getState().playback as object),
+        currentEpisodeId: 'ep_remote',
+        activeMediaType: 'video',
+        playbackSpeed: 2.5,
+      },
+    });
+    const update = store.getState().updatePodcastSettings as (
+      id: string, patch: Record<string, unknown>, pw?: string, opts?: { fromRemote?: boolean; remoteUpdatedAt?: number }
+    ) => Promise<void>;
+    const speed = () => (store.getState().playback as { playbackSpeed: number }).playbackSpeed;
+
+    await update('pod_remote', { ...settings, smartSpeed: true }, undefined, { fromRemote: true, remoteUpdatedAt: 2000 });
+    assert.deepEqual(appliedRates, []);
+    assert.equal(speed(), 2.5);
+
+    // A peer's real speed edit still applies, and so does the listener's own Use Default.
+    await update('pod_remote', { ...settings, playbackSpeed: 1.5 }, undefined, { fromRemote: true, remoteUpdatedAt: 3000 });
+    assert.equal(speed(), 1.5);
+    await update('pod_remote', { playbackSpeed: null });
+    assert.equal(speed(), 2.0);
+  });
 });
 
 describe('The store harness reaches no server and leaves nothing running', () => {

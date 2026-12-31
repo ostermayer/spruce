@@ -2346,6 +2346,19 @@ describe('Smart Speed (silenceTrimmer)', () => {
     }
     assert.equal(lateTrims, 0, 'sustained -36/-40 low-DR audio must expire noisy-room lift');
     assert.ok(decaying.threshold() <= SMART_SPEED_PROFILES.gentle.enterDb);
+
+    // Digital silence teaches no level, but it ages the evidence too: quiet speech after it stays.
+    const silenced = new SmartSpeedFeed('gentle');
+    for (let cycle = 0; cycle < 15; cycle++) {
+      silenced.run(-14, 1500);
+      silenced.run(-38, 1500);
+    }
+    assert.ok(silenced.threshold() > SMART_SPEED_PROFILES.gentle.enterDb);
+    silenced.run(-90, 8000);
+    assert.ok(silenced.threshold() <= SMART_SPEED_PROFILES.gentle.enterDb);
+    silenced.run(-36, 1500);
+    const quietTrims = silenced.run(-40, 1500).filter((d) => d.isTrimming).length;
+    assert.equal(quietTrims, 0, 'quiet speech after a long digital silence must not trim');
   });
 
   it('anchors boostFailed timestamp and avoids double-counting cooldown-ending onset credit', () => {

@@ -7134,10 +7134,13 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           get().settings,
           get().playback.activeMediaType
         );
+        // The listener's own choice also resets a session speed. A peer or backup sends every
+        // setting, so there only a changed speed counts.
         const speedActuallyChanged =
           patch.playbackSpeed !== undefined &&
           (patch.playbackSpeed !== live.settings.playbackSpeed ||
-            Math.abs(rules.playbackSpeed - get().playback.playbackSpeed) > 0.001);
+            (!options?.fromRemote &&
+              Math.abs(rules.playbackSpeed - get().playback.playbackSpeed) > 0.001));
         const appliedRate = speedActuallyChanged
           ? audioController.applyPlaybackRate(rules.playbackSpeed)
           : undefined;
