@@ -5642,7 +5642,8 @@ describe('Perf quick wins R2: Android badge notification safety (F1), background
       initialized: true,
       podcasts: [{ ...podcastFixture('pod_remote'), settings }],
       episodes: [episodeFixture('ep_remote', { podcastId: 'pod_remote', mediaType: 'video' })],
-      settings: { ...(store.getState().settings as object), defaultPlaybackSpeed: 2.0 },
+      // Smart Skip is off, so the full snapshot starts no ad lookup that outlives the test.
+      settings: { ...(store.getState().settings as object), defaultPlaybackSpeed: 2.0, smartSkipMode: 'off' },
       playback: {
         ...(store.getState().playback as object),
         currentEpisodeId: 'ep_remote',
