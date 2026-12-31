@@ -50,6 +50,9 @@ const SHORT_SHOW_STRIDE_SHARE = 0.15;
 const POP8 = new Uint8Array(256);
 for (let i = 1; i < 256; i += 1) POP8[i] = POP8[i >> 1] + (i & 1);
 
+/** Rounding only: tile clocks are kept as 32-bit floats. */
+const SHIFT_EPSILON_SEC = 1e-6;
+
 export interface Hit {
   k: number; // listener word
   p: number; // listener phase
@@ -58,9 +61,10 @@ export interface Hit {
 }
 
 export const shift = (h: Hit) => (h.k + h.p / 2 - h.r) * H;
-export const halfWordOffset = (h: Hit) => 2 * (h.k - h.r) + h.p;
-export const sameHalfWordOffset = (a: number, b: number) => Math.abs(a - b) <= SHIFT_SLOP_HALF_HOPS;
-export const sameOffset = (a: Hit, b: Hit) => sameHalfWordOffset(halfWordOffset(a), halfWordOffset(b));
+const halfWordOffset = (h: Hit) => 2 * (h.k - h.r) + h.p;
+export const sameOffset = (a: Hit, b: Hit) => Math.abs(halfWordOffset(a) - halfWordOffset(b)) <= SHIFT_SLOP_HALF_HOPS;
+/** The same distance between two shifts in seconds, each on the clock of its own decoded tile. */
+export const sameShift = (a: number, b: number) => Math.abs(a - b) <= SHIFT_SLOP_HALF_HOPS * H / 2 + SHIFT_EPSILON_SEC;
 export const overlaps = (spans: readonly Span[], from: number, to: number) =>
   spans.some(s => s.startSec < to && s.endSec > from);
 

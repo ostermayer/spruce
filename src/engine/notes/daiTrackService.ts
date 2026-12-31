@@ -28,6 +28,7 @@ import { DAI_MAX_ATTEMPTS, DaiLocalFile } from './daiAlignService';
 import {
   DAI_TRACK_ALIGN_VERSION,
   DaiShowRunSpan,
+  DaiFailedRerun,
   DaiTrackAlignmentRecord,
   DaiTrackTier,
   isUsableTrackVersion,
@@ -83,6 +84,8 @@ export interface DaiTrackServiceDeps {
   contentHash(fileUri: string): Promise<string | null>;
   load(episodeKey: string, contentHash: string): Promise<DaiTrackAlignmentRecord | null>;
   save(record: DaiTrackAlignmentRecord): Promise<void>;
+  /** Counts a failed newer run on the settled row `record`, if that row is still there. */
+  countFailedRerun(record: DaiTrackAlignmentRecord, failed: DaiFailedRerun): Promise<void>;
   apply(record: DaiTrackAlignmentRecord): void;
   /** Loads (from cache or network) and verifies the `dai-track-v1` binary payload. */
   loadTrack(params: {
@@ -383,9 +386,23 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
     const previousEligible =
       settledPrevious !== null &&
       (Boolean(deps.tierBEnabled?.()) || (settledPrevious.tier !== 'B' && !settledPrevious.adLibrarySha256));
+    /** The row as it was read is still the file's: the anchor pass may have replaced it since (ADR-061). */
+    const isPreviousStillThere = async (): Promise<boolean> => {
+      const row = await deps.load(episodeKey, file.contentHash).catch(() => null);
+      return (
+        row !== null &&
+        settledPrevious !== null &&
+        row.status === settledPrevious.status &&
+        row.version === settledPrevious.version &&
+        row.trackSha256 === settledPrevious.trackSha256 &&
+        row.timelineDigest === settledPrevious.timelineDigest &&
+        row.adLibrarySha256 === settledPrevious.adLibrarySha256
+      );
+    };
     /** No new result: the stored one stays in use, and v1 runs when there is none for these ad times (ADR-061). */
-    const keepWhatIsThere = () => {
-      if (settledPrevious !== null && previousEligible) {
+    const keepWhatIsThere = async (): Promise<void> => {
+      if (settledPrevious !== null && previousEligible && (await isPreviousStillThere())) {
+        if (!isCurrentEdition(edition)) return;
         deps.apply(settledPrevious);
         if (settledPrevious.timelineDigest === edition.daiTrack.timelineDigest) return;
       }
@@ -402,14 +419,14 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
       const attempts = Math.max(stored, session?.attempts ?? 0);
       return { key, rerunEdition, attempts, stop: Boolean(session?.permanent) || attempts >= DAI_MAX_ATTEMPTS };
     };
-    const stoppedByFailures = (adLibSha: string): boolean => {
+    const stoppedByFailures = async (adLibSha: string): Promise<boolean> => {
       const { key, attempts, stop } = failuresWith(adLibSha);
       if (settledPrevious === null || !stop) return false;
       failedSessionById.set(key, { attempts, permanent: true });
-      keepWhatIsThere();
+      await keepWhatIsThere();
       return true;
     };
-    if (stoppedByFailures(expectedAdLibSha)) return;
+    if (await stoppedByFailures(expectedAdLibSha)) return;
 
     const storedSettlesTierA = Boolean(
       stored && stored.status !== 'failed' && isTrackSettled(stored, edition, '')
@@ -417,12 +434,12 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
 
     const trackKey = `${episodeKey}|${edition.daiTrack.sha256}`;
     if (unavailableTracks.has(trackKey)) {
-      keepWhatIsThere();
+      await keepWhatIsThere();
       return;
     }
     const retryUntil = trackRetryAfterMs.get(trackKey) ?? 0;
     if (retryUntil > deps.now()) {
-      keepWhatIsThere();
+      await keepWhatIsThere();
       return;
     }
 
@@ -438,7 +455,7 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
     });
     if (expectedTimelineDigest !== edition.daiTrack.timelineDigest) {
       unavailableTracks.add(trackKey);
-      keepWhatIsThere();
+      await keepWhatIsThere();
       return;
     }
 
@@ -493,7 +510,7 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
       if (tierBState === 'cancelled') return;
       if (!verifyInsertionAds) {
         // Tier A is already settled on disk; apply it without re-downloading or re-decoding.
-        if (stored) deps.apply(stored);
+        await keepWhatIsThere();
         if (!tierBDeferredOrRetryable) {
           activeIdentityByFile.set(fileKey, tierAIdentity);
           await deps.deleteCachedTrack?.(episodeKey, edition.daiTrack.sha256).catch(() => {});
@@ -517,13 +534,13 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
       }
       // Network offline / Wi-Fi blocked / transient outage: keep what is there for now,
       // and leave v2 retryable at the next trigger.
-      keepWhatIsThere();
+      await keepWhatIsThere();
       return;
     }
     if (loaded.status === 'unavailable' || loaded.status === 'invalid') {
       unavailableTracks.add(trackKey);
       await deps.deleteCachedTrack?.(episodeKey, edition.daiTrack.sha256).catch(() => {});
-      keepWhatIsThere();
+      await keepWhatIsThere();
       return;
     }
     if (loaded.status !== 'ok') return;
@@ -537,7 +554,7 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
     }
 
     if (!mayGoOn()) return;
-    if (stoppedByFailures(activeAdLibSha)) return;
+    if (await stoppedByFailures(activeAdLibSha)) return;
 
     const maxDecodeRate = deps.maxDecodeMsPerAudioSec ?? 0;
     const minRateSampleSec = deps.minRateSampleSec ?? DEFAULT_MIN_RATE_SAMPLE_SEC;
@@ -647,8 +664,8 @@ export function createDaiTrackService(deps: DaiTrackServiceDeps): DaiTrackServic
       const attempts = before + 1;
       const permanent = record.reason !== 'timeout' || attempts >= DAI_MAX_ATTEMPTS;
       failedSessionById.set(key, { attempts, permanent });
-      await deps.save({ ...settledPrevious, failedRerun: { edition: rerunEdition, attempts } }).catch(() => {});
-      if (isRunStillCurrent()) keepWhatIsThere();
+      await deps.countFailedRerun(settledPrevious, { edition: rerunEdition, attempts }).catch(() => {});
+      if (isRunStillCurrent()) await keepWhatIsThere();
       return;
     }
 

@@ -145,6 +145,11 @@ const UPSERT_TRACK_SQL = `INSERT INTO dai_track_alignments (${TRACK_COLUMNS}) VA
     dai_track_alignments.status IN ('aligned', 'divergent')
   )`;
 
+/** Only on the row it belongs to: one deleted or replaced meanwhile must not come back. */
+const COUNT_FAILED_RERUN_SQL = `UPDATE dai_track_alignments SET reason = ?, attempts = ?, updated_at = ?
+  WHERE episode_key = ? AND content_hash = ? AND version = ? AND track_sha256 = ? AND timeline_digest = ?
+    AND ad_library_sha256 = ? AND status = ?`;
+
 const PRUNE_TRACK_SQL = `DELETE FROM dai_track_alignments WHERE rowid IN
   (SELECT rowid FROM dai_track_alignments ORDER BY updated_at DESC LIMIT -1 OFFSET ?)`;
 
@@ -267,15 +272,31 @@ export async function upsertDaiTrackAlignmentRow(db: NotesDatabase, r: DaiTrackA
     r.version,
     r.tier,
     r.status,
-    r.failedRerun?.edition ?? r.reason ?? null,
+    r.reason ?? null,
     r.coverage,
     JSON.stringify(r.adSegments),
     JSON.stringify(r.possibleAdSegments),
     JSON.stringify(r.showRuns),
-    r.failedRerun?.attempts ?? r.attempts,
+    r.attempts,
     r.updatedAt,
   ]);
   await db.runAsync(PRUNE_TRACK_SQL, [DAI_ALIGNMENT_ROWS_KEPT]);
+}
+
+/** Counts a newer run that failed beside the settled result `r`, when that is still the file's row. */
+export async function countFailedRerun(db: NotesDatabase, r: DaiTrackAlignmentRecord, failed: DaiFailedRerun, now: number): Promise<void> {
+  await db.runAsync(COUNT_FAILED_RERUN_SQL, [
+    failed.edition,
+    failed.attempts,
+    now,
+    r.episodeKey,
+    r.contentHash,
+    r.version,
+    r.trackSha256,
+    r.timelineDigest,
+    r.adLibrarySha256,
+    r.status,
+  ]);
 }
 
 export async function selectDaiTrackAlignmentRow(

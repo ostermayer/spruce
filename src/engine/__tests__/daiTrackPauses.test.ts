@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { alignDaiTrack, TrackInput } from '../playback/daiTrack';
+import { DAI_FP_HOP_SEC } from '../playback/daiFingerprint';
 import { Hit, sameThroughout } from '../playback/daiTrackProbes';
 import type { TrackReader } from '../playback/daiTrackReader';
 import { decodeLimitSec } from '../notes/daiTrackService';
@@ -136,7 +137,7 @@ describe('a shared ad at the edge of the file', () => {
   it('is skipped without new audio after it (review 2: Neon F3)', async () => {
     const server = cut(a, b, ad(30));
     const adEnd = server.durationSec;
-    for (const [offSec, extraSec] of [[0, 0], [0, 0.192], [0, 0.448], [0.9, 0.448], [0.9, 1.344]]) {
+    for (const [offSec, extraSec] of [[0, 0], [0, 0.192], [0, 0.448], [0.9, 0.448], [0.9, 1.344], [1, 1.472], [0.9, 0], [-0.9, 0]]) {
       const local = cut(a, b, ad(30), ...(extraSec ? [ad(extraSec, 77)] : []));
       const input = trackFixture(server, local);
       input.reference.trackDurationSec = adEnd;
@@ -230,6 +231,38 @@ describe('a wrong server cue', () => {
       input.reference.ads = [{ startSec, endSec }];
       for (const gap of await autosOf(input)) {
         assert.ok(ads.some(([from, to]) => gap.startSec >= from && gap.endSec <= to), `${name}: ${JSON.stringify(gap)}`);
+      }
+    }
+  });
+
+  it('never skips show that ends in a clip the ad break repeats (review 2: Carbon F2)', async () => {
+    const speech: CutPart = { block: 0, toSec: 168 }, clip = ad(16, 75), last = ad(12, 76);
+    for (const endSec of [212, 228]) {
+      const input = trackFixture(cut(speech, clip, clip, last, b), cut(speech, clip, last, b));
+      input.reference.ads = [{ startSec: 160, endSec }];
+      for (const gap of await autosOf(input)) {
+        assert.ok(gap.startSec >= 184 && gap.endSec <= 196, `${endSec}: ${JSON.stringify(gap)}`);
+      }
+    }
+  });
+
+  it('never skips show that runs over two decoder tiles with other clocks (review 2: Carbon F3)', async () => {
+    const lastShow = { block: 1, toSec: 6 }, rest = { block: 1, fromSec: 6 };
+    for (const cueSec of [157.5, 158, 159]) {
+      for (const sign of [1, -1]) {
+        const [server, local] = [71, 72].map(seed => cut(a, lastShow, ad(AD, seed), rest));
+        const input = trackFixture(server, local);
+        input.reference.ads = [{ startSec: cueSec, endSec: 186 + AD }];
+        const { decode } = input;
+        // Each tile starts almost half a word off the grid, early ones the other way than late ones,
+        // and only the phase half a word off on the other side agrees.
+        input.decode = async (at, ...limits) => {
+          if (at === 0) return decode(at, ...limits);
+          const late = at < 150 === sign > 0;
+          const window = await decode(at + (late ? DAI_FP_HOP_SEC : -DAI_FP_HOP_SEC), ...limits);
+          return { ...window, startSec: at + (late ? 0.49 : -0.499) * DAI_FP_HOP_SEC };
+        };
+        for (const gap of await autosOf(input)) assert.ok(gap.startSec >= 186, `${cueSec} ${sign}: ${JSON.stringify(gap)}`);
       }
     }
   });

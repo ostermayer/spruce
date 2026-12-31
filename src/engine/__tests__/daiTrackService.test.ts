@@ -1,10 +1,26 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
 
 import { lookupUpdate } from '../notes/adTimesMaps';
 import { createAdTimesService } from '../notes/adTimesService';
 import { DAI_MAX_ATTEMPTS, DaiLocalFile } from '../notes/daiAlignService';
-import { DAI_TRACK_ALIGN_VERSION, DaiTrackAlignmentRecord } from '../notes/daiAlignmentRows';
+import {
+  AlignedAdTimes,
+  countFailedRerun,
+  DAI_TRACK_ALIGN_VERSION,
+  DaiAlignmentRecord,
+  DaiTrackAlignmentRecord,
+  saveOverOtherTrackRow,
+  selectAllSettledDaiRows,
+  selectDaiTrackAlignmentRow,
+  upsertDaiTrackAlignmentRow,
+  withAlignedRecords,
+  withV1InCharge,
+} from '../notes/daiAlignmentRows';
+import { migrateNotesDatabase, NotesBindValue, NotesDatabase } from '../notes/notesSchema';
+import { DAI_ALIGN_VERSION } from '../playback/daiAlignment';
+import { alignedFileKey } from '../playback/smartSkip';
 import { DAI_TIER_B_ENABLED, DAI_TRACK_V2_ENABLED } from '../notes/daiFlags';
 import {
   BinaryFetchLike,
@@ -499,6 +515,17 @@ interface TrackHarness {
   };
 }
 
+function nodeNotesDatabase(db: DatabaseSync): NotesDatabase {
+  return {
+    execAsync: async (source) => {
+      db.exec(source);
+    },
+    runAsync: async (source, params) => ({ changes: Number(db.prepare(source).run(...params).changes) }),
+    getFirstAsync: async <T>(source: string, params: NotesBindValue[]) => (db.prepare(source).get(...params) as T | undefined) ?? null,
+    getAllAsync: async <T>(source: string, params: NotesBindValue[]) => db.prepare(source).all(...params) as T[],
+  };
+}
+
 function makeTrackHarness(cut: Cut = listenerCut, stored = new Map<string, DaiTrackAlignmentRecord>()): TrackHarness {
   const dec = fakeDecoder(cut);
   const { cache } = makeMemoryCache();
@@ -547,6 +574,11 @@ function makeTrackHarness(cut: Cut = listenerCut, stored = new Map<string, DaiTr
       if (h.state.saveShouldFail) throw new Error('disk full');
       h.saved.push(rec);
       stored.set(`${rec.episodeKey}|${rec.contentHash}`, rec);
+    },
+    countFailedRerun: async (rec, failedRerun) => {
+      const key = `${rec.episodeKey}|${rec.contentHash}`;
+      const row = stored.get(key);
+      if (row?.timelineDigest === rec.timelineDigest) stored.set(key, { ...row, failedRerun, updatedAt: clock });
     },
     apply: (rec) => h.applied.push(rec),
     loadTrack: async ({ episodeKey, descriptor, expectedTimelineDigest, mayFetchNetwork, shouldStop }) => {
@@ -1201,7 +1233,7 @@ describe('DAI full-track: daiTrackService worker', () => {
       const kept = stored.get(`${EP_KEY}|${HASH}`)!;
       if (fails) {
         const { failedRerun, ...result } = kept;
-        assert.deepEqual(result, old);
+        assert.deepEqual(result, { ...old, updatedAt: kept.updatedAt });
         assert.equal(failedRerun?.attempts, 1);
         assert.deepEqual(h.applied, [old]);
       } else {
@@ -1249,8 +1281,10 @@ describe('DAI full-track: daiTrackService worker', () => {
       const ran: boolean[] = [];
       for (let i = 0; i < DAI_MAX_ATTEMPTS + 2; i += 1) ran.push(await session(20));
       assert.deepEqual(ran, [true, true, true, false, false]);
-      const { failedRerun, ...result } = stored.get(rowKey)!;
-      assert.deepEqual(result, old);
+      const { failedRerun, updatedAt, ...result } = stored.get(rowKey)!;
+      const { updatedAt: before, ...kept } = old;
+      assert.deepEqual(result, kept);
+      assert.ok(updatedAt > before, 'a row in use is not pruned as an old one (review 2: GLM F2)');
 
       // Failures of another edition, or of an older version, do not count.
       stored.set(rowKey, { ...old, failedRerun: { ...failedRerun!, edition: 'other' } });
@@ -1300,6 +1334,91 @@ describe('DAI full-track: daiTrackService worker', () => {
         }
         assert.deepEqual(runs, [1, 1, 1, 0, 0], `${status} ${reason}`);
         assert.equal(stored.get(rowKey)?.failedRerun?.attempts, DAI_MAX_ATTEMPTS);
+      }
+    }
+  });
+
+  it('never puts a kept result back over the anchor result that replaced it meanwhile (review 2: Carbon F5, GLM F1)', async () => {
+    const segment = (startSec: number) => [{ startSec, endSec: startSec + 40, confidence: 0.92, source: 'ai' as const }];
+    const key = alignedFileKey(EP_KEY, HASH);
+    const old: DaiTrackAlignmentRecord = {
+      episodeKey: EP_KEY,
+      contentHash: HASH,
+      trackSha256: encodedServer.descriptor.sha256,
+      timelineDigest: '9'.repeat(64),
+      adLibrarySha256: '',
+      version: 2,
+      tier: 'A',
+      status: 'aligned',
+      coverage: 0.99,
+      adSegments: segment(160),
+      possibleAdSegments: [],
+      showRuns: [],
+      attempts: 1,
+      updatedAt: 1,
+    };
+    const anchors: DaiAlignmentRecord = {
+      episodeKey: EP_KEY,
+      contentHash: HASH,
+      anchorsId: 'a'.repeat(64),
+      version: DAI_ALIGN_VERSION,
+      status: 'aligned',
+      coverage: 0.99,
+      adSegments: segment(180),
+      possibleAdSegments: [],
+      attempts: 1,
+      updatedAt: 2,
+    };
+    for (const when of ['track read', 'decode', 'just before the save'] as const) {
+      for (const outcome of ['unavailable', 'deferred', 'budget'] as const) {
+        if (outcome !== 'budget' && when !== 'track read') continue;
+        const db = nodeNotesDatabase(new DatabaseSync(':memory:'));
+        await migrateNotesDatabase(db);
+        await upsertDaiTrackAlignmentRow(db, old);
+        let maps: AlignedAdTimes = withAlignedRecords(
+          { alignedAdSegmentsByFile: {}, alignedPossibleAdSegmentsByFile: {}, divergentFiles: {} },
+          await selectAllSettledDaiRows(db)
+        );
+        assert.equal(maps.alignedAdSegmentsByFile[key][0].startSec, 160);
+        let replaced = false;
+        /** What the anchor pass does with a result for the current ad times. */
+        const replace = async (at: typeof when) => {
+          if (at !== when || replaced) return;
+          replaced = true;
+          assert.equal(await saveOverOtherTrackRow(db, anchors, encodedServer.descriptor.timelineDigest), true);
+          maps = withV1InCharge(maps, anchors);
+        };
+        const h = makeTrackHarness(listenerCut);
+        const { decode, loadTrack } = h.deps;
+        h.deps.load = (episodeKey, hash) => selectDaiTrackAlignmentRow(db, episodeKey, hash);
+        h.deps.save = (record) => upsertDaiTrackAlignmentRow(db, record);
+        h.deps.countFailedRerun = async (record, failed) => {
+          await replace('just before the save');
+          await countFailedRerun(db, record, failed, 3);
+        };
+        h.deps.apply = (record) => { maps = withAlignedRecords(maps, [record]); };
+        h.deps.loadTrack = async (params) => {
+          await replace('track read');
+          return outcome === 'budget' ? loadTrack(params) : { status: outcome };
+        };
+        h.deps.decode = async (...args) => {
+          await replace('decode');
+          return decode(...args);
+        };
+        h.deps.maxDecodedSec = 20;
+        const service = createDaiTrackService(h.deps);
+        service.noteFile(FILE);
+        service.noteEdition(makeEdition());
+        await service.idle();
+        const name = `${when}, ${outcome}`;
+        assert.equal(replaced, true, name);
+        assert.equal(maps.alignedAdSegmentsByFile[key][0].startSec, 180, `${name}: in the maps`);
+        assert.equal(await selectDaiTrackAlignmentRow(db, EP_KEY, HASH), null, `${name}: on disk`);
+        const relaunched = withAlignedRecords(
+          { alignedAdSegmentsByFile: {}, alignedPossibleAdSegmentsByFile: {}, divergentFiles: {} },
+          await selectAllSettledDaiRows(db)
+        );
+        assert.equal(relaunched.alignedAdSegmentsByFile[key][0].startSec, 180, `${name}: after a restart`);
       }
     }
   });

@@ -66,7 +66,9 @@ import { CachedAdTimestamps, deleteEpisodeAdTimestampsRow, selectCachedAdTimesta
 import {
   AnyDaiAlignmentRecord,
   DaiAlignmentRecord,
+  DaiFailedRerun,
   DaiTrackAlignmentRecord,
+  countFailedRerun,
   deleteAlignedDaiRows,
   saveOverOtherTrackRow,
   selectAllSettledDaiRows,
@@ -1369,6 +1371,10 @@ export const NotesStorage = {
 
   async saveDaiTrackAlignment(record: DaiTrackAlignmentRecord): Promise<void> {
     await runSerialized(async () => upsertDaiTrackAlignmentRow(await getNotesDb(), record));
+  },
+
+  async countFailedDaiRerun(record: DaiTrackAlignmentRecord, failed: DaiFailedRerun): Promise<void> {
+    await runSerialized(async () => countFailedRerun(await getNotesDb(), record, failed, Date.now()));
   },
 
   /** Every aligned file's ad times (v1 and v2), for the player's maps at launch. */

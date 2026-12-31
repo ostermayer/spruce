@@ -6,6 +6,7 @@ import { lookupUpdate } from '../notes/adTimesMaps';
 import { upsertAdTimestampsRow } from '../notes/adTimestampRows';
 import { createDaiAlignService, DAI_MAX_ATTEMPTS, DaiAlignServiceDeps, DaiLocalFile } from '../notes/daiAlignService';
 import {
+  countFailedRerun,
   DAI_ALIGNMENT_ROWS_KEPT,
   DAI_TRACK_ALIGN_VERSION,
   DaiAlignmentRecord,
@@ -262,9 +263,14 @@ describe('Notes database: DAI alignments (schemas 10, 11 and 12)', () => {
     await upsertDaiTrackAlignmentRow(db, trackRecord({ version: 2, contentHash: other, status: 'divergent', adSegments: [], possibleAdSegments: [] }));
     await upsertDaiTrackAlignmentRow(db, trackRecord({ status: 'failed', reason: 'budget', adSegments: [], possibleAdSegments: [] }));
     const failedRerun = { edition: 'v3|track|times|', attempts: 2 };
-    await upsertDaiTrackAlignmentRow(db, trackRecord({ version: 2, failedRerun }));
+    const row = trackRecord({ version: 2 });
+    await countFailedRerun(db, { ...row, timelineDigest: '7'.repeat(64) }, failedRerun, row.updatedAt + 1);
+    await countFailedRerun(db, trackRecord({ version: 2, contentHash: 'e'.repeat(64) }), failedRerun, row.updatedAt + 1);
+    assert.deepEqual(await selectDaiTrackAlignmentRow(db, KEY, HASH), row, 'the count of another row is dropped');
+    assert.equal(await selectDaiTrackAlignmentRow(db, KEY, 'e'.repeat(64)), null, 'and makes no row');
+    await countFailedRerun(db, row, failedRerun, row.updatedAt + 1);
     const kept = await selectDaiTrackAlignmentRow(db, KEY, HASH);
-    assert.deepEqual([kept?.version, kept?.status, kept?.failedRerun], [2, 'aligned', failedRerun]);
+    assert.deepEqual(kept, { ...row, attempts: 2, updatedAt: row.updatedAt + 1, failedRerun });
     const before = await loaded();
     assert.equal(before.alignedAdSegmentsByFile[alignedFileKey(KEY, HASH)][0].startSec, 12.3);
     assert.equal(before.divergentFiles[alignedFileKey(KEY, other)], true);

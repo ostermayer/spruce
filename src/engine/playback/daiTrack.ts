@@ -7,7 +7,7 @@ import { DAI_FP_BITS_PER_FRAME as BITS, DAI_FP_HOP_SEC as H, wordErrors } from '
 import { DaiAlignStop, DaiFailReason } from './daiSearch';
 import { ShowRun, showRun } from './daiTrackEdges';
 import { tailRun } from './daiTrackTail';
-import { findRuns, halfWordOffset, Hit, interiorVeto, MANUAL_SEC, overlaps, sameHalfWordOffset, sameThroughout, shift } from './daiTrackProbes';
+import { findRuns, Hit, interiorVeto, MANUAL_SEC, overlaps, sameShift, sameThroughout, shift } from './daiTrackProbes';
 import { ReferenceTrack, ServerAdSpan, Span, TrackInput, TrackReader } from './daiTrackReader';
 
 export type { TrackInput, ReferenceTrack, ServerAdSpan, InsertionEvidenceInput } from './daiTrackReader';
@@ -77,11 +77,12 @@ interface SlotAdMatch {
   locEndSec: number;
   refStartSec: number;
   refEndSec: number;
-  /** Listener offset in half words, as `halfWordOffset` gives it for a probe. */
-  offset: number;
+  /** How much later the listener has it, on the clock of the tile that matched. */
+  shiftSec: number;
 }
 
-const continuesHit = (m: SlotAdMatch, hit: Hit) => sameHalfWordOffset(m.offset, halfWordOffset(hit));
+/** How much later the listener has a probe's audio, on the clock of its tile. */
+const movedBy = (reader: TrackReader, hit: Hit) => shift(hit) + reader.clockOffset(hit.k);
 
 /**
  * Finds ordered non-overlapping listener audio stretches inside `raw` that verbatim match the
@@ -105,6 +106,8 @@ async function matchServerSlotAdWords(
 
   const matches: SlotAdMatch[] = [];
   let minRefW = refS;
+  /** The end of the last match: the next one may not reach back into it. */
+  let minLocW = locS;
   let k = locS;
 
   const minCompared = Math.ceil(SLOT_AD_MATCH_WORDS * SLOT_AD_MIN_ACTIVE_SHARE);
@@ -143,7 +146,7 @@ async function matchServerSlotAdWords(
     for (let i = 0; i < count; i += 1) {
       const kw = startK + i;
       const rw = kw + d;
-      if (kw < locS || kw >= locE || rw < minRefW || rw >= refE) break;
+      if (kw < minLocW || kw >= locE || rw < minRefW || rw >= refE) break;
       if (ref.quiet[rw] && lq[kw]) continue;
       errs += wordErrors(ref.words[rw], phase[kw]);
       compared += 1;
@@ -171,13 +174,15 @@ async function matchServerSlotAdWords(
       continue;
     }
     const d = bestR - k;
+    // The window can begin in the tile before the one it matched in, so its middle tells the clock.
+    const shiftSec = (bestP / 2 - d) * H + reader.clockOffset(k + SLOT_AD_MATCH_WORDS / 2);
     let extStart = k;
-    while (extStart > locS && extStart + d > minRefW) {
-      const step = Math.min(SLOT_AD_EXTEND_WINDOW, extStart - locS, extStart + d - minRefW);
+    while (extStart > minLocW && extStart + d > minRefW) {
+      const step = Math.min(SLOT_AD_EXTEND_WINDOW, extStart - minLocW, extStart + d - minRefW);
       if (windowBer(extStart - step, bestP, d, step) <= SLOT_AD_EXTEND_BER) extStart -= step;
       else break;
     }
-    while (extStart > locS && extStart + d > minRefW) {
+    while (extStart > minLocW && extStart + d > minRefW) {
       const kw = extStart - 1;
       const rw = kw + d;
       if (ref.quiet[rw] && quiet[bestP][kw]) { extStart -= 1; continue; }
@@ -270,8 +275,9 @@ async function matchServerSlotAdWords(
       const refStartSec = Math.max(slot.startSec, (subS + d) * H);
       const refEndSec = Math.min(slot.endSec, (subE + d) * H);
       if (locEndSec - locStartSec >= DAI_MIN_AD_SEC) {
-        matches.push({ locStartSec, locEndSec, refStartSec, refEndSec, offset: bestP - 2 * d });
+        matches.push({ locStartSec, locEndSec, refStartSec, refEndSec, shiftSec });
         minRefW = subE + d;
+        minLocW = subE;
         k = subE;
         acceptedAny = true;
       }
@@ -329,24 +335,25 @@ async function classifyUnaccountedSpan(
 /** The listener has the server's audio over the whole slot, so its cues are as right here as there. */
 function sharedEndToEnd(reader: TrackReader, raw: Span, slot: ServerAdSpan, hit: Hit | undefined): boolean {
   if (!hit) return false;
-  const moved = shift(hit) + reader.clockOffset(hit.k);
-  if (Math.abs(raw.startSec - slot.startSec - moved) > SHARED_CLOCK_SEC) return false;
-  if (Math.abs(raw.endSec - slot.endSec - moved) > SHARED_CLOCK_SEC) return false;
-  // No margin is kept at the file's own start and end, so no new audio may stand there.
+  const moved = movedBy(reader, hit);
+  // The server's audio ends where its track ends, whatever length the ad times name.
   const slotEnd = slot.endSec === reader.ref.durationSec ? reader.ref.trackDurationSec ?? slot.endSec : slot.endSec;
+  if (Math.abs(raw.startSec - slot.startSec - moved) > SHARED_CLOCK_SEC) return false;
+  if (Math.abs(raw.endSec - slotEnd - moved) > SHARED_CLOCK_SEC) return false;
+  // No margin is kept at the file's own start and end, so no new audio may stand there.
   if (raw.startSec === 0 && slot.startSec + moved > H) return false;
   if (raw.endSec === reader.fileSec && raw.endSec - slotEnd - moved > H) return false;
   const last = Math.min(reader.ref.words.length, reader.ready.length - hit.k + hit.r);
-  return sameThroughout(reader, hit, Math.ceil(slot.startSec / H), Math.min(last, Math.floor(slot.endSec / H)));
+  return sameThroughout(reader, hit, Math.ceil(slot.startSec / H), Math.min(last, Math.floor(slotEnd / H)));
 }
 
 /**
  * All but `DAI_V2_SLOT_SLACK_SEC` of the server's slot continues the audio shared at this cue. A part at
  * another offset does not count: something was put in between, perhaps where the show really ends.
  */
-function holdsWholeSlot(matches: readonly SlotAdMatch[], slot: ServerAdSpan, cue: Hit): boolean {
+function holdsWholeSlot(matches: readonly SlotAdMatch[], slot: ServerAdSpan, cueShiftSec: number): boolean {
   const held = matches
-    .filter(m => continuesHit(m, cue))
+    .filter(m => sameShift(m.shiftSec, cueShiftSec))
     .reduce((sum, m) => sum + m.refEndSec - m.refStartSec, 0);
   return size(slot) - held <= DAI_V2_SLOT_SLACK_SEC;
 }
@@ -386,7 +393,7 @@ async function authorizeKnownSlot(
     return [{ ...base, startSec: start, endSec: end, kind: 'knownSlotAd', action: 'auto', ...(sponsor ? { sponsor } : {}) }];
   }
   const matches = await matchServerSlotAdWords(reader, raw, slot);
-  const inDoubt = (hit: Hit | undefined) => (hit && !holdsWholeSlot(matches, slot, hit) ? hit : undefined);
+  const inDoubt = (hit: Hit | undefined) => (hit && !holdsWholeSlot(matches, slot, movedBy(reader, hit)) ? hit : undefined);
   const doubtful: typeof sharedPastCue = { start: inDoubt(sharedPastCue.start), end: inDoubt(sharedPastCue.end) };
   const sharedHits = [doubtful.start, doubtful.end].filter((hit): hit is Hit => hit !== undefined);
 
@@ -425,7 +432,7 @@ async function authorizeKnownSlot(
   const mayBeShow = (m: SlotAdMatch | undefined) =>
     m !== undefined &&
     m.locEndSec - m.locStartSec < DAI_SHARED_AD_MIN_SEC &&
-    sharedHits.some(hit => continuesHit(m, hit));
+    sharedHits.some(hit => sameShift(m.shiftSec, movedBy(reader, hit)));
   const unmatchedBySlot: (UnmatchedCandidate | null)[] = [];
   let totalUnmatchedLoc = 0;
   let totalUnmatchedRef = 0;
