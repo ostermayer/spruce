@@ -84,6 +84,7 @@ import {
 } from '../../engine/playback/transcriptFollow';
 import { BackToNowButton } from '../../components/transcript/BackToNowButton';
 import { EpisodeTranscriptList } from '../../components/transcript/EpisodeTranscriptList';
+import { playLanded } from '../../components/transcript/landedPlay';
 import { useTranscriptFollow } from '../../components/transcript/useTranscriptFollow';
 
 type DetailSection = 'notes' | 'chapters' | 'transcript' | 'bookmarks';
@@ -676,13 +677,13 @@ export default function EpisodeDetailScreen() {
       const playingSec = isCurrent ? playingSecOf(ms / 1000) : null;
       if (isCurrent && playingSec === null) return jumpToTimestamp(ms);
       try {
-        if (playingSec === null) {
-          await playEpisode(resolvedEpisodeId, { startPositionMs: ms, warmVideoLookup: true });
-        } else {
-          // Seeks in place, and plays on when paused.
-          await playLibraryEpisodeAt(resolvedEpisodeId, Math.round(playingSec * 1000), getPlayIntentMark());
-        }
-        await afterPlay(openPlayer);
+        const landed = await playLanded(resolvedEpisodeId, () =>
+          playingSec === null
+            ? playEpisode(resolvedEpisodeId, { startPositionMs: ms, warmVideoLookup: true })
+            : // Seeks in place, and plays on when paused.
+              playLibraryEpisodeAt(resolvedEpisodeId, Math.round(playingSec * 1000), getPlayIntentMark())
+        );
+        if (landed) await afterPlay(openPlayer);
       } catch (err) {
         Alert.alert('Playback Error', err instanceof Error ? err.message : String(err));
       }
@@ -707,8 +708,10 @@ export default function EpisodeDetailScreen() {
         .then(() => (isPlaying ? undefined : afterPlay(stayHere)))
         .catch(() => {});
     } else {
-      playEpisode(episode.id, { warmVideoLookup: true })
-        .then(() => afterPlay(openPlayer))
+      playLanded(episode.id, () => playEpisode(episode.id, { warmVideoLookup: true }))
+        .then((landed) => {
+          if (landed) return afterPlay(openPlayer);
+        })
         .catch((err) =>
           Alert.alert('Playback Error', err instanceof Error ? err.message : String(err))
         );

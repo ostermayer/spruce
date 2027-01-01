@@ -341,6 +341,43 @@ describe('after Play on the transcript', () => {
   });
 });
 
+describe('a play that the listener replaced', () => {
+  const store = create(() => ({ playback: { currentEpisodeId: 'old' as string } }));
+  const { playLanded } = loadApp('components/transcript/landedPlay.ts', {
+    'store/usePineStore': { usePineStore: store, getMeasuredDurationMs: () => 0 },
+    'engine/notes/notesService': {},
+  }, {}) as { playLanded: (id: string, play: () => Promise<boolean | void>) => Promise<boolean> };
+  const commit = (id: string) => store.setState({ playback: { currentEpisodeId: id } });
+  const deferred = () => {
+    let end!: () => void;
+    const play = new Promise<void>((resolve) => { end = resolve; });
+    return { play: () => play, end };
+  };
+
+  it('does not land, before or after the newer one started', async () => {
+    for (const newerFirst of [false, true]) {
+      commit('old');
+      const [first, second] = [deferred(), deferred()];
+      const results = [playLanded('one', first.play), playLanded('one', second.play)];
+      const endSecond = () => { commit('one'); second.end(); };
+      if (newerFirst) endSecond();
+      first.end();
+      assert.equal(await results[0], false);
+      if (!newerFirst) endSecond();
+      assert.equal(await results[1], true);
+    }
+  });
+
+  it('does not land when another episode plays, or the play says it was replaced', async () => {
+    commit('two');
+    assert.equal(await playLanded('one', async () => {}), false);
+    commit('one');
+    assert.equal(await playLanded('one', async () => false), false);
+    assert.equal(await playLanded('one', async () => true), true);
+    await assert.rejects(playLanded('one', async () => { throw new Error('offline'); }), /offline/);
+  });
+});
+
 describe('the two screens that follow', () => {
   const read = (rel: string) => fs.readFileSync(path.join(SRC, rel), 'utf8');
 
@@ -350,6 +387,7 @@ describe('the two screens that follow', () => {
     assert.equal((note.match(/followOrOpenPlayer\)/g) ?? []).length, 2, 'Play and a line');
     const episode = read('app/episode/[id].tsx');
     assert.equal((episode.match(/afterPlay\(openPlayer\)/g) ?? []).length, 2, 'Play and a line');
+    assert.equal((episode.match(/if \(landed\) (await|return) afterPlay\(openPlayer\)/g) ?? []).length, 2, 'only a play that landed');
     assert.equal((episode.match(/onPlayAtMs=\{playCue\}/g) ?? []).length, 1);
   });
 
