@@ -164,6 +164,12 @@ All companion apps and platforms (iPhone, iPad, Android, CarPlay, Apple Watch, a
 
 The transcript moves with the audio, line by line.
 
+- **Step 1 is done (2027-01-01, ADR-065):** both transcripts (Notes, and the publisher's on the episode page) follow when they share one timeline with the playing file: the lengths match and the DAI alignment does not call the file another cut. Otherwise nothing changes.
+- **Step 2 is open:** follow in a file with other ads, with a `TranscriptClock` made from the DAI alignment (`transcriptFollow.ts`). Drawing only the lines near the screen is open too (see "List virtualization").
+- Still to check on a device: the scrolling in a long episode, VoiceOver, TalkBack and Reduce Motion.
+
+The plan:
+
 - It starts when you press Play on an episode's Transcript tab, and when you open the Transcript tab of the episode that is already playing.
 - The current line is highlighted and stays in view. Scrolling by hand stops the following; one tap on "Back to now" starts it again. Tapping a line plays from there.
 - It follows seeks, speed changes, Smart Speed and Smart Skip. Ads are not in the transcript, so the last line before an ad stays marked while an ad plays.

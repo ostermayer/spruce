@@ -369,6 +369,23 @@ Audio that continues past a cue of the first kind, and what lies beside it, is s
 - `playerGestures.ts`: `resolvePlayerTapZone(x, stageWidth, edgeRatio = 0.35)` returns `'left' | 'center' | 'right'` (`PlayerTapZone`) for tap-to-skip and double-tap play/pause.
 - `src/engine/utils/playbackDisplay.ts`: `resolveScrubberDurationMs` (player scrubber) and `isUntimedTranscript` (episode screen).
 
+## Following a transcript
+
+`transcriptFollow.ts` and `transcriptFollowState.ts` are pure; the React part is `src/components/transcript/`. ADR-065 has the reasons.
+
+| Part | Role |
+|---|---|
+| `TranscriptClock`, `toTranscriptSec`, `toPlayingSec` | Spans that map playing time to transcript time and back. Only `IDENTITY_CLOCK` is made today. Playing time between two spans is audio the transcript leaves out: it maps to just before the next span. |
+| `noteTranscriptClock` | Identity when `doesEpisodeAdDurationMatch` accepts the note's `measuredDurationSec` and the measured playing length, and the file is not another cut. Else null. |
+| `publisherTranscriptClock` | Identity when the cues are timed and the last one ends at most 2 s after and at most 30 s before the measured playing length, and the file is not another cut. Else null. |
+| `transcriptLines`, `activeLineIndex`, `activeRow` | Sorts the usable starts once, then finds the last line that started by binary search. A line counts 0.1 s early, because a seek can land just before it. |
+| `reduceFollow`, `followView` | `following`, `browsing` (after a drag) or `target` (a jump chose a place), and what that means for scrolling and the button. |
+| `playingFile.ts` | The measured length (`getMeasuredDurationMs`; 0 for alternate media and inline YouTube) and Smart Skip's verdict on the download (`isPlayingDownloadDivergent`). Every playing episode counts as its download, because the store does not expose which one plays. That can only refuse to follow. |
+| `useTranscriptFollow` | Subscribes to the row index, never to the position, and only while the tab is open, the screen focused and the app active. |
+| `useTranscriptScroll`, `useMotionPreferences` | Puts the row a quarter of the way down the view. Reduce Motion: a jump. Screen reader: only when the button is tapped. |
+
+A null clock means no highlight, no button and no message. The length is known only after playback starts, so Play or a tapped line on a transcript that could fit waits for it up to 4 s (`waitForPlayingLength`), then stays or opens the player. Leaving the screen ends the wait.
+
 ## Show notes
 
 The player's Notes tab and the episode screen's Notes section show the same document. Both call `useShowNotes(episode, maxDurationMs, positionMs)` (`src/components/useShowNotes.ts`) and render `ShowNotesView` (`src/components/ShowNotesView.tsx`). Each screen passes its own text, link and timestamp styles and its own press handlers (open URL, seek).
@@ -448,6 +465,8 @@ Dan, 2026-12-16: "we want the app to have the video in the area it would actuall
 - `src/engine/__tests__/native.test.ts`: stale player events (NAT-02), the sample tap (NAT-04), Android video Voice Boost (NAT-08), fallback leveler volume (NAT-11).
 - `src/engine/__tests__/engine.test.ts`: `silenceTrimmer` (soft onsets, NAT-23, quiet, normal and noisy masters, floor lock-out, breaths, cooldown, reset, the cooldown through `reset()` and `resetForSeek()`, digital silence, the 4 s boost cap (also for a boost the player lost), speech between two boosts after a stall, stale levels or a refused boost, Android 8-bit frames, empty buffers, frame gaps, jittery 300 ms frames, gap wakes, stalls, refused boosts, broken wake clocks, unknown levels, time saved), `voiceBoost`, `smartSkip` detectors and lookups, `chapterNavigation`, `resolvePlayerTapZone`, `clampSpeedForMediaType`.
 - `src/engine/__tests__/inlineYoutube.test.ts`: time mapping both ways (round trips across chapters, audio the video lacks), the embed page and its messages, the session on a fake player bridge (start, reports, Audio Only, background, leaving, the podcast resumed elsewhere, the end, handoff, another episode), every fallback (errors 101, 150, 153, 2, 5, 100, a failed page, the load timeout), and the tab rules (no Artwork tab, a Video tab only for a known video, the default tab, the poster's label).
+- `src/engine/__tests__/transcriptFollow.test.ts`: when a transcript may be followed, the current line (gaps, unsorted, equal and broken starts, 5,000 lines), a clock with an ad in it, and the follow state.
+- `src/engine/__tests__/transcriptFollowScreen.test.ts`: the follow hook and the episode's list mounted in Node: no render on a tick, two rows on a new line, drag, button, Reduce Motion, screen reader, a covered screen, and Play that stays, opens the player or is left.
 - `src/engine/__tests__/notes.test.ts`: ad segment normalization and DAI audio-hash lookups.
 - `src/engine/__tests__/adTimes.test.ts`: free ad times (see [notes.md](notes.md#tests)), including a partial then a final reaching `resolveFallbackEpisodeAdSegments` and `findSmartSkipTarget` with the playhead inside the ad, and the length rule kept.
 - `src/engine/__tests__/daiTrackPauses.test.ts`: full-track edges near pauses, fades, silence and drones, wrong server cues, a short outro after the last ad, and decode work in a soft-spoken episode.

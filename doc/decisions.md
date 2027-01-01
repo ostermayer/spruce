@@ -1099,3 +1099,24 @@ Date: 2026-12-31. Changes ADR-039.
 - Only synthetic levels were tested. The listening tests in modules/playback.md are still to do on a phone.
 - The decision still follows the audio by one meter frame. A higher boost makes a clipped first syllable easier to hear until stage 2.
 - An older version on a second phone ignores a show's Smart Speed setting. If both phones edit the show at the same revision, the explicit choice wins.
+
+## ADR-065: A transcript follows the audio only when its times fit the playing file
+
+Date: 2027-01-01. (ADR-064 is on another branch.)
+
+**Context.** The Transcript tab should move with the audio. Many shows put different ads into each download, so a transcript's times can be wrong for the listener's own file, by minutes. A highlight on the wrong line is worse than none.
+
+**Decision.**
+- Every lookup goes through a `TranscriptClock` between playing time and transcript time. Step 1 makes only the identity clock. Step 2 can add clocks from the DAI alignment without changing the screens.
+- A note's transcript follows when the length the server measured and the length the player measured differ by at most 2 s, the rule Smart Skip already uses. A publisher states no length, so the last cue must end at most 2 s after the audio and at most 30 s before it.
+- A download that the alignment calls another cut never follows, nor one whose alignment is not settled. The store does not tell the screens whether the file or a stream plays, so a stream is held to the same rule.
+- Without a clock everything works as before, with no message.
+- Play and a tapped line stay on the Transcript tab. Whether the transcript fits is known only once the player has measured the file, so the screen waits up to 4 s for that, then opens the player as before. It does not wait when the transcript can never fit.
+- The screens subscribe to the current line, not to the position. The list stays a ScrollView with memoized rows.
+
+**Consequences.**
+- Shows with other ads in each download usually do not follow until step 2.
+- Two cuts of the same length with ads in other places can show a wrong line until the alignment finds the file divergent. Smart Skip has the same limit.
+- Play on a slow stream can show the transcript for up to 4 s before the player opens.
+- A publisher transcript whose cues stop more than 30 s before the end does not follow.
+- An episode that is loaded in the store but not in the player (after a restart) has no measured length yet. On the episode page a tapped line then opens the player, as before. Play follows.

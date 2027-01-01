@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Follow the transcript while you listen**: on the Transcript tab, in Notes and on the episode page, the line that plays now is highlighted and stays in view. Press Play or tap a line there and you stay on the transcript. Scroll by hand to look around, then tap Back to now. It works when the transcript's times fit your copy of the episode. In other episodes the transcript works as before.
+
 ## [1.0.6] - 2026-12-26
 
 Android build 16 (1 January 2027) replaces build 13.
