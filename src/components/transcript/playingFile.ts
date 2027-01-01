@@ -2,8 +2,10 @@ import type { Episode } from '../../models/types';
 import { usePineNotesStore } from '../../engine/notes/notesService';
 import type { PlayingFileFacts } from '../../engine/playback/transcriptFollow';
 import { currentInlineTransport } from '../../engine/playback/inlineYoutubeTransport';
-import { alignedFileKey, isPlayingDownloadDivergent, resolveAlignedContentHash } from '../../engine/playback/smartSkip';
+import { alignedFileKey, isPlayingDownloadDivergent } from '../../engine/playback/smartSkip';
+import { localFileExists } from '../../engine/downloads/downloadManager';
 import { getMeasuredDurationMs, isPlayingDownloadedFile, usePineStore } from '../../store/usePineStore';
+import { downloadHashOf } from './downloadHash';
 
 type PineState = ReturnType<typeof usePineStore.getState>;
 type NotesState = ReturnType<typeof usePineNotesStore.getState>;
@@ -35,11 +37,7 @@ export function playingLengthMs(state: PineState, episodeId: string | undefined)
 export function isOtherCut(notes: NotesState, episodeKey: string, episode: Episode): boolean {
   return isPlayingDownloadDivergent({
     episodeKey,
-    contentHash: resolveAlignedContentHash({
-      noted: notes.episodeContentHashById[episode.id],
-      downloadedAt: episode.downloadedAt,
-      playingLocalFile: true,
-    }),
+    contentHash: downloadHashOf(notes, episode),
     playingLocalFile: true,
     divergentFiles: notes.divergentFiles,
     alignedAdSegmentsByFile: notes.alignedAdSegmentsByFile,
@@ -52,13 +50,16 @@ export function isOtherCut(notes: NotesState, episodeKey: string, episode: Episo
 export const playsDownload = (state: PineState, episodeId: string | undefined): boolean =>
   episodeId !== undefined && playingLengthMs(state, episodeId) > 0 && isPlayingDownloadedFile(episodeId);
 
+/** A play of this episode would load its downloaded file: the player has not measured it yet. */
+export function wouldLoadDownload(state: PineState, episode: Episode): boolean {
+  const isCurrent = isCurrentEpisode(state, episode.id);
+  if (isCurrent && (playsOtherMedia(state) || playingLengthMs(state, episode.id) > 0)) return false;
+  return episode.downloadStatus === 'downloaded' && localFileExists(episode.localFileUri);
+}
+
 /** The show runs the alignment found in the download, by the content hash Smart Skip uses too. */
 export function alignedRunsOf(notes: NotesState, episodeKey: string, episode: Episode): PlayingFileFacts['alignedRuns'] {
-  const contentHash = resolveAlignedContentHash({
-    noted: notes.episodeContentHashById[episode.id],
-    downloadedAt: episode.downloadedAt,
-    playingLocalFile: episode.downloadStatus === 'downloaded',
-  });
+  const contentHash = episode.downloadStatus === 'downloaded' ? downloadHashOf(notes, episode) : undefined;
   return contentHash ? notes.alignedShowRunsByFile[alignedFileKey(episodeKey, contentHash)] : undefined;
 }
 

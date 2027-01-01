@@ -420,7 +420,7 @@ export default function NoteDetailScreen() {
     showBackToNow,
     backToNow,
     afterPlay,
-    playingSecOf,
+    startSecOf,
     onRowLayout,
     onListLayout,
     scrollProps,
@@ -462,9 +462,9 @@ export default function NoteDetailScreen() {
 
   const handlePlaySegment = useCallback(
     (startSec: number) => {
-      handlePlayOrRedownload('play', playingSecOf(startSec) ?? startSec, followOrOpenPlayer);
+      handlePlayOrRedownload('play', startSecOf(startSec), followOrOpenPlayer);
     },
-    [handlePlayOrRedownload, playingSecOf, followOrOpenPlayer]
+    [handlePlayOrRedownload, startSecOf, followOrOpenPlayer]
   );
 
   const handleSegmentLayout = useCallback(

@@ -186,6 +186,8 @@ Library rows show an Archived badge when the Archive holds a copy (`useIsArchive
 
 The tab follows the audio (`useTranscriptFollow`, rules in [playback.md](playback.md#following-a-transcript)) when the note's `measuredDurationSec` matches the length the player measured, or when the DAI alignment placed the download against the copy the note was made from (other ads in the file). Notes without `measuredDurationSec` do not follow. The current line is a place in the transcript without its ads, so the last line before an ad stays marked during the ad.
 
+- A tapped line starts at its place in the listener's own download when the alignment knows it, also before the episode is loaded.
+- `playNoteEpisode` is true only when its play landed: `onClaimed` of `playEpisode` takes the play-intent mark (a stream claims its request only after the network check), and `onCommitted` tells a committed load from a dropped one.
 - Play and a tapped line stay on the tab when it can follow. Otherwise, and on the Notes tab, they open the player.
 - A `t` link or Jump to Transcript holds its place. Its mark goes when the listener taps Back to now, or when Play or a tapped line starts following.
 - During a search nothing scrolls and the button is hidden.

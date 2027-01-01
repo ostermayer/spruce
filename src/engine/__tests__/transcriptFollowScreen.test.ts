@@ -68,7 +68,7 @@ const LENGTH_MS = 40_000;
 const ROW_HEIGHT = 100;
 const LIST_Y = 500;
 const VIEW_HEIGHT = 800;
-const EPISODE = { id: 'one', guid: 'g', podcastId: 'show', downloadStatus: 'downloaded', downloadedAt: 1 };
+const EPISODE = { id: 'one', guid: 'g', podcastId: 'show', downloadStatus: 'downloaded', downloadedAt: 1, localFileUri: 'file:///one.mp3' };
 
 interface Follow {
   activeIndex: number;
@@ -76,21 +76,22 @@ interface Follow {
   backToNow: () => void;
   afterPlay: (open: () => void) => Promise<void>;
   playingSecOf: (startSec: number) => number | null;
+  startSecOf: (startSec: number) => number;
   onRowLayout: (row: number, y: number) => void;
   onListLayout: (event: unknown) => void;
   scrollProps: { onLayout: (event: unknown) => void; onScrollBeginDrag: () => void };
 }
 
 async function mountFollow(options: { screenReader?: boolean; reduceMotion?: boolean; current?: string; note?: boolean } = {}) {
-  const world = { lengthMs: LENGTH_MS, focused: true, active: true, isOpen: true, renders: 0, local: true, inline: false };
+  const world = { lengthMs: LENGTH_MS, focused: true, active: true, isOpen: true, renders: 0, local: true, inline: false, fileExists: true, hashed: 0, hash: async () => 'hash' };
   const store = create(() => ({
     playback: { currentEpisodeId: options.current ?? 'one', positionMs: 0, usingAlternateMedia: false },
   }));
   const notes = create(() => ({
     divergentFiles: {} as Record<string, true>,
-    episodeContentHashById: { one: { contentHash: 'hash', downloadedAt: 1 } },
+    episodeContentHashById: { one: { contentHash: 'hash', downloadedAt: 1 } } as Record<string, unknown>,
     alignedAdSegmentsByFile: {},
-    alignedVersionByFile: {},
+    alignedVersionByFile: {} as Record<string, number>,
     alignedShowRunsByFile: {} as Record<string, unknown[]>,
     daiAlignmentsLoaded: true,
   }));
@@ -119,6 +120,8 @@ async function mountFollow(options: { screenReader?: boolean; reduceMotion?: boo
     },
     'engine/notes/notesService': { usePineNotesStore: notes },
     'engine/playback/inlineYoutubeTransport': { currentInlineTransport: () => (world.inline ? {} : null) },
+    'engine/downloads/downloadManager': { localFileExists: () => world.fileExists },
+    '../modules/spruce-audio-align': { fileContentHash: () => { world.hashed += 1; return world.hash(); } },
     'engine/notes/archivePlayback': { noteKeyForEpisode: () => 'key' },
     'components/DowncastUI': { useAppActive: () => world.active },
     'components/ScaledText': {
@@ -320,6 +323,74 @@ describe('a download with other ads than the server’s copy', () => {
     await publisher.done();
   });
 
+  /** After a restart: the episode is not loaded, and the app knows its rows but not its hash. */
+  const restarted = async (world: Partial<Awaited<ReturnType<typeof mountFollow>>['world']> = {}) => {
+    const h = await mountFollow({ note: true, current: 'two' });
+    Object.assign(h.world, { lengthMs: 0, ...world });
+    await h.act(() => h.notes.setState({
+      alignedShowRunsByFile: runs, alignedVersionByFile: { 'key|hash': 3 }, episodeContentHashById: {},
+    }));
+    return h;
+  };
+
+  it('starts a tapped line of an episode that is not loaded where its download has it', async () => {
+    const h = await restarted();
+    assert.equal(h.world.hashed, 1);
+    assert.deepEqual([0, 10, 20, 30].map((sec) => h.follow().startSecOf(sec)), [0, 10, 80, 90]);
+    await h.redraw();
+    assert.equal(h.world.hashed, 1, 'once');
+    h.world.fileExists = false;
+    assert.equal(h.follow().startSecOf(20), 20, 'the stream plays');
+    h.world.fileExists = true;
+    await h.act(() => h.notes.setState({ divergentFiles: { 'key|hash': true } }));
+    assert.equal(h.follow().startSecOf(20), 20);
+    await h.done();
+  });
+
+  it('stays on the transcript at the first Play after a restart', async () => {
+    const h = await restarted();
+    await h.playAt(80, { currentEpisodeId: 'one' });
+    let opened = 0;
+    const wait = h.follow().afterPlay(() => { opened += 1; });
+    h.world.lengthMs = LENGTH_MS + 60_000;
+    await h.playAt(81);
+    await wait;
+    assert.equal(opened, 0);
+    assert.equal(h.follow().activeIndex, 2);
+    await h.done();
+  });
+
+  it('keeps the line’s own time, and never waits, while the hash is unknown', async () => {
+    const pending = await restarted({ hash: () => new Promise<string>(() => {}) });
+    assert.equal(pending.follow().startSecOf(20), 20);
+    await pending.playAt(0, { currentEpisodeId: 'one' });
+    let opened = 0;
+    await pending.follow().afterPlay(() => { opened += 1; });
+    assert.equal(opened, 1);
+    assert.equal(pending.timers.size, 0);
+    await pending.done();
+    const failed = await restarted({ hash: async () => { throw new Error('cancelled'); } });
+    assert.equal(failed.follow().startSecOf(20), 20);
+    await failed.done();
+  });
+
+  it('reads no file when its hash is known, no alignment exists, or the tab is closed', async () => {
+    const known = await mount();
+    await known.act(() => known.notes.setState({ alignedVersionByFile: { 'key|hash': 3 } }));
+    assert.equal(known.world.hashed, 0);
+    await known.done();
+    const none = await mountFollow({ note: true });
+    await none.act(() => none.notes.setState({ episodeContentHashById: {}, alignedVersionByFile: { 'other|hash': 3 } }));
+    assert.equal(none.world.hashed, 0);
+    await none.done();
+    const closed = await mountFollow({ note: true });
+    closed.world.isOpen = false;
+    await closed.redraw();
+    await closed.act(() => closed.notes.setState({ episodeContentHashById: {}, alignedVersionByFile: { 'key|hash': 3 } }));
+    assert.equal(closed.world.hashed, 0);
+    await closed.done();
+  });
+
   it('stays on the transcript after Play', async () => {
     const h = await mount();
     let opened = 0;
@@ -445,6 +516,8 @@ describe('a play that the listener replaced', () => {
   const { playLanded } = loadApp('components/transcript/landedPlay.ts', {
     'store/usePineStore': { usePineStore: store, getMeasuredDurationMs: () => 0 },
     'engine/notes/notesService': {},
+    'engine/downloads/downloadManager': {},
+    '../modules/spruce-audio-align': {},
   }, {}) as { playLanded: (id: string, play: () => Promise<boolean | void>) => Promise<boolean> };
   const commit = (id: string) => store.setState({ playback: { currentEpisodeId: id } });
   const deferred = () => {

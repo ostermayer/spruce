@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef } from 'react';
+import { type RefObject, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef } from 'react';
 import { useIsFocused } from 'expo-router';
 import type { Episode, Podcast } from '../../models/types';
 import { noteKeyForEpisode } from '../../engine/notes/archivePlayback';
@@ -14,7 +14,16 @@ import { followView, initialFollowState, reduceFollow } from '../../engine/playb
 import { usePineStore } from '../../store/usePineStore';
 import { useAppActive } from '../DowncastUI';
 import { useFocusGatedNotesStore, useFocusGatedStore } from '../focusGatedStore';
-import { alignedRunsOf, isCurrentEpisode, isOtherCut, playingLengthMs, playsDownload, waitForPlayingLength } from './playingFile';
+import { findDownloadHash, needsDownloadHash } from './downloadHash';
+import {
+  alignedRunsOf,
+  isCurrentEpisode,
+  isOtherCut,
+  playingLengthMs,
+  playsDownload,
+  waitForPlayingLength,
+  wouldLoadDownload,
+} from './playingFile';
 import { useMotionPreferences } from './useMotionPreferences';
 import { type ScrollViewRef, useTranscriptScroll } from './useTranscriptScroll';
 
@@ -99,7 +108,26 @@ export function useTranscriptFollow(options: TranscriptFollowOptions) {
     if (screenReader) scrollToRow(activeIndex);
   }, [follow, screenReader, scrollToRow, activeIndex]);
 
-  const afterPlay = useFollowAfterPlay({ ...options, episodeKey, isFocused, follow });
+  const needsHash = useFocusGatedNotesStore(live, (s) =>
+    episode && episodeKey !== null ? needsDownloadHash(s, episodeKey, episode) : false
+  );
+  useEffect(() => {
+    if (live && needsHash && episode) void findDownloadHash(episode);
+    // Once for each file; the episode object changes with its saved position.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [live, needsHash, episodeId, episode?.localFileUri, episode?.downloadedAt]);
+
+  // Read when a play is asked for or has started. It also keeps the callbacks (and so every row)
+  // the same while the episode's saved position changes.
+  const latestRef = useRef<LatestOptions>({ ...options, episodeKey, isFocused, follow });
+  useLayoutEffect(() => {
+    latestRef.current = { ...options, episodeKey, isFocused, follow };
+  });
+  const afterPlay = useFollowAfterPlay(latestRef, isFocused);
+  const playingSecOf = useCallback(
+    (startSec: number) => (isOpen && clock ? toPlayingSec(clock, startSec) : null),
+    [isOpen, clock]
+  );
   return {
     /** The row that plays now, or -1. */
     activeIndex: isOpen ? activeIndex : -1,
@@ -107,9 +135,11 @@ export function useTranscriptFollow(options: TranscriptFollowOptions) {
     backToNow,
     afterPlay,
     /** Where a line starts in the playing file; null while the transcript cannot be followed. */
-    playingSecOf: useCallback(
-      (startSec: number) => (isOpen && clock ? toPlayingSec(clock, startSec) : null),
-      [isOpen, clock]
+    playingSecOf,
+    /** Where a play from a line starts, also in a download that is not loaded yet. */
+    startSecOf: useCallback(
+      (startSec: number) => playingSecOf(startSec) ?? unloadedSecOf(latestRef.current, startSec) ?? startSec,
+      [playingSecOf]
     ),
     onRowLayout: scroll.onRowLayout,
     onListLayout: scroll.onListLayout,
@@ -128,14 +158,14 @@ function useScrollProps(
   }, [onLayout, dispatch]);
 }
 
-interface AfterPlayOptions extends TranscriptFollowOptions {
+interface LatestOptions extends TranscriptFollowOptions {
   episodeKey: string | null;
   isFocused: boolean;
   follow: () => void;
 }
 
 /** Whether the transcript fits this episode's file if the file is `lengthMs` long. */
-function fitsLength({ episode, episodeKey, clockFor }: AfterPlayOptions, lengthMs: number): boolean {
+function fitsLength({ episode, episodeKey, clockFor }: LatestOptions, lengthMs: number): boolean {
   if (!episode || episodeKey === null) return false;
   const notes = usePineNotesStore.getState();
   const isDownload = playsDownload(usePineStore.getState(), episode.id);
@@ -143,8 +173,27 @@ function fitsLength({ episode, episodeKey, clockFor }: AfterPlayOptions, lengthM
   return clockFor(toFacts(lengthMs, isOtherCut(notes, episodeKey, episode), alignedRuns)) !== null;
 }
 
+/**
+ * Where a line starts in the download that a play would load, by its alignment. Null without one:
+ * the line's own time is then the best there is.
+ */
+function unloadedSecOf(options: LatestOptions, startSec: number): number | null {
+  const { episode, episodeKey, clockFor, fittingLengthSec } = options;
+  if (!episode || episodeKey === null || fittingLengthSec === null) return null;
+  if (!wouldLoadDownload(usePineStore.getState(), episode)) return null;
+  const notes = usePineNotesStore.getState();
+  const facts = toFacts(
+    // Not measured yet. The transcript's own length lets the alignment alone decide.
+    fittingLengthSec * 1000,
+    isOtherCut(notes, episodeKey, episode),
+    alignedRunsOf(notes, episodeKey, episode)
+  );
+  const clock = clockFor(facts);
+  return clock && toPlayingSec(clock, startSec);
+}
+
 /** The started episode, when its transcript is open and could fit; else undefined. */
-function followableEpisodeId(options: AfterPlayOptions): string | undefined {
+function followableEpisodeId(options: LatestOptions): string | undefined {
   const { episode, isOpen, fittingLengthSec } = options;
   if (!isOpen || !episode || fittingLengthSec === null) return undefined;
   if (!isCurrentEpisode(usePineStore.getState(), episode.id)) return undefined;
@@ -156,15 +205,8 @@ function followableEpisodeId(options: AfterPlayOptions): string | undefined {
  * transcript fits the file, else `openPlayer`, as on every other tab. Whether it fits shows only
  * once the player has measured the file, so a transcript that could fit waits for that.
  */
-function useFollowAfterPlay(options: AfterPlayOptions) {
-  const { isFocused } = options;
-  // Read when the play has started, not when it was asked for. It also keeps the callback (and
-  // so every row) the same while the episode's saved position changes.
-  const latestRef = useRef(options);
+function useFollowAfterPlay(latestRef: RefObject<LatestOptions>, isFocused: boolean) {
   const waitRef = useRef<AbortController | null>(null);
-  useLayoutEffect(() => {
-    latestRef.current = options;
-  });
   useEffect(() => () => waitRef.current?.abort(), [isFocused]);
 
   return useCallback(async (openPlayer: () => void): Promise<void> => {
@@ -180,5 +222,5 @@ function useFollowAfterPlay(options: AfterPlayOptions) {
     if (lengthMs === null || !latestRef.current.isOpen || !latestRef.current.isFocused) return;
     if (fitsLength(latestRef.current, lengthMs)) latestRef.current.follow();
     else openPlayer();
-  }, []);
+  }, [latestRef]);
 }
