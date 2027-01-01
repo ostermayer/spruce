@@ -403,6 +403,51 @@ describe('a download with other ads than the server’s copy', () => {
   });
 });
 
+describe('a stream of an episode whose download is gone', () => {
+  const streamed = async (lengthMs = LENGTH_MS, notes: Record<string, unknown> = {}) => {
+    const h = await mountFollow({ note: true, current: 'two' });
+    Object.assign(h.world, { lengthMs, local: false, fileExists: false, hash: () => new Promise<string>(() => {}) });
+    await h.act(() => h.notes.setState({
+      alignedVersionByFile: { 'key|gone': 3 }, episodeContentHashById: {}, ...notes,
+    }));
+    await h.playAt(11, { currentEpisodeId: 'one' });
+    return h;
+  };
+
+  it('follows by its length, whatever the old alignment said', async () => {
+    for (const notes of [{}, { divergentFiles: { 'key|gone': true } }, { daiAlignmentsLoaded: false }]) {
+      const h = await streamed(LENGTH_MS, notes);
+      assert.equal(h.follow().activeIndex, 1);
+      let opened = 0;
+      await h.act(() => h.follow().afterPlay(() => { opened += 1; }));
+      assert.equal(opened, 0);
+      await h.done();
+    }
+  });
+
+  it('refuses another length', async () => {
+    const h = await streamed(90_000);
+    assert.equal(h.follow().activeIndex, -1);
+    let opened = 0;
+    await h.act(() => h.follow().afterPlay(() => { opened += 1; }));
+    assert.equal(opened, 1);
+    await h.done();
+  });
+
+  it('is held to the veto again once its new download plays, also with no hash', async () => {
+    const h = await streamed();
+    assert.equal(h.follow().activeIndex, 1);
+    h.world.local = true;
+    h.world.fileExists = true;
+    await h.playAt(12);
+    assert.equal(h.follow().activeIndex, -1);
+    h.world.local = false;
+    await h.playAt(13);
+    assert.equal(h.follow().activeIndex, 1);
+    await h.done();
+  });
+});
+
 describe('after Play on the transcript', () => {
   async function play(lengthMs: number, setup: (h: Awaited<ReturnType<typeof mountFollow>>) => void = () => {}) {
     const h = await mountFollow({ current: 'two' });

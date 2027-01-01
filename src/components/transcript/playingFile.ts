@@ -31,14 +31,19 @@ export function playingLengthMs(state: PineState, episodeId: string | undefined)
 }
 
 /**
- * Smart Skip's own verdict on the download (`resolveDownloadDaiState`). A stream is held to it
- * too: that can only refuse to follow, never follow wrongly.
+ * Smart Skip's own verdict on the download (`resolveDownloadDaiState`). A stream has none: the
+ * alignments of its episode belong to downloads, often deleted ones, so its length decides.
  */
-export function isOtherCut(notes: NotesState, episodeKey: string, episode: Episode): boolean {
+export function isOtherCut(
+  notes: NotesState,
+  episodeKey: string,
+  episode: Episode,
+  playingLocalFile: boolean
+): boolean {
   return isPlayingDownloadDivergent({
     episodeKey,
     contentHash: downloadHashOf(notes, episode),
-    playingLocalFile: true,
+    playingLocalFile,
     divergentFiles: notes.divergentFiles,
     alignedAdSegmentsByFile: notes.alignedAdSegmentsByFile,
     alignedVersionByFile: notes.alignedVersionByFile,
@@ -56,6 +61,10 @@ export function wouldLoadDownload(state: PineState, episode: Episode): boolean {
   if (isCurrent && (playsOtherMedia(state) || playingLengthMs(state, episode.id) > 0)) return false;
   return episode.downloadStatus === 'downloaded' && localFileExists(episode.localFileUri);
 }
+
+/** The downloaded file plays, or is what a play loads while the player has measured nothing yet. */
+export const usesDownload = (state: PineState, episode: Episode): boolean =>
+  (isCurrentEpisode(state, episode.id) && isPlayingDownloadedFile(episode.id)) || wouldLoadDownload(state, episode);
 
 /** The show runs the alignment found in the download, by the content hash Smart Skip uses too. */
 export function alignedRunsOf(notes: NotesState, episodeKey: string, episode: Episode): PlayingFileFacts['alignedRuns'] {

@@ -21,6 +21,7 @@ import {
   isOtherCut,
   playingLengthMs,
   playsDownload,
+  usesDownload,
   waitForPlayingLength,
   wouldLoadDownload,
 } from './playingFile';
@@ -73,10 +74,11 @@ export function useTranscriptFollow(options: TranscriptFollowOptions) {
   const lines = useMemo(() => transcriptLines(startsSec), [startsSec]);
   const isCurrent = useFocusGatedStore(live, (s) => isCurrentEpisode(s, episodeId));
   const lengthMs = useFocusGatedStore(live, (s) => playingLengthMs(s, episodeId));
-  const otherCut = useFocusGatedNotesStore(live, (s) =>
-    episode && episodeKey !== null ? isOtherCut(s, episodeKey, episode) : true
-  );
+  // False until the file is measured, and there is no clock before that either.
   const isDownload = useFocusGatedStore(live, (s) => playsDownload(s, episodeId));
+  const otherCut = useFocusGatedNotesStore(live, (s) =>
+    episode && episodeKey !== null ? isOtherCut(s, episodeKey, episode, isDownload) : true
+  );
   const alignedRuns = useFocusGatedNotesStore(live, (s) =>
     isDownload && episode && episodeKey !== null ? alignedRunsOf(s, episodeKey, episode) : undefined
   );
@@ -168,9 +170,10 @@ interface LatestOptions extends TranscriptFollowOptions {
 function fitsLength({ episode, episodeKey, clockFor }: LatestOptions, lengthMs: number): boolean {
   if (!episode || episodeKey === null) return false;
   const notes = usePineNotesStore.getState();
-  const isDownload = playsDownload(usePineStore.getState(), episode.id);
-  const alignedRuns = isDownload ? alignedRunsOf(notes, episodeKey, episode) : undefined;
-  return clockFor(toFacts(lengthMs, isOtherCut(notes, episodeKey, episode), alignedRuns)) !== null;
+  const state = usePineStore.getState();
+  const alignedRuns = playsDownload(state, episode.id) ? alignedRunsOf(notes, episodeKey, episode) : undefined;
+  const otherCut = isOtherCut(notes, episodeKey, episode, usesDownload(state, episode));
+  return clockFor(toFacts(lengthMs, otherCut, alignedRuns)) !== null;
 }
 
 /**
@@ -185,7 +188,7 @@ function unloadedSecOf(options: LatestOptions, startSec: number): number | null 
   const facts = toFacts(
     // Not measured yet. The transcript's own length lets the alignment alone decide.
     fittingLengthSec * 1000,
-    isOtherCut(notes, episodeKey, episode),
+    isOtherCut(notes, episodeKey, episode, true),
     alignedRunsOf(notes, episodeKey, episode)
   );
   const clock = clockFor(facts);
