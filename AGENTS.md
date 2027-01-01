@@ -51,6 +51,20 @@ Spruce's brand typeface is **Apple San Francisco (`SF Pro`)**. Never introduce o
 
 ## Before a change is done
 
+### Make it as simple as it can be
+
+The last step of all work, by every agent, before review: read your whole diff again, code and design, and make both as simple as they can be.
+
+- Delete what is not needed: unused code, options nobody asked for, layers with one user, checks for cases that cannot happen, comments that repeat the code.
+- Use what the project already has before you add a helper, a setting, a file or a dependency.
+- Can the screen do the same with fewer controls, words or steps? Can the data flow have fewer states?
+- Prefer plain code to clever code. Keep the change small: do not rewrite code that your task does not touch.
+- Behavior, safety checks and tests stay. Run all checks again after this pass.
+
+Say in your report what you made simpler, or that there was nothing to remove.
+
+### Review and checks
+
 Every change gets a security review before it is merged. Verify each finding against the source before you act on it.
 
 Run all checks:
