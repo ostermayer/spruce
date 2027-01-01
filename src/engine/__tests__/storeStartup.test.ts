@@ -224,6 +224,10 @@ function playbackRuntime(packages: Record<string, unknown> = {}) {
     /** The key the notes store files an episode's ad times under. */
     noteKey: archivePlayback.noteKeyForEpisode as (episode: unknown, podcast: unknown) => string,
     intentMark: storeModule.getPlayIntentMark as () => unknown,
+    /** A note's or link's tap on a library episode: true when its play landed. */
+    playFromTap: (id: string, startMs?: number) =>
+      (notesModule.playLibraryEpisodeAt as (id: string, startMs: number | undefined, mark: unknown) => Promise<boolean>)(
+        id, startMs, (storeModule.getPlayIntentMark as () => unknown)()),
     noActionSince: storeModule.noListenerActionSince as (mark: unknown) => boolean,
   };
 }
@@ -2405,6 +2409,93 @@ describe('Merge review fixes in the running store (M1 to M6)', () => {
     const playback = state().playback as Record<string, unknown>;
     assert.deepEqual([playback.currentEpisodeId, playback.isPlaying], ['lib', true]);
     assert.equal(runtime.saved(STREAM_ID), undefined);
+  });
+
+  describe('whether a note’s play landed', () => {
+    const local = { downloadStatus: 'downloaded', localFileUri: 'file:///downloads/lib.mp3' };
+    function tapRuntime(over: Record<string, unknown> = {}, password = false) {
+      const r = recordingRuntime();
+      const show = podcastFixture('show');
+      const settings = { ...(show.settings as object), hasPassword: password };
+      r.store.setState({ podcasts: [{ ...show, settings }], episodes: [episodeFixture('lib', over), episodeFixture('two')] });
+      r.downloads.localFileExists = (uri?: string) => Boolean(uri);
+      let generation = 0;
+      r.player.loadAndPlay = async () => loadedAt(++generation);
+      const current = () => (r.state().playback as Record<string, unknown>).currentEpisodeId;
+      return { ...r, current };
+    }
+
+    for (const [name, over, password] of [
+      ['a stream', {}, false],
+      ['a stream of a feed with a password', {}, true],
+      ['a download', local, false],
+      ['a download of a feed with a password', local, true],
+    ] as const) {
+      it(`is true for ${name}`, async () => {
+        const r = tapRuntime(over, password);
+        assert.equal(await r.playFromTap('lib', 5000), true);
+        assert.equal(r.current(), 'lib');
+      });
+    }
+
+    it('is false for the first of two taps, before and after it claimed its request', async () => {
+      // Two checks before the load: at the first the request is not claimed yet.
+      const before = tapRuntime();
+      const gate = wifiGate(before.downloads, 1);
+      const first = before.playFromTap('lib');
+      await gate.reached;
+      const second = before.playFromTap('two');
+      assert.equal(await second, true);
+      gate.open();
+      assert.equal(await first, false);
+      assert.equal(before.current(), 'two');
+
+      const after = tapRuntime();
+      let loading!: () => void;
+      let finish!: () => void;
+      const reached = new Promise<void>((resolve) => { loading = resolve; });
+      const held = new Promise<void>((resolve) => { finish = resolve; });
+      let loads = 0;
+      after.player.loadAndPlay = async () => {
+        const load = ++loads;
+        if (load > 1) return loadedAt(load);
+        loading();
+        await held;
+        return { ...loadedAt(load), superseded: true };
+      };
+      const slow = after.playFromTap('lib');
+      await reached;
+      assert.equal(await after.playFromTap('two'), true);
+      finish();
+      assert.equal(await slow, false);
+      assert.equal(after.current(), 'two');
+    });
+
+    it('is false after a pause during the network check or the load', async () => {
+      const early = tapRuntime();
+      const gate = wifiGate(early.downloads, 1);
+      const play = early.playFromTap('lib');
+      await gate.reached;
+      early.action<[]>('pausePlayback')();
+      gate.open();
+      assert.equal(await play, false);
+      assert.notEqual(early.current(), 'lib');
+
+      const late = tapRuntime();
+      late.player.loadAndPlay = async () => {
+        late.action<[]>('pausePlayback')();
+        return loadedAt(1);
+      };
+      assert.equal(await late.playFromTap('lib'), false);
+    });
+
+    it('is false for a dropped load of the episode the store already shows', async () => {
+      const r = tapRuntime();
+      r.store.setState({ playback: { ...(r.state().playback as object), currentEpisodeId: 'lib' } });
+      r.player.loadAndPlay = async () => ({ ...loadedAt(1), superseded: true });
+      assert.equal(await r.playFromTap('lib'), false);
+      assert.equal(r.current(), 'lib');
+    });
   });
 
   it("never loads a restored copy's link from before a key change (M3)", async () => {

@@ -726,6 +726,10 @@ export interface PineStoreState {
        * paths leave this unset so they never query the server on Play (Carbon F1, Astra F3).
        */
       warmVideoLookup?: boolean;
+      /** Internal: this play took over from older ones. A stream waits for its network check first. */
+      onClaimed?: () => void;
+      /** Internal: the player holds the episode and the store shows it. Never for a dropped load. */
+      onCommitted?: () => void;
     }
   ) => Promise<void>;
   playEpisodeClip: (
@@ -8974,6 +8978,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
       // Only an eligible request may interrupt the outgoing item or its download.
       if (isArchivePlaybackEpisode(episode) && !get().episodes.some((e) => e.id === episodeId)) return;
       claimPlayRequest(reqId, options?.automatic ? 'automatic' : 'listener');
+      options?.onClaimed?.();
       // An Archive row's choice of copy holds only while its episode plays.
       if (preferredArchiveCopy?.episodeId !== episodeId) preferredArchiveCopy = null;
       if (isArchivePlaybackEpisode(episode)) archiveStreamReqId = reqId;
@@ -9246,6 +9251,7 @@ export const usePineStore = create<PineStoreState>((set, get) => {
           playbackError: null,
         },
       }));
+      options?.onCommitted?.();
       // Up Next shows what Next plays, after any start, tap, Previous, advance or wrap (R1).
       commitRefreshedQueue();
 

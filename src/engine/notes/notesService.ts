@@ -545,18 +545,19 @@ async function playNoteEpisode(
   if (tap === 'seek' && startMs !== undefined) return seekCurrentNoteEpisode(episodeId, startMs, clipEndMs);
   // The current or a queued episode keeps the queue and the listener's queue edits.
   const sameQueue = keptQueueFor(live, episodeId);
-  const play = store.playEpisode(episodeId, {
+  // Taken when the request counts itself, so only something newer counts.
+  let mark: PlayIntentMark | null = null;
+  let committed = false;
+  await store.playEpisode(episodeId, {
     startPositionMs: startMs,
     clipEndMs,
     ...sameQueue,
     stillWanted: () => noListenerActionSince(tapIntent),
+    onClaimed: () => { mark = getPlayIntentMark(); },
+    onCommitted: () => { committed = true; },
   });
-  // Taken after the request counted itself, so only something newer counts.
-  const mark = getPlayIntentMark();
-  await play;
-  return (
-    isPlayIntentCurrent(mark) && usePineStore.getState().playback.currentEpisodeId === episodeId
-  );
+  if (!committed || mark === null || !isPlayIntentCurrent(mark)) return false;
+  return usePineStore.getState().playback.currentEpisodeId === episodeId;
 }
 
 /**
