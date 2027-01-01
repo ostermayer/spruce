@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Follow the transcript while you listen**: on the Transcript tab, in Notes and on the episode page, the line that plays now is highlighted and stays in view. Press Play or tap a line there and you stay on the transcript. Scroll by hand to look around, then tap Back to now. It works when the transcript's times fit your copy of the episode. In Notes it also works for many downloads that have other ads than the copy the note was made from. In other episodes the transcript works as before.
 
+### Fixed
+
+- **Play in Notes opens the player for streamed episodes too**: the episode played, but the player did not open. The same happened with downloads of some password-protected feeds.
+
 ## [1.0.6] - 2026-12-26
 
 Android build 16 (1 January 2027) replaces build 13.
