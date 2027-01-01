@@ -361,6 +361,32 @@ describe('a download with other ads than the server’s copy', () => {
     await h.done();
   });
 
+  it('shares one read of a file, and reads again after one that failed', async () => {
+    let end!: (hash: string) => void;
+    let fail!: (error: Error) => void;
+    const h = await restarted({ hash: () => new Promise<string>((resolve, reject) => { end = resolve; fail = reject; }) });
+    const reopen = async () => {
+      for (const open of [false, true]) {
+        h.world.isOpen = open;
+        await h.redraw();
+      }
+    };
+    await reopen();
+    h.world.active = false;
+    await h.redraw();
+    h.world.active = true;
+    await h.redraw();
+    assert.equal(h.world.hashed, 1);
+    await h.act(() => fail(new Error('cancelled')));
+    await reopen();
+    assert.equal(h.world.hashed, 2);
+    await h.act(() => end('hash'));
+    await reopen();
+    assert.equal(h.world.hashed, 2);
+    assert.equal(h.follow().startSecOf(20), 80);
+    await h.done();
+  });
+
   it('keeps the line’s own time, and never waits, while the hash is unknown', async () => {
     const pending = await restarted({ hash: () => new Promise<string>(() => {}) });
     assert.equal(pending.follow().startSecOf(20), 20);

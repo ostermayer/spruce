@@ -27,12 +27,27 @@ export function needsDownloadHash(notes: NotesState, episodeKey: string, episode
   return Object.keys(notes.alignedVersionByFile).some((key) => key.startsWith(`${episodeKey}|`));
 }
 
-/** Reads the file once in the background. The module keeps the hash, so the play after it does not. */
-export async function findDownloadHash({ id, localFileUri, downloadedAt }: Episode): Promise<void> {
-  if (!localFileUri) return;
+/** Reads that have not ended, by file. */
+const readsInFlight = new Map<string, Promise<void>>();
+
+async function readHash(id: string, uri: string, downloadedAt: number | undefined): Promise<void> {
   try {
-    foundById.set(id, { contentHash: await fileContentHash(localFileUri), downloadedAt });
+    foundById.set(id, { contentHash: await fileContentHash(uri), downloadedAt });
   } catch {
     // Unknown stays unknown: the transcript works as it does without an alignment.
   }
+}
+
+/**
+ * Reads the file in the background, once however often the tab opens meanwhile; a failed read can
+ * start again. The module keeps the hash, so the play after it does not read the file again.
+ */
+export function findDownloadHash({ id, localFileUri, downloadedAt }: Episode): Promise<void> {
+  if (!localFileUri) return Promise.resolve();
+  const file = JSON.stringify([id, localFileUri, downloadedAt]);
+  const reading = readsInFlight.get(file);
+  if (reading) return reading;
+  const read = readHash(id, localFileUri, downloadedAt).finally(() => readsInFlight.delete(file));
+  readsInFlight.set(file, read);
+  return read;
 }
