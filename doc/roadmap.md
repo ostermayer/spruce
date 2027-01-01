@@ -173,7 +173,7 @@ The transcript moves with the audio, line by line.
 
 ### Translation features: one setting, off by default (Dan, 2027-01-01)
 
-Settings gets **Turn on translation features**. It is off until the listener turns it on.
+Settings gets a switch named **Translation Features**. It is off until the listener turns it on.
 
 - **Off:** nothing about translating content shows anywhere: no buttons, menu items, prices or hints.
 - **On:** it unlocks every translation feature: Notes, transcripts and spoken audio.
