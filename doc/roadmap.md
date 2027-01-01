@@ -171,6 +171,17 @@ The transcript moves with the audio, line by line.
 - Only the lines near the screen are drawn (see "List virtualization"), so long episodes stay smooth and save battery. Nothing runs while the tab is closed or the screen is off.
 - VoiceOver and TalkBack do not read each new line aloud. Reduce Motion turns off the smooth scrolling. It works at every Text Size.
 
+### Ad skipping in every language (Dan, 2027-01-01)
+
+Smart Skip should work as well for a podcast in Spanish, Hindi or Japanese as for one in English. It depends on the language spoken in the episode, not on the app's Language setting. It is free, like all ad skipping, and does not need Translation Features.
+
+- [ ] Measure first: a test set of public episodes in the 20 app languages, with the ads marked by people who speak the language. Today's tests are mostly English, so how well other languages work is not known.
+- [ ] Find ads, and a show's own promos, by how they are said in each language: sponsor phrases, offer codes, web addresses and the words that lead back to the show.
+- [ ] Episodes that mix languages, such as an English ad in a Spanish show.
+- [ ] Use what does not depend on words: sound changes, jingles, and audio that differs between downloads.
+- [ ] Turn automatic skipping on language by language, when its test passes. Until then, a find that is not certain shows the Skip Ad button. The rule stays: never skip the show itself.
+- [ ] Arabic and Urdu follow with their release.
+
 ### Translation features: one setting, off by default (Dan, 2027-01-01)
 
 Settings gets a switch named **Translation Features**. It is off until the listener turns it on.
