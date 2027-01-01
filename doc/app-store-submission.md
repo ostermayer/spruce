@@ -31,16 +31,29 @@ Settings shows the version at the bottom: 1.0.6 (16).
 ### What's New (1.0.6)
 
 ```text
-What's New in Spruce 1.0.6:
+New
+• App icons: choose from five pictures in six colors.
+• Show previews: see a show's episodes from Search or Top Podcasts, and play or download one before you add the show.
+• Text Size: make text bigger or smaller, from 80% to 200%, for the whole app or only for menus, chapters, notes or transcripts.
+• Smart Speed for each show: turn it on or off for one show, or keep your usual setting.
+• Chapter marks on the progress bar. Drag to see each chapter's title.
+• Chapters and pictures stored inside downloaded and imported MP3 files now show in Spruce.
 
-• App Icons: Choose from five pictures in six colors in Settings > Appearance > App Icon.
-• Show Previews: See a show's episodes from Search or Top Podcasts, and play or download one without adding the show.
-• Text Size: Make text bigger or smaller, from 80% to 200%, for the whole app or just for menus, chapters, notes or transcripts.
-• Better Chapters: Thin lines on the progress bar mark each chapter, and dragging shows its title. Spruce also reads the chapters and pictures inside downloaded and imported MP3 files.
-• Smarter Smart Skip: For shows that put different sponsor segments into each download, Spruce now matches the show's own audio in your copy. When a match is not certain, you get a Skip Ad button instead.
-• A Clearer Player: The player follows your theme, has more room and a smaller timeline knob, and shows a loading sign while a stream starts.
-• Automatic Notes only for episodes you play, so your credits go further.
-• Faster screens with large libraries, private feed addresses kept out of exports and shared links, and many other fixes.
+Improved
+• Smart Skip finds ads in more shows, including shows that put different ads in each download. When Spruce is not sure, you get a Skip Ad button instead.
+• Better ad times for episodes you already have. Spruce checks them once more when you next play them.
+• Smart Speed shortens more pauses, also at 1.5x and 2x.
+• The player follows your theme and has more room for notes, chapters and the queue.
+• Automatic Notes are made only for episodes you play, so your credits go further.
+• Large libraries open, scroll and refresh faster.
+
+Fixed
+• Some known ads showed only the Skip Ad button. They now skip automatically when Smart Skip is set to Auto.
+• Slow streams now show that they are loading.
+• Mark as Unplayed keeps your place in the episode that is playing.
+• Free space in Spruce now matches what your iPhone shows.
+• Private feed addresses stay out of exported notes and shared links.
+• Your credit balance and Recovery Key are better protected during purchases and restores.
 ```
 
 ## 0a. Previous release: 1.0.4 (build 2)
