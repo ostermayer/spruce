@@ -79,7 +79,8 @@ The standing device checks are under "Open platform threads".
 - [ ] Texts the server sends (errors, notices), notifications, permission prompts, store pages and screenshots.
 - [ ] **The website in the same 20 languages (Dan, 2027-01-01):** a language menu on every page changes the site at once, and each language has its own address for search engines. Support comes with it. The English text of Privacy and Terms stays the binding one.
 - [ ] **A website highlight that Spruce is fully multilingual.** It goes live together with the release that has the languages, not before.
-- Notes stay in the show's language unless the listener translates them (see "Translation features"). To decide: who checks the interface translations.
+- Notes stay in the show's language unless the listener translates them (see "Translation features").
+- **Checking (Dan, 2027-01-01):** one model writes each app and website translation, and a different model checks it against the English text and its context note. Differences are settled before the text ships.
 
 ## Google Play: credits by Lightning too (Dan, 2026-12-28)
 
