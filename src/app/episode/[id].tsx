@@ -18,7 +18,7 @@ import {
 } from '../../theme/textSizeContext';
 import { router, useFocusEffect, useIsFocused, useLocalSearchParams } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
-import { usePineStore } from '../../store/usePineStore';
+import { getPlayIntentMark, usePineStore } from '../../store/usePineStore';
 import { useEpisodeChapters } from '../../components/useEpisodeChapters';
 import {
   confirmNotesCaptureCost,
@@ -57,6 +57,7 @@ import {
   buildCaptureInputFromStoreEpisode,
   EpisodeCaptureInput,
   NotesApiError,
+  playLibraryEpisodeAt,
   usePineNotesStore,
 } from '../../engine/notes/notesService';
 import { noteKeyForEpisode } from '../../engine/notes/archivePlayback';
@@ -76,8 +77,19 @@ import { deleteBookmarkConfirmation } from '../../engine/utils/confirmationCopy'
 import { isUntimedTranscript } from '../../engine/utils/playbackDisplay';
 import { appendShareUrl, shareableEpisodeUrl } from '../../engine/utils/shareUrls';
 import { useReadableContentStyle } from '../../components/safeLayout';
+import {
+  type PlayingFileFacts,
+  publisherTranscriptClock,
+  publisherTranscriptEndSec,
+} from '../../engine/playback/transcriptFollow';
+import { BackToNowButton } from '../../components/transcript/BackToNowButton';
+import { EpisodeTranscriptList } from '../../components/transcript/EpisodeTranscriptList';
+import { useTranscriptFollow } from '../../components/transcript/useTranscriptFollow';
 
 type DetailSection = 'notes' | 'chapters' | 'transcript' | 'bookmarks';
+const NO_CUES: TranscriptCue[] = [];
+const openPlayer = () => router.push('/player');
+const stayHere = () => {};
 /** With Text Size raising chapters, a chapter title keeps at least this share of its row. */
 const CHAPTER_TITLE_MIN_SHARE = '50%';
 /** The chapter number's column at 100%. */
@@ -351,45 +363,6 @@ const EpisodeChaptersSection = React.memo(function EpisodeChaptersSection({
         </TextArea>
       )}
     </View>
-  );
-});
-
-const EpisodeTranscriptList = React.memo(function EpisodeTranscriptList({
-  cues,
-  theme,
-  onJumpToTimestamp,
-}: {
-  cues: TranscriptCue[];
-  theme: PineTheme;
-  onJumpToTimestamp: (ms: number) => void;
-}) {
-  return (
-    <>
-      {cues.map((cue, idx) => (
-        <TouchableOpacity
-          key={idx}
-          onPress={() => onJumpToTimestamp(cue.startMs)}
-          style={[
-            styles.cueRow,
-            { borderBottomColor: theme.colors.separator },
-          ]}
-        >
-          <View style={styles.cueHeader}>
-            <Text style={{ color: theme.colors.accent, fontSize: 11.5, fontWeight: '700' }}>
-              {formatTimeMs(cue.startMs)}
-            </Text>
-            {cue.speaker ? (
-              <Text style={{ color: theme.colors.textSecondary, fontSize: 12, fontWeight: '600' }}>
-                {cue.speaker}
-              </Text>
-            ) : null}
-          </View>
-          <Text style={{ color: theme.colors.text, fontSize: 14, lineHeight: 20 }}>
-            {cue.text}
-          </Text>
-        </TouchableOpacity>
-      ))}
-    </>
   );
 });
 
@@ -670,6 +643,53 @@ export default function EpisodeDetailScreen() {
     [resolvedEpisodeId, isCurrent, seekToMs, playEpisode]
   );
 
+  const cues = transcriptCues ?? NO_CUES;
+  const cueStartsSec = useMemo(() => cues.map((cue) => cue.startMs / 1000), [cues]);
+  const clockFor = useCallback(
+    (file: PlayingFileFacts) => publisherTranscriptClock({ ...file, cues }),
+    [cues]
+  );
+  const {
+    activeIndex: activeCueIndex,
+    showBackToNow,
+    backToNow,
+    afterPlay,
+    playingSecOf,
+    onRowLayout,
+    onListLayout,
+    scrollProps,
+  } = useTranscriptFollow({
+    episode,
+    podcast,
+    isOpen: section === 'transcript' && cues.length > 0 && !loadingTranscript && !transcriptError,
+    startsSec: cueStartsSec,
+    clockFor,
+    fittingLengthSec: useMemo(() => publisherTranscriptEndSec(cues), [cues]),
+    searching: false,
+    targetSec: null,
+    scrollRef: detailScrollRef,
+  });
+
+  const playCue = useCallback(
+    async (ms: number) => {
+      if (!resolvedEpisodeId) return;
+      const playingSec = isCurrent ? playingSecOf(ms / 1000) : null;
+      if (isCurrent && playingSec === null) return jumpToTimestamp(ms);
+      try {
+        if (playingSec === null) {
+          await playEpisode(resolvedEpisodeId, { startPositionMs: ms, warmVideoLookup: true });
+        } else {
+          // Seeks in place, and plays on when paused.
+          await playLibraryEpisodeAt(resolvedEpisodeId, Math.round(playingSec * 1000), getPlayIntentMark());
+        }
+        await afterPlay(openPlayer);
+      } catch (err) {
+        Alert.alert('Playback Error', err instanceof Error ? err.message : String(err));
+      }
+    },
+    [resolvedEpisodeId, isCurrent, playingSecOf, jumpToTimestamp, playEpisode, afterPlay]
+  );
+
   if (!episode) {
     return (
       <View style={[styles.center, { backgroundColor: theme.colors.background }]}>
@@ -683,10 +703,12 @@ export default function EpisodeDetailScreen() {
 
   const handlePlay = () => {
     if (isCurrent) {
-      togglePlayPause({ warmVideoLookup: true }).catch(() => {});
+      togglePlayPause({ warmVideoLookup: true })
+        .then(() => (isPlaying ? undefined : afterPlay(stayHere)))
+        .catch(() => {});
     } else {
       playEpisode(episode.id, { warmVideoLookup: true })
-        .then(() => router.push('/player'))
+        .then(() => afterPlay(openPlayer))
         .catch((err) =>
           Alert.alert('Playback Error', err instanceof Error ? err.message : String(err))
         );
@@ -776,13 +798,15 @@ export default function EpisodeDetailScreen() {
     });
   };
 
-  return (
+  const page = (
     <ScrollView
       ref={detailScrollRef}
       style={{ flex: 1, backgroundColor: theme.colors.background }}
       contentContainerStyle={[{ paddingBottom: 40 }, readableContent]}
+      {...scrollProps}
       onScrollBeginDrag={() => {
         userDraggingScrollRef.current = true;
+        scrollProps.onScrollBeginDrag();
       }}
       onScrollEndDrag={() => {
         userDraggingScrollRef.current = false;
@@ -1024,7 +1048,7 @@ export default function EpisodeDetailScreen() {
       ) : null}
 
       {section === 'transcript' ? (
-        <View style={styles.bodyPad}>
+        <View style={styles.bodyPad} onLayout={onListLayout}>
           {!episode.transcriptUrl ? (
             <View style={styles.emptyTab}>
               <Ionicons
@@ -1104,9 +1128,11 @@ export default function EpisodeDetailScreen() {
           ) : (
             <TextArea area="transcripts">
               <EpisodeTranscriptList
-                cues={transcriptCues ?? []}
+                cues={cues}
+                activeIndex={activeCueIndex}
                 theme={theme}
-                onJumpToTimestamp={jumpToTimestamp}
+                onRowLayout={onRowLayout}
+                onPlayAtMs={playCue}
               />
             </TextArea>
           )}
@@ -1220,9 +1246,17 @@ export default function EpisodeDetailScreen() {
       />
     </ScrollView>
   );
+
+  return (
+    <View style={styles.screen}>
+      {page}
+      {showBackToNow ? <BackToNowButton theme={theme} onPress={backToNow} /> : null}
+    </View>
+  );
 }
 
 const styles = StyleSheet.create({
+  screen: { flex: 1 },
   center: { flex: 1, alignItems: 'center', justifyContent: 'center' },
   headerCard: {
     padding: 14,
@@ -1295,11 +1329,6 @@ const styles = StyleSheet.create({
   chapterNum: { fontSize: 12, fontWeight: '600', textAlign: 'center' },
   chapterTitle: { fontSize: 16, fontWeight: '500' },
   chapterTime: { fontSize: 13, fontWeight: '700', fontVariant: ['tabular-nums'] },
-  cueRow: {
-    paddingVertical: 10,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-  },
-  cueHeader: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8, marginBottom: 3 },
   untimedTranscript: { fontSize: 14, lineHeight: 20 },
   bookmarkComposer: { flexDirection: 'row', gap: 8, marginBottom: 12 },
   bookmarkInput: {

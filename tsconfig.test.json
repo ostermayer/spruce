@@ -220,6 +220,7 @@
     "src/engine/__tests__/appIconPicker.test.ts",
     "src/engine/playback/transcriptFollow.ts",
     "src/engine/playback/transcriptFollowState.ts",
-    "src/engine/__tests__/transcriptFollow.test.ts"
+    "src/engine/__tests__/transcriptFollow.test.ts",
+    "src/engine/__tests__/transcriptFollowScreen.test.ts"
   ]
 }

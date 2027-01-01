@@ -1,0 +1,169 @@
+import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef } from 'react';
+import { useIsFocused } from 'expo-router';
+import type { Episode, Podcast } from '../../models/types';
+import { noteKeyForEpisode } from '../../engine/notes/archivePlayback';
+import { usePineNotesStore } from '../../engine/notes/notesService';
+import {
+  activeRow,
+  toPlayingSec,
+  type PlayingFileFacts,
+  type TranscriptClock,
+  transcriptLines,
+} from '../../engine/playback/transcriptFollow';
+import { followView, initialFollowState, reduceFollow } from '../../engine/playback/transcriptFollowState';
+import { usePineStore } from '../../store/usePineStore';
+import { useAppActive } from '../DowncastUI';
+import { useFocusGatedNotesStore, useFocusGatedStore } from '../focusGatedStore';
+import { isCurrentEpisode, isOtherCut, playingLengthMs, waitForPlayingLength } from './playingFile';
+import { useMotionPreferences } from './useMotionPreferences';
+import { type ScrollViewRef, useTranscriptScroll } from './useTranscriptScroll';
+
+export interface TranscriptFollowOptions {
+  /** The library's episode of this transcript; undefined when it has none. */
+  episode: Episode | undefined;
+  podcast: Podcast | undefined;
+  /** The Transcript tab is open. */
+  isOpen: boolean;
+  /** Each line's start, in the order the list shows them without a search. */
+  startsSec: readonly number[];
+  /** Whether the transcript fits a playing file (memoize it). */
+  clockFor: (file: PlayingFileFacts) => TranscriptClock | null;
+  /** The length of the file the transcript fits; null when no file can ever fit. */
+  fittingLengthSec: number | null;
+  searching: boolean;
+  /** The second a link or bookmark jump points at. */
+  targetSec: number | null;
+  scrollRef: ScrollViewRef;
+  /** Following took over from a jump target. */
+  onFollow?: () => void;
+}
+
+const toFacts = (lengthMs: number, otherCut: boolean): PlayingFileFacts => ({
+  playingSec: lengthMs > 0 ? lengthMs / 1000 : undefined,
+  otherCut,
+});
+
+/** Keeps a transcript on the line that plays. Re-renders on a new line, never on a tick. */
+export function useTranscriptFollow(options: TranscriptFollowOptions) {
+  const { episode, podcast, isOpen, startsSec, clockFor, searching, targetSec, scrollRef } = options;
+  const isFocused = useIsFocused();
+  const appActive = useAppActive();
+  const { screenReader, reduceMotion } = useMotionPreferences();
+  const live = isOpen && isFocused && appActive;
+  const episodeId = episode?.id;
+
+  const episodeKey = useMemo(
+    () => (episode ? noteKeyForEpisode(episode, podcast) : null),
+    [episode, podcast]
+  );
+  const lines = useMemo(() => transcriptLines(startsSec), [startsSec]);
+  const isCurrent = useFocusGatedStore(live, (s) => isCurrentEpisode(s, episodeId));
+  const lengthMs = useFocusGatedStore(live, (s) => playingLengthMs(s, episodeId));
+  const otherCut = useFocusGatedNotesStore(live, (s) =>
+    episode && episodeKey !== null ? isOtherCut(s, episodeKey, episode) : true
+  );
+  const clock = useMemo(() => clockFor(toFacts(lengthMs, otherCut)), [clockFor, lengthMs, otherCut]);
+  const activeIndex = useFocusGatedStore(live, (s) =>
+    clock && isCurrentEpisode(s, episodeId) ? activeRow(lines, clock, s.playback.positionMs / 1000) : -1
+  );
+
+  const inputs = { episodeId: episodeId ?? null, isCurrent, isOpen, targetSec };
+  const [stored, dispatch] = useReducer(reduceFollow, inputs, initialFollowState);
+  // In the same render, so no frame shows the last episode's state.
+  const state = reduceFollow(stored, { type: 'inputs', inputs });
+  if (state !== stored) dispatch({ type: 'inputs', inputs });
+  const { autoScroll, showBackToNow } = followView(state, { activeIndex, searching, screenReader });
+  const scroll = useTranscriptScroll(scrollRef, activeIndex, autoScroll, reduceMotion);
+
+  const { onFollow } = options;
+  const follow = useCallback(() => {
+    dispatch({ type: 'follow' });
+    onFollow?.();
+  }, [onFollow]);
+  const { scrollToRow } = scroll;
+  const backToNow = useCallback(() => {
+    follow();
+    // Following never scrolls for a screen reader, so the tap itself does.
+    if (screenReader) scrollToRow(activeIndex);
+  }, [follow, screenReader, scrollToRow, activeIndex]);
+
+  const afterPlay = useFollowAfterPlay({ ...options, episodeKey, isFocused, follow });
+  return {
+    /** The row that plays now, or -1. */
+    activeIndex: isOpen ? activeIndex : -1,
+    showBackToNow,
+    backToNow,
+    afterPlay,
+    /** Where a line starts in the playing file; null while the transcript cannot be followed. */
+    playingSecOf: useCallback(
+      (startSec: number) => (isOpen && clock ? toPlayingSec(clock, startSec) : null),
+      [isOpen, clock]
+    ),
+    onRowLayout: scroll.onRowLayout,
+    onListLayout: scroll.onListLayout,
+    /** For the ScrollView. React Native reports only the listener's own scrolls to these two. */
+    scrollProps: useScrollProps(scroll.onViewLayout, dispatch),
+  };
+}
+
+function useScrollProps(
+  onLayout: ReturnType<typeof useTranscriptScroll>['onViewLayout'],
+  dispatch: (event: { type: 'drag' }) => void
+) {
+  return useMemo(() => {
+    const onHandScroll = () => dispatch({ type: 'drag' });
+    return { onLayout, onScrollBeginDrag: onHandScroll, onScrollToTop: onHandScroll };
+  }, [onLayout, dispatch]);
+}
+
+interface AfterPlayOptions extends TranscriptFollowOptions {
+  episodeKey: string | null;
+  isFocused: boolean;
+  follow: () => void;
+}
+
+/** Whether the transcript fits this episode's file if the file is `lengthMs` long. */
+function fitsLength({ episode, episodeKey, clockFor }: AfterPlayOptions, lengthMs: number): boolean {
+  if (!episode || episodeKey === null) return false;
+  const otherCut = isOtherCut(usePineNotesStore.getState(), episodeKey, episode);
+  return clockFor(toFacts(lengthMs, otherCut)) !== null;
+}
+
+/** The started episode, when its transcript is open and could fit; else undefined. */
+function followableEpisodeId(options: AfterPlayOptions): string | undefined {
+  const { episode, isOpen, fittingLengthSec } = options;
+  if (!isOpen || !episode || fittingLengthSec === null) return undefined;
+  if (!isCurrentEpisode(usePineStore.getState(), episode.id)) return undefined;
+  return fitsLength(options, fittingLengthSec * 1000) ? episode.id : undefined;
+}
+
+/**
+ * What happens once Play or a tapped line has started this episode: stay and follow when the
+ * transcript fits the file, else `openPlayer`, as on every other tab. Whether it fits shows only
+ * once the player has measured the file, so a transcript that could fit waits for that.
+ */
+function useFollowAfterPlay(options: AfterPlayOptions) {
+  const { isFocused } = options;
+  // Read when the play has started, not when it was asked for. It also keeps the callback (and
+  // so every row) the same while the episode's saved position changes.
+  const latestRef = useRef(options);
+  const waitRef = useRef<AbortController | null>(null);
+  useLayoutEffect(() => {
+    latestRef.current = options;
+  });
+  useEffect(() => () => waitRef.current?.abort(), [isFocused]);
+
+  return useCallback(async (openPlayer: () => void): Promise<void> => {
+    const episodeId = followableEpisodeId(latestRef.current);
+    if (episodeId === undefined) return openPlayer();
+    // The listener already left this screen: nothing may open over the next one.
+    if (!latestRef.current.isFocused) return;
+    waitRef.current?.abort();
+    const wait = new AbortController();
+    waitRef.current = wait;
+    const lengthMs = await waitForPlayingLength(episodeId, wait.signal);
+    if (lengthMs === null) return;
+    if (fitsLength(latestRef.current, lengthMs)) latestRef.current.follow();
+    else openPlayer();
+  }, []);
+}

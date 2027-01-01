@@ -14,7 +14,7 @@ import { router, useLocalSearchParams, useNavigation } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { hapticNotification } from '../../engine/utils/haptics';
 import { usePineStore } from '../../store/usePineStore';
-import { PineTheme, usePineTheme } from '../../theme/theme';
+import { usePineTheme } from '../../theme/theme';
 import { PodcastArtwork } from '../../components/PodcastArtwork';
 import { SegmentedBar } from '../../components/DowncastUI';
 import { NotesCreditsModal } from '../../components/NotesPaywallModal';
@@ -49,6 +49,13 @@ import { openMyNotesForNote } from '../../components/notes/myNotesNavigation';
 import { READABLE_COLUMN } from '../../components/layoutMath';
 import { useHorizontalSafeArea } from '../../components/safeLayout';
 import { createSearcher } from '../../engine/search/localSearch';
+import {
+  noteTranscriptClock,
+  type PlayingFileFacts,
+} from '../../engine/playback/transcriptFollow';
+import { BackToNowButton } from '../../components/transcript/BackToNowButton';
+import { NoteTranscriptList } from '../../components/transcript/NoteTranscriptList';
+import { useTranscriptFollow } from '../../components/transcript/useTranscriptFollow';
 
 const searchTranscriptSegments = createSearcher((seg: NoteTranscriptSegment) => ({
   title: seg.text,
@@ -57,107 +64,8 @@ const searchTranscriptSegments = createSearcher((seg: NoteTranscriptSegment) => 
 
 type ViewerTab = 'notes' | 'transcript';
 
-interface IndexedTranscriptSegment {
-  seg: NoteTranscriptSegment;
-  index: number;
-}
-
-const NoteTranscriptList = React.memo(function NoteTranscriptList({
-  segments,
-  bookmarksBySegmentIndex,
-  highlightedSec,
-  theme,
-  onSegmentLayout,
-  onPlayAtSec,
-}: {
-  segments: IndexedTranscriptSegment[];
-  bookmarksBySegmentIndex: Map<number, CorrelatedBookmark[]>;
-  highlightedSec: number | null;
-  theme: PineTheme;
-  onSegmentLayout: (index: number, seg: NoteTranscriptSegment, y: number) => void;
-  onPlayAtSec: (startSec: number) => void;
-}) {
-  return (
-    <>
-      {segments.map(({ seg, index }) => {
-        const segBookmarks = bookmarksBySegmentIndex.get(index) ?? [];
-        const isTarget =
-          highlightedSec !== null &&
-          highlightedSec >= seg.startSec &&
-          highlightedSec <= Math.max(seg.endSec, seg.startSec + 6);
-        const hasBookmark = segBookmarks.length > 0;
-
-        return (
-          <TouchableOpacity
-            key={`${seg.startSec}-${index}`}
-            activeOpacity={0.7}
-            onLayout={(e) => onSegmentLayout(index, seg, e.nativeEvent.layout.y)}
-            onPress={() => onPlayAtSec(seg.startSec)}
-            style={[
-              styles.cueRow,
-              {
-                borderBottomColor: theme.colors.separator,
-                backgroundColor: isTarget
-                  ? theme.colors.accentSubtle
-                  : hasBookmark
-                    ? 'rgba(240, 178, 58, 0.09)'
-                    : 'transparent',
-                borderLeftColor: hasBookmark
-                  ? theme.colors.starred
-                  : isTarget
-                    ? theme.colors.accent
-                    : 'transparent',
-              },
-            ]}
-          >
-            <View style={styles.cueHeader}>
-              <Text style={[styles.cueTime, { color: theme.colors.accent }]}>
-                [{formatTimestampSec(seg.startSec)}]
-              </Text>
-              {seg.speaker ? (
-                <Text
-                  style={[
-                    styles.cueSpeaker,
-                    { color: theme.colors.textSecondary },
-                  ]}
-                >
-                  {seg.speaker}
-                </Text>
-              ) : null}
-              {segBookmarks.map((cb) => (
-                <View
-                  key={cb.bookmark.id}
-                  style={[
-                    styles.cueBookmarkBadge,
-                    { backgroundColor: 'rgba(240, 178, 58, 0.22)' },
-                  ]}
-                >
-                  <Ionicons
-                    name="bookmark"
-                    size={10}
-                    color={theme.colors.starred}
-                  />
-                  <Text
-                    numberOfLines={1}
-                    style={[
-                      styles.cueBookmarkText,
-                      { color: theme.colors.starred },
-                    ]}
-                  >
-                    {cb.displayLabel}
-                  </Text>
-                </View>
-              ))}
-            </View>
-            <Text style={[styles.cueBody, { color: theme.colors.text }]}>
-              {seg.text}
-            </Text>
-          </TouchableOpacity>
-        );
-      })}
-    </>
-  );
-});
+const openPlayer = () => router.push('/player');
+const stayHere = () => {};
 
 function describeNoteDeletion(note: EpisodeNote): string {
   if (note.status === 'ready') {
@@ -385,7 +293,11 @@ export default function NoteDetailScreen() {
   );
 
   const handlePlayOrRedownload = useCallback(
-    async (mode: 'play' | 'download', startPositionSec?: number) => {
+    async (
+      mode: 'play' | 'download',
+      startPositionSec?: number,
+      onPlayed: () => void | Promise<void> = openPlayer
+    ) => {
       if (!note) return;
       try {
         const res = await playOrRedownloadFromNote(note, {
@@ -393,7 +305,7 @@ export default function NoteDetailScreen() {
           startPositionSec,
         });
         if (res.action === 'played') {
-          router.push('/player');
+          await onPlayed();
           return;
         }
         if (res.action === 'downloaded') {
@@ -427,7 +339,7 @@ export default function NoteDetailScreen() {
                       startPositionSec,
                       allowResubscribe: true,
                     });
-                    if (retry.action === 'played') router.push('/player');
+                    if (retry.action === 'played') await onPlayed();
                     else if (retry.action === 'downloaded') {
                       Alert.alert('Download Started', `Downloading "${note.episodeTitle}"…`);
                     } else if (retry.action === 'already_downloaded') {
@@ -484,16 +396,51 @@ export default function NoteDetailScreen() {
     [note]
   );
 
+  const segmentStartsSec = useMemo(() => cleanTranscript.map((seg) => seg.startSec), [cleanTranscript]);
+  const measuredDurationSec = note?.measuredDurationSec;
+  const clockFor = useCallback(
+    (file: PlayingFileFacts) => noteTranscriptClock({ ...file, measuredDurationSec }),
+    [measuredDurationSec]
+  );
+  const dropJumpTarget = useCallback(() => {
+    setHighlightedSec(null);
+    pendingScrollSecRef.current = null;
+    if (jumpScrollTimerRef.current) clearTimeout(jumpScrollTimerRef.current);
+  }, []);
+  const {
+    activeIndex: activeSegmentIndex,
+    showBackToNow,
+    backToNow,
+    afterPlay,
+    playingSecOf,
+    onRowLayout,
+    onListLayout,
+    scrollProps,
+  } = useTranscriptFollow({
+    episode: libraryEpisode,
+    podcast: libraryMatch.podcast,
+    isOpen: note?.status === 'ready' && activeTab === 'transcript' && cleanTranscript.length > 0,
+    startsSec: segmentStartsSec,
+    clockFor,
+    fittingLengthSec: measuredDurationSec ?? null,
+    searching: transcriptQuery.trim().length > 0,
+    targetSec: highlightedSec,
+    scrollRef,
+    onFollow: dropJumpTarget,
+  });
+  const followOrOpenPlayer = useCallback(() => afterPlay(openPlayer), [afterPlay]);
+
   const handlePrimaryPlayToggle = useCallback(async () => {
     if (libraryEpisode && currentEpisodeId === libraryEpisode.id) {
       if (isPlaying) {
         await pausePlayback();
       } else {
         await togglePlayPause({ warmVideoLookup: true });
+        await afterPlay(stayHere);
       }
       return;
     }
-    await handlePlayOrRedownload('play');
+    await handlePlayOrRedownload('play', undefined, followOrOpenPlayer);
   }, [
     libraryEpisode,
     currentEpisodeId,
@@ -501,18 +448,21 @@ export default function NoteDetailScreen() {
     pausePlayback,
     togglePlayPause,
     handlePlayOrRedownload,
+    afterPlay,
+    followOrOpenPlayer,
   ]);
 
   const handlePlaySegment = useCallback(
     (startSec: number) => {
-      handlePlayOrRedownload('play', startSec);
+      handlePlayOrRedownload('play', playingSecOf(startSec) ?? startSec, followOrOpenPlayer);
     },
-    [handlePlayOrRedownload]
+    [handlePlayOrRedownload, playingSecOf, followOrOpenPlayer]
   );
 
   const handleSegmentLayout = useCallback(
     (index: number, seg: NoteTranscriptSegment, y: number) => {
       segmentYMapRef.current[index] = y;
+      onRowLayout(index, y);
       const pendingSec = pendingScrollSecRef.current;
       if (
         pendingSec !== null &&
@@ -522,7 +472,7 @@ export default function NoteDetailScreen() {
         scrollToSegmentForSec(pendingSec);
       }
     },
-    [scrollToSegmentForSec]
+    [scrollToSegmentForSec, onRowLayout]
   );
 
   const handleOpenMyNotes = useCallback(() => {
@@ -876,6 +826,7 @@ export default function NoteDetailScreen() {
     <View style={[{ flex: 1, backgroundColor: theme.colors.background }, sidePadding]}>
       <ScrollView
         ref={scrollRef}
+        {...scrollProps}
         contentContainerStyle={[{ paddingBottom: 48 }, READABLE_COLUMN]}
         keyboardShouldPersistTaps="handled"
       >
@@ -1651,6 +1602,7 @@ export default function NoteDetailScreen() {
             style={styles.transcriptWrap}
             onLayout={(e) => {
               transcriptWrapYRef.current = e.nativeEvent.layout.y;
+              onListLayout(e);
             }}
           >
             <View
@@ -1716,6 +1668,7 @@ export default function NoteDetailScreen() {
                   segments={filteredTranscript}
                   bookmarksBySegmentIndex={bookmarksBySegmentIndex}
                   highlightedSec={highlightedSec}
+                  activeIndex={activeSegmentIndex}
                   theme={theme}
                   onSegmentLayout={handleSegmentLayout}
                   onPlayAtSec={handlePlaySegment}
@@ -1725,6 +1678,8 @@ export default function NoteDetailScreen() {
           </View>
         ) : null}
       </ScrollView>
+
+      {showBackToNow ? <BackToNowButton theme={theme} onPress={backToNow} /> : null}
 
       <NotesCreditsModal
         visible={creditsModalVisible}
@@ -2028,46 +1983,6 @@ const styles = StyleSheet.create({
   emptyTranscript: {
     alignItems: 'center',
     paddingVertical: 32,
-  },
-  cueRow: {
-    paddingVertical: 10,
-    paddingHorizontal: 10,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderLeftWidth: 3,
-    borderRadius: 6,
-    gap: 4,
-  },
-  cueHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    flexWrap: 'wrap',
-    gap: 7,
-  },
-  cueTime: {
-    fontSize: 12,
-    fontWeight: '800',
-    fontVariant: ['tabular-nums'],
-  },
-  cueSpeaker: {
-    fontSize: 12,
-    fontWeight: '700',
-  },
-  cueBookmarkBadge: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    paddingHorizontal: 7,
-    paddingVertical: 2,
-    borderRadius: 999,
-    maxWidth: '75%',
-  },
-  cueBookmarkText: {
-    fontSize: 11,
-    fontWeight: '700',
-  },
-  cueBody: {
-    fontSize: 14,
-    lineHeight: 21,
   },
   myNotesHeaderRow: {
     flexDirection: 'row',
