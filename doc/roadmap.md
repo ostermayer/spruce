@@ -179,6 +179,7 @@ Settings gets a switch named **Translation Features**. It is off until the liste
 - **On:** two switches appear under it. Each turns on by itself, without the other:
   - **Audio Translation:** spoken audio.
   - **Notes and Transcript Translation:** Notes, transcripts and the episode's show notes.
+- **Both switches can be set for the whole app or for one show.** A show's settings have the same menu with On, Off or Same as everywhere else, as Smart Speed has. The show's choice wins. With Translation Features off in the app's settings, the menu is hidden on shows too.
 - **Translating all episodes of a show** covers both: the audio, and the Notes and transcript. Only the parts whose switch is on are made and charged. The price shows each part.
 - **What costs credits (Dan, 2027-01-01):**
   - Free: the app's own text in every language.
