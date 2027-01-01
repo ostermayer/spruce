@@ -398,9 +398,17 @@ export default function NoteDetailScreen() {
 
   const segmentStartsSec = useMemo(() => cleanTranscript.map((seg) => seg.startSec), [cleanTranscript]);
   const measuredDurationSec = note?.measuredDurationSec;
+  const noteAds = note?.adSegments;
+  const notePossibleAds = note?.possibleAdSegments;
   const clockFor = useCallback(
-    (file: PlayingFileFacts) => noteTranscriptClock({ ...file, measuredDurationSec }),
-    [measuredDurationSec]
+    (file: PlayingFileFacts) =>
+      noteTranscriptClock({
+        ...file,
+        measuredDurationSec,
+        adSegments: noteAds,
+        possibleAdSegments: notePossibleAds,
+      }),
+    [measuredDurationSec, noteAds, notePossibleAds]
   );
   const dropJumpTarget = useCallback(() => {
     setHighlightedSec(null);

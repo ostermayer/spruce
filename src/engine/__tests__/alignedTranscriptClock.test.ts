@@ -10,8 +10,9 @@ import {
   withAlignedRecords,
 } from '../notes/daiAlignmentRows';
 import { extractShowRuns } from '../notes/daiTrackService';
+import { normalizeAdSegments } from '../notes/notesModel';
 import { migrateNotesDatabase, NotesBindValue, NotesDatabase } from '../notes/notesSchema';
-import { alignedTranscriptClock, RunReference } from '../playback/alignedTranscriptClock';
+import { alignedTranscriptClock, RunReference, TranscriptCut } from '../playback/alignedTranscriptClock';
 import { alignDaiTrack } from '../playback/daiTrack';
 import { alignedFileKey, resolveAlignedAdSegments } from '../playback/smartSkip';
 import {
@@ -32,7 +33,14 @@ const run = (startSec: number, endSec: number, offsetSec: number, over: Partial<
   endSec: endSec + offsetSec,
   reference: { startSec, endSec, offsetSec, driftSec: 0, trackSec: TRACK_SEC, ...over },
 });
-const clockOf = (...runs: DaiShowRunSpan[]) => alignedTranscriptClock(runs, TRACK_SEC);
+/** A note of the same cut: its ads are what the runs leave out. */
+const noteOf = (runs: readonly DaiShowRunSpan[]) => {
+  const edges = [0, ...runs.flatMap(({ reference }) => (reference ? [reference.startSec, reference.endSec] : [])), TRACK_SEC];
+  const adSegments = [];
+  for (let i = 0; i < edges.length; i += 2) adSegments.push({ startSec: edges[i], endSec: edges[i + 1] });
+  return { measuredDurationSec: TRACK_SEC, adSegments };
+};
+const clockOf = (...runs: DaiShowRunSpan[]) => alignedTranscriptClock(runs, noteOf(runs));
 const mapped = (clock: TranscriptClock | null, lines: number[]) => lines.map((sec) => toPlayingSec(clock!, sec));
 
 describe('a transcript clock from the alignment', () => {
@@ -87,16 +95,39 @@ describe('a transcript clock from the alignment', () => {
   it('ignores a replayed stretch, and refuses an old row and another cut’s reference', () => {
     const replay = { startSec: 462, endSec: 485 };
     assert.deepEqual(clockOf(two[0], replay, two[1]), clockOf(...two));
-    assert.equal(alignedTranscriptClock(two.map(({ startSec, endSec }) => ({ startSec, endSec })), TRACK_SEC), null);
-    assert.ok(alignedTranscriptClock(two, TRACK_SEC + 2));
-    for (const other of [TRACK_SEC + 2.1, 900, undefined]) assert.equal(alignedTranscriptClock(two, other), null);
+    assert.equal(alignedTranscriptClock(two.map(({ startSec, endSec }) => ({ startSec, endSec })), noteOf(two)), null);
+    assert.ok(alignedTranscriptClock(two, { ...noteOf(two), measuredDurationSec: TRACK_SEC + 2 }));
+    for (const measuredDurationSec of [TRACK_SEC + 2.1, 900, undefined]) {
+      assert.equal(alignedTranscriptClock(two, { ...noteOf(two), measuredDurationSec }), null);
+    }
+  });
+
+  it('refuses a reference of the note’s length whose ads are not where the note has them', () => {
+    const clock = (ads: Partial<TranscriptCut>, runs = two) =>
+      alignedTranscriptClock(runs, { measuredDurationSec: TRACK_SEC, ...ads });
+    const at = (startSec: number, endSec: number) => [{ startSec, endSec }];
+    assert.ok(clock({ adSegments: at(400, 420) }));
+    assert.ok(clock({ adSegments: [], possibleAdSegments: at(400, 420) }), 'a possible ad counts');
+    assert.ok(clock({ adSegments: at(400, 410), possibleAdSegments: at(405, 412) }), 'mostly, each second once');
+    assert.equal(clock({ adSegments: at(400, 409), possibleAdSegments: at(400, 409) }), null);
+    for (const ads of [{}, { adSegments: [] }, { adSegments: at(0, 20) }, { adSegments: at(415, 435) }]) {
+      assert.equal(clock(ads), null);
+    }
+    // Before the first run and after the last one.
+    const inner = [run(90, 900, 60)];
+    assert.ok(clock({ adSegments: [...at(0, 90), ...at(900, 1000)] }, inner));
+    assert.equal(clock({ adSegments: at(0, 90) }, inner), null);
+    assert.equal(clock({ adSegments: at(900, 1000) }, inner), null);
+    // Rounded cues leave a few seconds, and a run without one offset is show all the same.
+    assert.ok(clock({}, [run(4, 400, 60), run(404.9, 996, 70)]));
+    assert.ok(clock({}, [run(0, 400, 60), run(400, 700, 70, { driftSec: 0.6 }), run(700, 1000, 80)]));
   });
 });
 
 describe('which clock a note gets', () => {
   const runs = [run(0, 400, 60), run(420, 1000, 70)];
   const clock = (over: Partial<Parameters<typeof noteTranscriptClock>[0]> = {}) =>
-    noteTranscriptClock({ playingSec: 1100, otherCut: false, measuredDurationSec: TRACK_SEC, alignedRuns: runs, ...over });
+    noteTranscriptClock({ playingSec: 1100, otherCut: false, ...noteOf(runs), alignedRuns: runs, ...over });
 
   it('is the alignment’s for a file of another length, but never for a vetoed or unmeasured one', () => {
     assert.equal(clock()?.spans.length, 2);
@@ -178,6 +209,7 @@ describe('from a real alignment to the marked line', () => {
       const record = await storedRecord(reference, local);
       const clock = noteTranscriptClock({
         playingSec: local.durationSec, otherCut: false, measuredDurationSec: reference.durationSec,
+        adSegments: normalizeAdSegments(reference.ads, reference.durationSec),
         alignedRuns: mapsOf(record).alignedShowRunsByFile![alignedFileKey(KEY, HASH)],
       });
       assert.ok(clock);
@@ -222,6 +254,19 @@ describe('from a real alignment to the marked line', () => {
       assert.equal(skips(record), skips(withoutReference(record)));
     });
   }
+
+  it('refuses a real alignment to a later copy of the note’s length with its ad elsewhere', async () => {
+    const [noteCut, laterCopy] = [cut(ad(60, 1), a, b), cut(a, ad(60, 2), b)];
+    const local = cut(a, ad(90, 3), b);
+    const record = await storedRecord(laterCopy, local);
+    const clockFor = (made: Cut) => noteTranscriptClock({
+      playingSec: local.durationSec, otherCut: false, measuredDurationSec: made.durationSec,
+      adSegments: normalizeAdSegments(made.ads, made.durationSec), alignedRuns: record.showRuns,
+    });
+    assert.equal(noteCut.durationSec, laterCopy.durationSec);
+    assert.ok(clockFor(laterCopy));
+    assert.equal(clockFor(noteCut), null);
+  });
 
   it('reads a malformed reference as none and keeps the run for Smart Skip', async () => {
     const db = database();

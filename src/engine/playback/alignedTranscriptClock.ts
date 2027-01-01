@@ -19,6 +19,19 @@ export interface RunReference {
   trackSec: number;
 }
 
+interface Stretch {
+  startSec: number;
+  endSec: number;
+}
+
+/** What a note says of the cut its transcript was made from. */
+export interface TranscriptCut {
+  /** The length the server measured. */
+  measuredDurationSec: number | undefined;
+  adSegments?: readonly Stretch[];
+  possibleAdSegments?: readonly Stretch[];
+}
+
 /** A show run as stored: its span in the listener's file, and its place in the reference. */
 export interface AlignedRun {
   startSec: number;
@@ -32,6 +45,10 @@ const MAX_OFFSET_DRIFT_SEC = 0.5;
 const MAX_RUN_OVERLAP_SEC = 1;
 /** Offsets under this leave the file on the transcript's own timeline. */
 const SAME_TIMELINE_SEC = 0.5;
+/** Shorter stretches outside every run are edges and rounded cues. A note keeps no ad this short. */
+const MAX_UNEXPLAINED_SEC = 5;
+/** The share of a longer stretch that must be the note's ads: a short piece of show can stand beside an ad. */
+const MIN_AD_SHARE = 0.5;
 const MS = 1000;
 
 const roundMs = (sec: number) => Math.round(sec * MS) / MS;
@@ -77,21 +94,59 @@ function endedBefore(span: TranscriptClockSpan, next: TranscriptClockSpan): Tran
   return lengthSec > 0 && span.lengthSec - lengthSec <= MAX_RUN_OVERLAP_SEC ? { ...span, lengthSec } : null;
 }
 
+/** The seconds of `stretch` that lie in `spans`, each counted once. */
+function coveredSec(stretch: Stretch, spans: readonly Stretch[]): number {
+  let covered = 0;
+  let fromSec = stretch.startSec;
+  for (const span of [...spans].sort((a, b) => a.startSec - b.startSec)) {
+    const startSec = Math.max(fromSec, span.startSec);
+    const endSec = Math.min(stretch.endSec, span.endSec);
+    if (endSec <= startSec) continue;
+    covered += endSec - startSec;
+    fromSec = endSec;
+  }
+  return covered;
+}
+
+/** The stretches of the reference that are in none of its runs. */
+function outsideRuns(references: readonly RunReference[], trackSec: number): Stretch[] {
+  const stretches: Stretch[] = [];
+  let fromSec = 0;
+  for (const { startSec, endSec } of references) {
+    stretches.push({ startSec: fromSec, endSec: startSec });
+    fromSec = Math.max(fromSec, endSec);
+  }
+  return [...stretches, { startSec: fromSec, endSec: trackSec }];
+}
+
+/**
+ * Whether the reference is the cut the note was made from. The length alone does not tell: a later
+ * copy can be as long with its ads elsewhere. The aligner ends a run at each ad of the reference,
+ * so what no run covers must be mostly where the note has its ads.
+ */
+function isNotesCut(references: readonly RunReference[], note: TranscriptCut): boolean {
+  if (!references.every(({ trackSec }) => doesEpisodeAdDurationMatch(trackSec, note.measuredDurationSec))) return false;
+  const ads = [...(note.adSegments ?? []), ...(note.possibleAdSegments ?? [])];
+  return outsideRuns(references, references[0].trackSec).every((stretch) => {
+    const lengthSec = stretch.endSec - stretch.startSec;
+    return lengthSec <= MAX_UNEXPLAINED_SEC || coveredSec(stretch, ads) >= lengthSec * MIN_AD_SHARE;
+  });
+}
+
 /**
  * The clock of a note's transcript in an aligned file: one span per run. Null for rows without
  * references, a reference that is not the note's cut, and runs that contradict each other.
  */
 export function alignedTranscriptClock(
   runs: readonly AlignedRun[],
-  measuredDurationSec: number | undefined
+  note: TranscriptCut
 ): TranscriptClock | null {
+  // A replayed stretch is show too, but it has no place in the transcript's order.
+  const references = runs.flatMap(({ reference }) => (reference ? [reference] : []));
+  if (references.length === 0 || !isNotesCut(references, note)) return null;
   const spans: TranscriptClockSpan[] = [];
-  for (const { reference } of runs) {
-    // A replayed stretch is show too, but it has no place in the transcript's order.
-    if (!reference) continue;
-    if (!doesEpisodeAdDurationMatch(reference.trackSec, measuredDurationSec)) return null;
-    if (reference.driftSec > MAX_OFFSET_DRIFT_SEC) continue;
-    const { startSec, endSec, offsetSec } = reference;
+  for (const { startSec, endSec, offsetSec, driftSec } of references) {
+    if (driftSec > MAX_OFFSET_DRIFT_SEC) continue;
     const span = { playStartSec: startSec + offsetSec, transcriptStartSec: startSec, lengthSec: endSec - startSec };
     const previous = spans.pop();
     if (previous) {

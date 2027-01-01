@@ -7,7 +7,7 @@
  * share one timeline, or a clock from the DAI alignment (`alignedTranscriptClock.ts`).
  */
 import { isUntimedTranscript } from '../utils/playbackDisplay';
-import { alignedTranscriptClock, type AlignedRun, keepsTimeline } from './alignedTranscriptClock';
+import { alignedTranscriptClock, type AlignedRun, keepsTimeline, type TranscriptCut } from './alignedTranscriptClock';
 import { doesEpisodeAdDurationMatch } from './smartSkip';
 
 /** A stretch of the playing file that the transcript covers at the same pace. */
@@ -54,13 +54,11 @@ export interface PlayingFileFacts {
  * length rule), or one the alignment placed against that cut. The alignment goes first when it
  * moves the show, because two cuts of one length can hold their ads in other places.
  */
-export function noteTranscriptClock(
-  params: PlayingFileFacts & { measuredDurationSec: number | undefined }
-): TranscriptClock | null {
+export function noteTranscriptClock(params: PlayingFileFacts & TranscriptCut): TranscriptClock | null {
   const { playingSec, otherCut, alignedRuns, measuredDurationSec } = params;
   if (otherCut || !playingSec || !Number.isFinite(playingSec)) return null;
   const sameLength = doesEpisodeAdDurationMatch(playingSec, measuredDurationSec);
-  const aligned = alignedRuns ? alignedTranscriptClock(alignedRuns, measuredDurationSec) : null;
+  const aligned = alignedRuns ? alignedTranscriptClock(alignedRuns, params) : null;
   if (aligned && !(sameLength && keepsTimeline(aligned))) return aligned;
   return sameLength ? IDENTITY_CLOCK : null;
 }

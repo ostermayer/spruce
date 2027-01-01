@@ -274,7 +274,7 @@ describe('following a transcript on the screen', () => {
 });
 
 describe('a download with other ads than the server’s copy', () => {
-  // A 60 s ad before line 2.
+  // A 60 s ad before line 2, where the server’s copy has none.
   const reference = (startSec: number, endSec: number, offsetSec: number) => ({
     startSec: startSec + offsetSec, endSec: endSec + offsetSec,
     reference: { startSec, endSec, offsetSec, driftSec: 0, trackSec: LENGTH_MS / 1000 },
