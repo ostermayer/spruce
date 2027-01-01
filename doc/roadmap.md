@@ -179,6 +179,8 @@ Hear an episode in your own language. The listener picks how much is translated:
 - **Selected shows:** each new episode of the show.
 - **All shows**, with a clear price and a spending limit before it starts.
 
+It is a credits feature: a translation uses the listener's credits, like Notes (Dan, 2027-01-01). While an episode plays, the listener can switch to **Original language** and back at the same place in the show. Switching costs nothing.
+
 One translation is made per recording and language, then shared with every listener of a public episode. The transcript follows along in both languages. Chapters, ad skipping and your place in the show move between the original and the translation.
 
 To decide before any code:
