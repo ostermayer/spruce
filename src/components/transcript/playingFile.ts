@@ -4,7 +4,13 @@ import type { PlayingFileFacts } from '../../engine/playback/transcriptFollow';
 import { currentInlineTransport } from '../../engine/playback/inlineYoutubeTransport';
 import { alignedFileKey, isPlayingDownloadDivergent } from '../../engine/playback/smartSkip';
 import { localFileExists } from '../../engine/downloads/downloadManager';
-import { getMeasuredDurationMs, isPlayingDownloadedFile, usePineStore } from '../../store/usePineStore';
+import {
+  getMeasuredDurationMs,
+  getPlaybackGeneration,
+  isPlayingDownloadedFile,
+  isPlayLoading,
+  usePineStore,
+} from '../../store/usePineStore';
 import { downloadHashOf } from './downloadHash';
 
 type PineState = ReturnType<typeof usePineStore.getState>;
@@ -73,8 +79,15 @@ export function alignedRunsOf(notes: NotesState, episodeKey: string, episode: Ep
 }
 
 /**
+ * The load that just ended no longer counts: another play was asked for, or a dropped or failed
+ * one took the player. A play that landed has left the pending slot, so what loads is a newer one.
+ */
+const isLoadReplaced = (): boolean => isPlayLoading() || getPlaybackGeneration() === 0;
+
+/**
  * Waits until the player has measured the episode that just started: its length in ms, 0 when
- * the limit passed first or other media plays (that never gets a length here), or null when the wait was aborted or another episode took over.
+ * the limit passed first or other media plays (that never gets a length here), or null when the
+ * wait was aborted or something else took the player.
  */
 export function waitForPlayingLength(episodeId: string, signal: AbortSignal): Promise<number | null> {
   return new Promise((resolve) => {
@@ -89,7 +102,7 @@ export function waitForPlayingLength(episodeId: string, signal: AbortSignal): Pr
     const onAbort = () => finish(null);
     const settled = (state: PineState): boolean => {
       const lengthMs = playingLengthMs(state, episodeId);
-      const current = isCurrentEpisode(state, episodeId);
+      const current = isCurrentEpisode(state, episodeId) && !isLoadReplaced();
       if (current && lengthMs === 0 && !playsOtherMedia(state)) return false;
       finish(current ? lengthMs : null);
       return true;
@@ -97,7 +110,7 @@ export function waitForPlayingLength(episodeId: string, signal: AbortSignal): Pr
     if (signal.aborted) return finish(null);
     if (settled(usePineStore.getState())) return;
     signal.addEventListener('abort', onAbort);
-    timer = setTimeout(() => finish(0), LENGTH_WAIT_LIMIT_MS);
+    timer = setTimeout(() => finish(isLoadReplaced() ? null : 0), LENGTH_WAIT_LIMIT_MS);
     unsubscribe = usePineStore.subscribe(settled);
   });
 }

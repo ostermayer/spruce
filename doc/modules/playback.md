@@ -387,7 +387,7 @@ Audio that continues past a cue of the first kind, and what lies beside it, is s
 | `useTranscriptFollow` | Subscribes to the row index, never to the position, and only while the tab is open, the screen focused and the app active. |
 | `useTranscriptScroll`, `useMotionPreferences` | Puts the row a quarter of the way down the view. Reduce Motion: a jump. Screen reader: only when the button is tapped. |
 
-A null clock means no highlight, no button and no message. The length is known only after playback starts, so Play or a tapped line on a transcript that could fit waits for it up to 4 s (`waitForPlayingLength`), then stays or opens the player. Leaving the screen or the tab ends it with nothing opened. Alternate media and inline YouTube never get a length here, so the player opens at once. `startSecOf` gives the place a tapped line starts at, also in a download that is not loaded yet.
+A null clock means no highlight, no button and no message. The length is known only after playback starts, so Play or a tapped line on a transcript that could fit waits for it up to 4 s (`waitForPlayingLength`), then stays or opens the player. Leaving the screen or the tab, another play, or a lost load ends it with nothing opened. Alternate media and inline YouTube never get a length here, so the player opens at once. `startSecOf` gives the place a tapped line starts at, also in a download that is not loaded yet.
 
 ## Show notes
 

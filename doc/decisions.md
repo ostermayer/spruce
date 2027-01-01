@@ -1117,7 +1117,7 @@ Date: 2027-01-01. (ADR-064 is on another branch.)
 - In audio outside every run the last line stays marked. A tapped line that is in no run does what it did before.
 - A publisher transcript never uses the alignment: nothing proves which cut its times belong to.
 - Without a clock everything works as before, with no message.
-- Play and a tapped line stay on the Transcript tab. Whether the transcript fits is known only once the player has measured the file, so the screen waits up to 4 s for that, then opens the player as before. It does not wait when the transcript can never fit.
+- Play and a tapped line stay on the Transcript tab. Whether the transcript fits is known only once the player has measured the file, so the screen waits up to 4 s for that, then opens the player as before. It does not wait when the transcript can never fit. The wait ends with nothing opened when another play is asked for (`isPlayLoading`) or the player lost the load (`getPlaybackGeneration` is 0).
 - The screens subscribe to the current line, not to the position. The list stays a ScrollView with memoized rows.
 
 **Consequences.**

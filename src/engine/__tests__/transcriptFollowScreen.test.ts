@@ -83,7 +83,7 @@ interface Follow {
 }
 
 async function mountFollow(options: { screenReader?: boolean; reduceMotion?: boolean; current?: string; note?: boolean } = {}) {
-  const world = { lengthMs: LENGTH_MS, focused: true, active: true, isOpen: true, renders: 0, local: true, inline: false, fileExists: true, hashed: 0, hash: async () => 'hash' };
+  const world = { lengthMs: LENGTH_MS, focused: true, active: true, isOpen: true, renders: 0, local: true, inline: false, fileExists: true, hashed: 0, playLoading: false, generation: 1, hash: async () => 'hash' };
   const store = create(() => ({
     playback: { currentEpisodeId: options.current ?? 'one', positionMs: 0, usingAlternateMedia: false },
   }));
@@ -117,6 +117,7 @@ async function mountFollow(options: { screenReader?: boolean; reduceMotion?: boo
     'expo-router': { useIsFocused: () => world.focused },
     'store/usePineStore': {
       usePineStore: store, getMeasuredDurationMs: () => world.lengthMs, isPlayingDownloadedFile: () => world.local,
+      isPlayLoading: () => world.playLoading, getPlaybackGeneration: () => world.generation,
     },
     'engine/notes/notesService': { usePineNotesStore: notes },
     'engine/playback/inlineYoutubeTransport': { currentInlineTransport: () => (world.inline ? {} : null) },
@@ -512,6 +513,27 @@ describe('after Play on the transcript', () => {
       assert.equal(p.opened(), 0);
       assert.equal(p.h.timers.size, 0);
       await p.h.done();
+    }
+  });
+
+  it('opens nothing once another play is asked for, or the player lost the load', async () => {
+    type World = Awaited<ReturnType<typeof mountFollow>>['world'];
+    const replacedBy: Partial<World>[] = [{ playLoading: true }, { generation: 0 }];
+    for (const change of replacedBy) {
+      for (const told of [true, false]) {
+        const p = await play(0);
+        Object.assign(p.h.world, change);
+        if (told) {
+          await p.h.playAt(0);
+          assert.equal(p.settled(), true, 'ends at once');
+        } else {
+          await p.h.act(() => p.h.timers.forEach((fire) => fire()));
+        }
+        await p.wait;
+        assert.equal(p.opened(), 0);
+        assert.equal(p.h.timers.size, 0);
+        await p.h.done();
+      }
     }
   });
 
