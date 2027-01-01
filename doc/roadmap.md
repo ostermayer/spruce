@@ -184,22 +184,30 @@ Settings gets a switch named **Translation Features**. It is off until the liste
   - Credits: translating Notes.
   - Credits: translating the show notes an episode displays.
 - **Translate any Notes, transcript or show notes at any time:** choose **Translate** on a ready set of Notes, a transcript or an episode's show notes, old or new, and pick the language. The original is kept, and **Original language** switches back.
-- The price shows before the work starts, and nothing is translated by itself because the setting is on.
+- The price shows before the work starts, and turning on the setting alone translates nothing. Only a listener who also turns on translation for a show or for all episodes has it done in the background.
 - One translation per recording and language is kept and shared for public episodes, so later listeners do not wait. Private episodes are never shared.
 - Turning the setting off hides the features. Translations already made stay on the device and come back when it is on again.
 - The app's own **Language** setting (20 languages, 1.0.8) is separate: it is free, always visible, and does not need this setting.
 
 To decide: the price of a text translation, and whether a show's own transcript can be translated and shared.
 
-### Podcasts translated into spoken audio, in real time (Dan, 2027-01-01)
+### Podcasts translated into spoken audio (Dan, 2027-01-01)
 
 Shows only when translation features are on (see above).
 
-Hear an episode in your own language while it plays: the translation is made in real time, so the listener does not wait for the whole episode. The listener picks how much is translated:
+Hear an episode in your own language without waiting: the translation is either ready before Play, or made in real time while the episode plays. The listener picks how much is translated:
 
 - **One episode**, from the episode or the player.
 - **Selected shows:** each new episode of the show.
-- **All shows**, with a clear price and a spending limit before it starts.
+- **All episodes**, with a clear price and a spending limit before it starts.
+
+**Ready before Play (Dan, 2027-01-01).** With all episodes (or a show) turned on, and as long as the listener has credits, Spruce translates new episodes in the background and uses credits for it. The translated audio is ready when the listener presses Play.
+
+- Without enough credits it stops, says so once, and the episode plays in its original language. It goes on when credits are added.
+- It never goes over the spending limit.
+- It counts from the moment it is turned on: new episodes only, not the whole back catalog.
+- An episode that is not ready yet is translated in real time, or plays in its original language.
+- An episode another listener already had translated is ready at once.
 
 It is a credits feature: a translation uses the listener's credits, like Notes (Dan, 2027-01-01). While an episode plays, the listener can switch to **Original language** and back at the same place in the show. Switching costs nothing.
 
