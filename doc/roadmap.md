@@ -79,7 +79,7 @@ The standing device checks are under "Open platform threads".
 - [ ] Texts the server sends (errors, notices), notifications, permission prompts, store pages and screenshots.
 - [ ] **The website in the same 20 languages (Dan, 2027-01-01):** a language menu on every page changes the site at once, and each language has its own address for search engines. Support comes with it. The English text of Privacy and Terms stays the binding one.
 - [ ] **A website highlight that Spruce is fully multilingual.** It goes live together with the release that has the languages, not before.
-- To decide: whether Notes come in the listener's language or the show's (a model cost), and who checks the translations.
+- Notes stay in the show's language unless the listener translates them (see "Translation features"). To decide: who checks the interface translations.
 
 ## Google Play: credits by Lightning too (Dan, 2026-12-28)
 
@@ -171,7 +171,23 @@ The transcript moves with the audio, line by line.
 - Only the lines near the screen are drawn (see "List virtualization"), so long episodes stay smooth and save battery. Nothing runs while the tab is closed or the screen is off.
 - VoiceOver and TalkBack do not read each new line aloud. Reduce Motion turns off the smooth scrolling. It works at every Text Size.
 
+### Translation features: one setting, off by default (Dan, 2027-01-01)
+
+Settings gets **Turn on translation features**. It is off until the listener turns it on.
+
+- **Off:** nothing about translating content shows anywhere: no buttons, menu items, prices or hints.
+- **On:** it unlocks every translation feature: Notes, transcripts and spoken audio.
+- **Translate any Notes or transcript at any time:** choose **Translate** on a ready set of Notes or a transcript, old or new, and pick the language. The original is kept, and **Original language** switches back.
+- Translating uses credits. The price shows before the work starts, and nothing is translated by itself because the setting is on.
+- One translation per recording and language is kept and shared for public episodes, so later listeners do not wait. Private episodes are never shared.
+- Turning the setting off hides the features. Translations already made stay on the device and come back when it is on again.
+- The app's own **Language** setting (20 languages, 1.0.8) is separate: it is free, always visible, and does not need this setting.
+
+To decide: the price of a text translation, and whether a show's own transcript can be translated and shared.
+
 ### Podcasts translated into spoken audio (Dan, 2027-01-01)
+
+Shows only when translation features are on (see above).
 
 Hear an episode in your own language. The listener picks how much is translated:
 
