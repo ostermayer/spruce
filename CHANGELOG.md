@@ -7,17 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
+## [1.0.6] - 2026-12-26
+
+Android build 16 (1 January 2027) replaces build 13.
+
+### Added in build 16
 
 - **Smart Speed for each show**: a show's settings now have their own Smart Speed choice: on, off, or the same as everywhere else. It syncs and backs up with the show.
 
-### Changed
+### Changed in build 16
 
 - **Smart Speed shortens more pauses**: it now works as well at 1.5x and 2x as at normal speed, starts a little sooner, and shortens each pause more. The speed sheet tells you when your listening speed leaves no room to shorten pauses.
 - **Better ad times for episodes you already have**: when you next play or download an episode whose ads Spruce found earlier, it checks once for more exact times. Until they arrive, Smart Skip keeps using the times it has.
 - **Lightning on Google Play installs**: Add Credits offers Lightning below the Google Play packs, as on iPhone.
 
-### Fixed
+### Fixed in build 16
 
 - **Smart Speed's saved time** no longer counts moments when Spruce could not measure the sound.
 - **Smart Skip on Auto skips sure ads again**: in some downloaded episodes a pause near the start or end of an ad left only the Skip Ad button. Those ads are now skipped, also in very long episodes and before a short outro. Episodes you already have are checked once more when you next play them.
@@ -30,8 +34,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Credits & Spending** shows a Lightning payment as soon as its credits arrive.
 - **Lightning amounts** say which one is selected with VoiceOver and TalkBack, and stay inside their buttons at large Text Size.
 - **Add Credits now says how private feeds work**: the screen said private feeds are skipped. In fact Notes and Archive work with them when the episode's file opens without your saved password, unless you turn on Skip Private / Authenticated Feeds, which leaves out the feeds Spruce recognizes as private. The screen now says what is sent: the episode's audio or video link, which can include your personal access code, but not your saved password. The message for a private episode that was not sent no longer promises notes for files that need a password. The screen also says that the half price for episodes other listeners already have is for public episodes.
-
-## [1.0.6] - 2026-12-26
 
 ### Added
 

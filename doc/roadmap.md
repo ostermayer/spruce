@@ -3,6 +3,7 @@
 ## Current state
 
 - **Versions.** The last release is 1.0.4 (2026-12-16). `app.json` on `main` still says 1.0.4 (iOS build `2`, Android `versionCode` `12`). The next release is 1.0.6. There is no 1.0.5 release: finished work that was planned for 1.0.5 ships in 1.0.6. `release/1.0.6` sets version 1.0.6 with iOS build `14` and Android `versionCode` `14` (build 13 was the first test build). From 1.0.6 on, the iOS build number equals the Android `versionCode`. Bundle id and package `com.spruceapp.player`.
+- **Where 1.0.6 is.** The GitHub release `v1.0.6` and Zapstore carry Android build 16 (2027-01-01), which replaces build 13; its source is tag `v1.0.6-vc16`. iOS build 16 is in TestFlight.
 - **Where 1.0.4 is.** The GitHub release `v1.0.4` carries the Android APK, build 11. It replaced build 10, which closed at launch. Build 2 for iOS and `versionCode` 12 for Android were prepared on 2026-12-17. The Zapstore release record for 1.0.4 still names build 10 (checked on its relay, 2026-12-22). The repo does not show which iOS version after 1.0.0 (build 4) is live on the App Store (unverified).
 - **Platforms.** iOS, the Android APK and Zapstore ship the same version and features together (ADR-036).
 - **SDK.** Expo SDK 58, React Native 0.88, React 19.3, TypeScript 6.0 (`package.json`).
