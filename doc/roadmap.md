@@ -76,6 +76,8 @@ The standing device checks are under "Open platform threads".
 - [ ] Plurals, dates, numbers and sizes by language. Right-to-left layout if Arabic, Urdu or another such language is among the 20.
 - [ ] Check long translations with large Text Size on small phones, and with VoiceOver and TalkBack.
 - [ ] Texts the server sends (errors, notices), notifications, permission prompts, store pages and screenshots.
+- [ ] **The website in the same 20 languages (Dan, 2027-01-01):** a language menu on every page changes the site at once, and each language has its own address for search engines. Support comes with it. The English text of Privacy and Terms stays the binding one.
+- [ ] **A website highlight that Spruce is fully multilingual.** It goes live together with the release that has the languages, not before.
 - To decide: whether Notes come in the listener's language or the show's (a model cost), and who checks the translations.
 
 ## Google Play: credits by Lightning too (Dan, 2026-12-28)
@@ -156,6 +158,35 @@ All companion apps and platforms (iPhone, iPad, Android, CarPlay, Apple Watch, a
 - **CarPlay Audio completion & polish:** `modules/spruce-carplay` and `plugins/withCarPlay.js` already ship the base `CPTemplateApplicationScene` integration (gated behind `com.apple.developer.carplay-audio` until Apple approves the entitlement). Complete and harden CarPlay for launch: avoid rebuilding all templates on every play/pause/speed tick so head-unit scroll position stays intact (NAT-24), prevent double-pushing the Now Playing template (NAT-25), surface a clear CarPlay alert when an Archive play requires payment, keep Up Next/priority order synced cleanly on Pear sync and restore, and verify cold-launch + playback controls on CarPlay Simulator and a real head unit.
 - **Apple Watch app (watchOS):** Build a native SwiftUI watchOS companion target (configured cleanly via Expo config plugin, SF Pro typography) synced with Spruce's Pear-synced library via iPhone (`WatchConnectivity` bridge into the Pear sync state — plus direct Pear sync if watchOS runtime constraints allow): Now Playing controls (play/pause, skip intervals, speed, chapter jumps, Smart Speed), browsing Up Next / Unplayed / Downloads, transferring selected episodes for standalone offline Apple Watch playback (with `AVAudioSession` background audio), and feeding playback positions and played state straight back into the Pear sync protocol for every paired device.
 - **Apple TV app (tvOS):** Build a tvOS living-room Spruce app designed for Apple TV and the Siri Remote focus engine, joined directly to the listener's **Pear P2P sync** group: full audio and video podcast playback (including chapters and Smart Skip), browsing subscriptions, playlists, and Up Next, real-time Pear sync of library/positions/played state/settings across every device, and a big-screen view for show notes and transcripts.
+
+### Follow the transcript while you listen (Dan, 2027-01-01)
+
+The transcript moves with the audio, line by line.
+
+- It starts when you press Play on an episode's Transcript tab, and when you open the Transcript tab of the episode that is already playing.
+- The current line is highlighted and stays in view. Scrolling by hand stops the following; one tap on "Back to now" starts it again. Tapping a line plays from there.
+- It follows seeks, speed changes, Smart Speed and Smart Skip. Ads are not in the transcript, so the last line before an ad stays marked while an ad plays.
+- Times must fit the listener's own file. When a show puts different ads into each download, use the alignment Spruce already has, and do not follow when the match is not certain.
+- Only the lines near the screen are drawn (see "List virtualization"), so long episodes stay smooth and save battery. Nothing runs while the tab is closed or the screen is off.
+- VoiceOver and TalkBack do not read each new line aloud. Reduce Motion turns off the smooth scrolling. It works at every Text Size.
+
+### Podcasts translated into spoken audio (Dan, 2027-01-01)
+
+Hear an episode in your own language. The listener picks how much is translated:
+
+- **One episode**, from the episode or the player.
+- **Selected shows:** each new episode of the show.
+- **All shows**, with a clear price and a spending limit before it starts.
+
+One translation is made per recording and language, then shared with every listener of a public episode. The transcript follows along in both languages. Chapters, ad skipping and your place in the show move between the original and the translation.
+
+To decide before any code:
+
+- Price for the listener, shown before the work starts.
+- The voices: neutral voices, or voices like the speakers'. The second needs the speakers' permission.
+- The right to translate and share a show's audio: whether the show must agree first, and how a show can say no. Get legal advice.
+- Private feeds: never shared with other listeners.
+- A first test: a few episodes in two or three languages, judged by native speakers.
 
 ### Smaller open items (no order yet)
 
