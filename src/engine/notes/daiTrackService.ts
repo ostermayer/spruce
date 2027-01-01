@@ -15,6 +15,7 @@
  *  - Re-checks if a newer edition arrived while a job was actively running.
  */
 
+import { runReference } from '../playback/alignedTranscriptClock';
 import { alignDaiTrack, InsertionEvidenceInput, TrackResult } from '../playback/daiTrack';
 import {
   canonicalTimelineDigest,
@@ -187,14 +188,15 @@ export function isTrackSettled(
   return !(record.status === 'failed' && record.reason === 'timeout' && record.attempts < DAI_MAX_ATTEMPTS);
 }
 
-function extractShowRuns(result: TrackResult): DaiShowRunSpan[] {
+export function extractShowRuns(result: TrackResult, referenceSec: number): DaiShowRunSpan[] {
   if (result.status !== 'aligned') return [];
   const runs: DaiShowRunSpan[] = [];
   for (const r of result.runs) {
     const startSec = roundTenth(r.start.latestSec);
     const endSec = roundTenth(r.end.earliestSec);
     if (Number.isFinite(startSec) && Number.isFinite(endSec) && endSec > startSec) {
-      runs.push({ startSec, endSec });
+      const reference = runReference(r, referenceSec);
+      runs.push({ startSec, endSec, ...(reference ? { reference } : {}) });
     }
   }
   // Persist vetoed interior show matches as protected intervals so feed sponsor chapters cannot
@@ -270,7 +272,7 @@ function recordOf(params: {
     coverage: result.status === 'failed' ? 0 : result.coverage,
     adSegments,
     possibleAdSegments,
-    showRuns: extractShowRuns(result),
+    showRuns: extractShowRuns(result, edition.serverDurationSec),
     attempts,
     updatedAt: now,
   };

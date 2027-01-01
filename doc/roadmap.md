@@ -165,7 +165,8 @@ All companion apps and platforms (iPhone, iPad, Android, CarPlay, Apple Watch, a
 The transcript moves with the audio, line by line.
 
 - **Step 1 is done (2027-01-01, ADR-065):** both transcripts (Notes, and the publisher's on the episode page) follow when they share one timeline with the playing file: the lengths match and the DAI alignment does not call the file another cut. Otherwise nothing changes.
-- **Step 2 is open:** follow in a file with other ads, with a `TranscriptClock` made from the DAI alignment (`transcriptFollow.ts`). Drawing only the lines near the screen is open too (see "List virtualization").
+- **Step 2 is done (2027-01-01, ADR-065):** a note's transcript also follows in a download with other ads, by the DAI alignment (`alignedTranscriptClock.ts`). Downloads aligned by an older version of the app do not follow until they are aligned again.
+- Open: a tapped line of an aligned download that is not loaded yet should start at the line's place in that file. Drawing only the lines near the screen is open too (see "List virtualization").
 - Still to check on a device: the scrolling in a long episode, VoiceOver, TalkBack and Reduce Motion.
 
 The plan:

@@ -1031,6 +1031,15 @@ export function getMeasuredDurationMs(episodeId: string): number {
   return measuredDurationFor(usePineStore.getState().playback.currentEpisodeId, episodeId);
 }
 
+/** True while the player holds `episodeId`'s downloaded file, not a stream of it. */
+export function isPlayingDownloadedFile(episodeId: string): boolean {
+  return (
+    usePineStore.getState().playback.currentEpisodeId === episodeId &&
+    activeSourceLocalGen !== 0 &&
+    activeSourceLocalGen === activePlaybackGen
+  );
+}
+
 /** A play is loading, or a listener tap holds the slot for one (a Watch Video tap then yields). */
 export function isPlayLoading(): boolean {
   return pendingPlay.isLoading;

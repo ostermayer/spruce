@@ -14,7 +14,7 @@ import { followView, initialFollowState, reduceFollow } from '../../engine/playb
 import { usePineStore } from '../../store/usePineStore';
 import { useAppActive } from '../DowncastUI';
 import { useFocusGatedNotesStore, useFocusGatedStore } from '../focusGatedStore';
-import { isCurrentEpisode, isOtherCut, playingLengthMs, waitForPlayingLength } from './playingFile';
+import { alignedRunsOf, isCurrentEpisode, isOtherCut, playingLengthMs, playsDownload, waitForPlayingLength } from './playingFile';
 import { useMotionPreferences } from './useMotionPreferences';
 import { type ScrollViewRef, useTranscriptScroll } from './useTranscriptScroll';
 
@@ -38,9 +38,14 @@ export interface TranscriptFollowOptions {
   onFollow?: () => void;
 }
 
-const toFacts = (lengthMs: number, otherCut: boolean): PlayingFileFacts => ({
+const toFacts = (
+  lengthMs: number,
+  otherCut: boolean,
+  alignedRuns: PlayingFileFacts['alignedRuns']
+): PlayingFileFacts => ({
   playingSec: lengthMs > 0 ? lengthMs / 1000 : undefined,
   otherCut,
+  alignedRuns,
 });
 
 /** Keeps a transcript on the line that plays. Re-renders on a new line, never on a tick. */
@@ -62,7 +67,14 @@ export function useTranscriptFollow(options: TranscriptFollowOptions) {
   const otherCut = useFocusGatedNotesStore(live, (s) =>
     episode && episodeKey !== null ? isOtherCut(s, episodeKey, episode) : true
   );
-  const clock = useMemo(() => clockFor(toFacts(lengthMs, otherCut)), [clockFor, lengthMs, otherCut]);
+  const isDownload = useFocusGatedStore(live, (s) => playsDownload(s, episodeId));
+  const alignedRuns = useFocusGatedNotesStore(live, (s) =>
+    isDownload && episode && episodeKey !== null ? alignedRunsOf(s, episodeKey, episode) : undefined
+  );
+  const clock = useMemo(
+    () => clockFor(toFacts(lengthMs, otherCut, alignedRuns)),
+    [clockFor, lengthMs, otherCut, alignedRuns]
+  );
   const activeIndex = useFocusGatedStore(live, (s) =>
     clock && isCurrentEpisode(s, episodeId) ? activeRow(lines, clock, s.playback.positionMs / 1000) : -1
   );
@@ -125,8 +137,10 @@ interface AfterPlayOptions extends TranscriptFollowOptions {
 /** Whether the transcript fits this episode's file if the file is `lengthMs` long. */
 function fitsLength({ episode, episodeKey, clockFor }: AfterPlayOptions, lengthMs: number): boolean {
   if (!episode || episodeKey === null) return false;
-  const otherCut = isOtherCut(usePineNotesStore.getState(), episodeKey, episode);
-  return clockFor(toFacts(lengthMs, otherCut)) !== null;
+  const notes = usePineNotesStore.getState();
+  const isDownload = playsDownload(usePineStore.getState(), episode.id);
+  const alignedRuns = isDownload ? alignedRunsOf(notes, episodeKey, episode) : undefined;
+  return clockFor(toFacts(lengthMs, isOtherCut(notes, episodeKey, episode), alignedRuns)) !== null;
 }
 
 /** The started episode, when its transcript is open and could fit; else undefined. */

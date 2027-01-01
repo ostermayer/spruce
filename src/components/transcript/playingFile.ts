@@ -1,8 +1,9 @@
 import type { Episode } from '../../models/types';
 import { usePineNotesStore } from '../../engine/notes/notesService';
+import type { PlayingFileFacts } from '../../engine/playback/transcriptFollow';
 import { currentInlineTransport } from '../../engine/playback/inlineYoutubeTransport';
-import { isPlayingDownloadDivergent, resolveAlignedContentHash } from '../../engine/playback/smartSkip';
-import { getMeasuredDurationMs, usePineStore } from '../../store/usePineStore';
+import { alignedFileKey, isPlayingDownloadDivergent, resolveAlignedContentHash } from '../../engine/playback/smartSkip';
+import { getMeasuredDurationMs, isPlayingDownloadedFile, usePineStore } from '../../store/usePineStore';
 
 type PineState = ReturnType<typeof usePineStore.getState>;
 type NotesState = ReturnType<typeof usePineNotesStore.getState>;
@@ -24,9 +25,8 @@ export function playingLengthMs(state: PineState, episodeId: string | undefined)
 }
 
 /**
- * Smart Skip's own verdict on the download (`resolveDownloadDaiState`). The store does not tell
- * the screens whether the file or a stream plays, so a stream counts as the download: that can
- * only refuse to follow, never follow wrongly.
+ * Smart Skip's own verdict on the download (`resolveDownloadDaiState`). A stream is held to it
+ * too: that can only refuse to follow, never follow wrongly.
  */
 export function isOtherCut(notes: NotesState, episodeKey: string, episode: Episode): boolean {
   return isPlayingDownloadDivergent({
@@ -42,6 +42,20 @@ export function isOtherCut(notes: NotesState, episodeKey: string, episode: Episo
     alignedVersionByFile: notes.alignedVersionByFile,
     alignmentsLoaded: notes.daiAlignmentsLoaded,
   });
+}
+
+/** This episode's own downloaded file plays: no stream, alternate video or inline YouTube. */
+export const playsDownload = (state: PineState, episodeId: string | undefined): boolean =>
+  episodeId !== undefined && playingLengthMs(state, episodeId) > 0 && isPlayingDownloadedFile(episodeId);
+
+/** The show runs the alignment found in the download, by the content hash Smart Skip uses too. */
+export function alignedRunsOf(notes: NotesState, episodeKey: string, episode: Episode): PlayingFileFacts['alignedRuns'] {
+  const contentHash = resolveAlignedContentHash({
+    noted: notes.episodeContentHashById[episode.id],
+    downloadedAt: episode.downloadedAt,
+    playingLocalFile: episode.downloadStatus === 'downloaded',
+  });
+  return contentHash ? notes.alignedShowRunsByFile[alignedFileKey(episodeKey, contentHash)] : undefined;
 }
 
 /**

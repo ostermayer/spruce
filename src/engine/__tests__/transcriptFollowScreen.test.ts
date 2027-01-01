@@ -8,7 +8,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { fakeReactNative, mountForTest } from './hostFixture';
-import { publisherTranscriptClock, publisherTranscriptEndSec } from '../playback/transcriptFollow';
+import { noteTranscriptClock, PlayingFileFacts, publisherTranscriptClock, publisherTranscriptEndSec } from '../playback/transcriptFollow';
 
 const ROOT = path.resolve(__dirname, '..', '..', '..');
 const SRC = path.join(ROOT, 'src');
@@ -68,28 +68,30 @@ const LENGTH_MS = 40_000;
 const ROW_HEIGHT = 100;
 const LIST_Y = 500;
 const VIEW_HEIGHT = 800;
-const EPISODE = { id: 'one', guid: 'g', podcastId: 'show' };
+const EPISODE = { id: 'one', guid: 'g', podcastId: 'show', downloadStatus: 'downloaded', downloadedAt: 1 };
 
 interface Follow {
   activeIndex: number;
   showBackToNow: boolean;
   backToNow: () => void;
   afterPlay: (open: () => void) => Promise<void>;
+  playingSecOf: (startSec: number) => number | null;
   onRowLayout: (row: number, y: number) => void;
   onListLayout: (event: unknown) => void;
   scrollProps: { onLayout: (event: unknown) => void; onScrollBeginDrag: () => void };
 }
 
-async function mountFollow(options: { screenReader?: boolean; reduceMotion?: boolean; current?: string } = {}) {
-  const world = { lengthMs: LENGTH_MS, focused: true, active: true, isOpen: true, renders: 0 };
+async function mountFollow(options: { screenReader?: boolean; reduceMotion?: boolean; current?: string; note?: boolean } = {}) {
+  const world = { lengthMs: LENGTH_MS, focused: true, active: true, isOpen: true, renders: 0, local: true };
   const store = create(() => ({
     playback: { currentEpisodeId: options.current ?? 'one', positionMs: 0, usingAlternateMedia: false },
   }));
   const notes = create(() => ({
     divergentFiles: {} as Record<string, true>,
-    episodeContentHashById: { one: { contentHash: 'hash' } },
+    episodeContentHashById: { one: { contentHash: 'hash', downloadedAt: 1 } },
     alignedAdSegmentsByFile: {},
     alignedVersionByFile: {},
+    alignedShowRunsByFile: {} as Record<string, unknown[]>,
     daiAlignmentsLoaded: true,
   }));
   const timers = new Map<number, () => void>();
@@ -112,7 +114,9 @@ async function mountFollow(options: { screenReader?: boolean; reduceMotion?: boo
   const given = {
     'react-native': host,
     'expo-router': { useIsFocused: () => world.focused },
-    'store/usePineStore': { usePineStore: store, getMeasuredDurationMs: () => world.lengthMs },
+    'store/usePineStore': {
+      usePineStore: store, getMeasuredDurationMs: () => world.lengthMs, isPlayingDownloadedFile: () => world.local,
+    },
     'engine/notes/notesService': { usePineNotesStore: notes },
     'engine/notes/archivePlayback': { noteKeyForEpisode: () => 'key' },
     'components/DowncastUI': { useAppActive: () => world.active },
@@ -133,8 +137,10 @@ async function mountFollow(options: { screenReader?: boolean; reduceMotion?: boo
   const { EpisodeTranscriptList } = loadApp('components/transcript/EpisodeTranscriptList.tsx', given, clock);
   const scrollRef = { current: { scrollTo: (to: { y: number; animated: boolean }) => scrolls.push(to) } };
   const startsSec = CUES.map((cue) => cue.startMs / 1000);
-  const clockFor = (file: { playingSec: number | undefined; otherCut: boolean }) =>
-    publisherTranscriptClock({ ...file, cues: CUES });
+  const clockFor = (file: PlayingFileFacts) =>
+    options.note
+      ? noteTranscriptClock({ ...file, measuredDurationSec: LENGTH_MS / 1000 })
+      : publisherTranscriptClock({ ...file, cues: CUES });
   const theme = { colors: {} };
   const onPlayAtMs = () => {};
   let follow!: Follow;
@@ -262,6 +268,65 @@ describe('following a transcript on the screen', () => {
     h.world.focused = true;
     await h.redraw();
     assert.equal(h.follow().activeIndex, 2);
+    await h.done();
+  });
+});
+
+describe('a download with other ads than the server’s copy', () => {
+  // A 60 s ad before line 2.
+  const reference = (startSec: number, endSec: number, offsetSec: number) => ({
+    startSec: startSec + offsetSec, endSec: endSec + offsetSec,
+    reference: { startSec, endSec, offsetSec, driftSec: 0, trackSec: LENGTH_MS / 1000 },
+  });
+  const runs = { 'key|hash': [reference(0, 20, 0), reference(20, 40, 60)] };
+  const mount = async (note = true) => {
+    const h = await mountFollow({ note });
+    h.world.lengthMs = LENGTH_MS + 60_000;
+    await h.act(() => h.notes.setState({ alignedShowRunsByFile: runs }));
+    return h;
+  };
+
+  it('follows by the alignment, and a tapped line goes where this file has it', async () => {
+    const h = await mount();
+    for (const [sec, line] of [[11, 1], [50, 1], [81, 2], [11, 1], [91, 3]]) {
+      await h.playAt(sec);
+      assert.equal(h.follow().activeIndex, line, `${sec} s`);
+    }
+    assert.equal(h.follow().playingSecOf(20), 80);
+    await h.done();
+  });
+
+  it('marks nothing for a stream, a replaced download, a divergent file or a publisher transcript', async () => {
+    const h = await mount();
+    await h.playAt(81);
+    assert.equal(h.follow().activeIndex, 2);
+    h.world.local = false;
+    await h.playAt(81.5);
+    assert.equal(h.follow().activeIndex, -1);
+    h.world.local = true;
+    await h.playAt(82);
+    assert.equal(h.follow().activeIndex, 2);
+    await h.act(() => h.notes.setState({ divergentFiles: { 'key|hash': true } }));
+    assert.equal(h.follow().activeIndex, -1);
+    await h.act(() => h.notes.setState({
+      divergentFiles: {}, episodeContentHashById: { one: { contentHash: 'hash', downloadedAt: 0 } },
+    }));
+    assert.equal(h.follow().activeIndex, -1, 'the hash is of the download before');
+    await h.done();
+    const publisher = await mount(false);
+    await publisher.playAt(81);
+    assert.equal(publisher.follow().activeIndex, -1);
+    await publisher.done();
+  });
+
+  it('stays on the transcript after Play', async () => {
+    const h = await mount();
+    let opened = 0;
+    await h.act(() => h.follow().afterPlay(() => { opened += 1; }));
+    assert.equal(opened, 0);
+    await h.act(() => h.notes.setState({ alignedShowRunsByFile: {} }));
+    await h.act(() => h.follow().afterPlay(() => { opened += 1; }));
+    assert.equal(opened, 1);
     await h.done();
   });
 });

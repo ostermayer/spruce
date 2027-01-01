@@ -375,12 +375,14 @@ Audio that continues past a cue of the first kind, and what lies beside it, is s
 
 | Part | Role |
 |---|---|
-| `TranscriptClock`, `toTranscriptSec`, `toPlayingSec` | Spans that map playing time to transcript time and back. Only `IDENTITY_CLOCK` is made today. Playing time between two spans is audio the transcript leaves out: it maps to just before the next span. |
-| `noteTranscriptClock` | Identity when `doesEpisodeAdDurationMatch` accepts the note's `measuredDurationSec` and the measured playing length, and the file is not another cut. Else null. |
+| `TranscriptClock`, `toTranscriptSec`, `toPlayingSec` | Spans that map playing time to transcript time and back. `IDENTITY_CLOCK`, or the spans of `alignedTranscriptClock`. Playing time between two spans is audio the transcript leaves out: it maps to just before the next span. |
+| `alignedTranscriptClock.ts` | `runReference` makes the optional `reference` of a stored show run from the aligner's `ShowRun`; `parseRunReference` reads it back, or nothing when malformed. `alignedTranscriptClock(runs, measuredDurationSec)` makes one span per run, or null (ADR-065). `keepsTimeline`: every offset is at most 0.5 s. |
+| `noteTranscriptClock` | The aligned clock when the file has one and it moves the show or the lengths differ. Else identity when `doesEpisodeAdDurationMatch` accepts the note's `measuredDurationSec` and the measured playing length, and the file is not another cut. Else null. |
 | `publisherTranscriptClock` | Identity when the cues are timed and the last one ends at most 2 s after and at most 30 s before the measured playing length, and the file is not another cut. Else null. |
 | `transcriptLines`, `activeLineIndex`, `activeRow` | Sorts the usable starts once, then finds the last line that started by binary search. A line counts 0.1 s early, because a seek can land just before it. |
 | `reduceFollow`, `followView` | `following`, `browsing` (after a drag) or `target` (a jump chose a place), and what that means for scrolling and the button. |
-| `playingFile.ts` | The measured length (`getMeasuredDurationMs`; 0 for alternate media and inline YouTube) and Smart Skip's verdict on the download (`isPlayingDownloadDivergent`). Every playing episode counts as its download, because the store does not expose which one plays. That can only refuse to follow. |
+| `playingFile.ts` | The measured length (`getMeasuredDurationMs`; 0 for alternate media and inline YouTube) and Smart Skip's verdict on the download (`isPlayingDownloadDivergent`). Every playing episode is held to that verdict, a stream too. `alignedRunsOf` gives the show runs of the download, only while `isPlayingDownloadedFile` says that file plays. |
+| `landedPlay.ts` | `playLanded`: whether a tapped play on the episode page landed, or a newer one replaced it. Only a play that landed follows or opens the player. |
 | `useTranscriptFollow` | Subscribes to the row index, never to the position, and only while the tab is open, the screen focused and the app active. |
 | `useTranscriptScroll`, `useMotionPreferences` | Puts the row a quarter of the way down the view. Reduce Motion: a jump. Screen reader: only when the button is tapped. |
 

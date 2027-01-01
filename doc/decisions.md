@@ -1107,16 +1107,25 @@ Date: 2027-01-01. (ADR-064 is on another branch.)
 **Context.** The Transcript tab should move with the audio. Many shows put different ads into each download, so a transcript's times can be wrong for the listener's own file, by minutes. A highlight on the wrong line is worse than none.
 
 **Decision.**
-- Every lookup goes through a `TranscriptClock` between playing time and transcript time. Step 1 makes only the identity clock. Step 2 can add clocks from the DAI alignment without changing the screens.
+- Every lookup goes through a `TranscriptClock` between playing time and transcript time. It is the identity clock, or (step 2) one from the DAI alignment.
 - A note's transcript follows when the length the server measured and the length the player measured differ by at most 2 s, the rule Smart Skip already uses. A publisher states no length, so the last cue must end at most 2 s after the audio and at most 30 s before it.
-- A download that the alignment calls another cut never follows, nor one whose alignment is not settled. The store does not tell the screens whether the file or a stream plays, so a stream is held to the same rule.
+- A download that the alignment calls another cut never follows, nor one whose alignment is not settled. A stream is held to the same rule, which can only refuse to follow.
+- **Step 2: a download with other ads follows a note's transcript by the full-track alignment (ADR-051).** Each real run in `show_runs_json` keeps an optional `reference`: its start and end in the server's copy, the offset the aligner measured on the audio inside the run, how far the offsets at its two ends disagree, and the length of the server's copy. There is no new column and no new aligner version. Smart Skip reads the same records and never looks at the new field (a test compares its results with and without it).
+- That clock is used only for the downloaded file that plays (`isPlayingDownloadedFile`), by its content hash, when the row is `aligned` and the reference's length matches the note's `measuredDurationSec` within 2 s. It goes before the length rule when it moves the show by more than 0.5 s, because two cuts of one length can hold their ads in other places.
+- A run whose ends disagree by more than 0.5 s is dropped. Runs out of order, or overlapping by more than 1 s in either file, give no clock. An overlap up to 1 s is not a contradiction: the server's cues are whole seconds, so the earlier run ends where the next one starts.
+- In audio outside every run the last line stays marked. A tapped line that is in no run does what it did before.
+- A publisher transcript never uses the alignment: nothing proves which cut its times belong to.
 - Without a clock everything works as before, with no message.
 - Play and a tapped line stay on the Transcript tab. Whether the transcript fits is known only once the player has measured the file, so the screen waits up to 4 s for that, then opens the player as before. It does not wait when the transcript can never fit.
 - The screens subscribe to the current line, not to the position. The list stays a ScrollView with memoized rows.
 
 **Consequences.**
-- Shows with other ads in each download usually do not follow until step 2.
-- Two cuts of the same length with ads in other places can show a wrong line until the alignment finds the file divergent. Smart Skip has the same limit.
+- A row written before the `reference` field cannot follow, and is not aligned again for it: the aligner treats it as settled. It gets the field when the file is aligned again for another reason (new ad times or track from the server, a new aligner version, another download).
+- Alignment runs only with Smart Skip on and for public shows, so other downloads keep the length rule.
+- Two cuts of the same length with ads in other places can show a wrong line until the file is aligned. Smart Skip has the same limit.
+- The reference is proved to be the note's cut by its length only. A later server copy of the same length with other ads would pass.
+- A tapped line of an episode that is not loaded starts at the line's own time, as before, because which file will play is not known yet. In a download with other ads that is not the line's place.
+- After a restart the download's content hash is found again only once it plays. Until then its alignment is not settled, so the first Play can open the player; the tab follows when the listener comes back.
 - Play on a slow stream can show the transcript for up to 4 s before the player opens.
 - A publisher transcript whose cues stop more than 30 s before the end does not follow.
 - An episode that is loaded in the store but not in the player (after a restart) has no measured length yet. On the episode page a tapped line then opens the player, as before. Play follows.

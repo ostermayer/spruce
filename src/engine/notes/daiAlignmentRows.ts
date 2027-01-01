@@ -7,6 +7,7 @@
  */
 
 import { DAI_ALIGN_VERSION } from '../playback/daiAlignment';
+import { parseRunReference, type RunReference } from '../playback/alignedTranscriptClock';
 import { alignedFileKey } from '../playback/smartSkip';
 import type { DaiFailReason } from '../playback/daiSearch';
 import { DAI_TIER_B_ENABLED, DAI_TRACK_V2_ENABLED } from './daiFlags';
@@ -29,6 +30,11 @@ export type DaiTrackTier = 'A' | 'B';
 export interface DaiShowRunSpan {
   startSec: number;
   endSec: number;
+  /**
+   * Where the server's copy has this run, for following a transcript (ADR-065). Smart Skip never
+   * reads it. Absent on a replayed stretch and on rows written before it existed.
+   */
+  reference?: RunReference;
 }
 
 export interface DaiAlignmentRecord {
@@ -183,7 +189,8 @@ function parseShowRuns(json: string): DaiShowRunSpan[] {
     const s = item as Record<string, unknown>;
     if (typeof s.startSec !== 'number' || typeof s.endSec !== 'number') continue;
     if (!Number.isFinite(s.startSec) || !Number.isFinite(s.endSec) || s.startSec < 0 || s.endSec <= s.startSec) continue;
-    out.push({ startSec: s.startSec, endSec: s.endSec });
+    const reference = parseRunReference(s.reference);
+    out.push({ startSec: s.startSec, endSec: s.endSec, ...(reference ? { reference } : {}) });
   }
   return out;
 }

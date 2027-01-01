@@ -3,10 +3,11 @@
  * transcript's times fit the playing file at all. Zero React or store imports, so every rule
  * is unit-tested in Node.
  *
- * All lookups go through a `TranscriptClock`. Today only the identity clock exists (the file
- * and the transcript share one timeline); clocks from the DAI alignment come later.
+ * All lookups go through a `TranscriptClock`: the identity clock when the file and the transcript
+ * share one timeline, or a clock from the DAI alignment (`alignedTranscriptClock.ts`).
  */
 import { isUntimedTranscript } from '../utils/playbackDisplay';
+import { alignedTranscriptClock, type AlignedRun, keepsTimeline } from './alignedTranscriptClock';
 import { doesEpisodeAdDurationMatch } from './smartSkip';
 
 /** A stretch of the playing file that the transcript covers at the same pace. */
@@ -44,14 +45,24 @@ export interface PlayingFileFacts {
   playingSec: number | undefined;
   /** The alignment found the file to be another cut, or is not settled for it yet. */
   otherCut: boolean;
+  /** The show runs the alignment found in this very file; undefined for a stream or no alignment. */
+  alignedRuns?: readonly AlignedRun[];
 }
 
-/** A note's transcript fits only the cut the server measured (the Smart Skip length rule). */
+/**
+ * A note's transcript fits the cut the server measured: a file of that length (the Smart Skip
+ * length rule), or one the alignment placed against that cut. The alignment goes first when it
+ * moves the show, because two cuts of one length can hold their ads in other places.
+ */
 export function noteTranscriptClock(
   params: PlayingFileFacts & { measuredDurationSec: number | undefined }
 ): TranscriptClock | null {
-  if (params.otherCut) return null;
-  return doesEpisodeAdDurationMatch(params.playingSec, params.measuredDurationSec) ? IDENTITY_CLOCK : null;
+  const { playingSec, otherCut, alignedRuns, measuredDurationSec } = params;
+  if (otherCut || !playingSec || !Number.isFinite(playingSec)) return null;
+  const sameLength = doesEpisodeAdDurationMatch(playingSec, measuredDurationSec);
+  const aligned = alignedRuns ? alignedTranscriptClock(alignedRuns, measuredDurationSec) : null;
+  if (aligned && !(sameLength && keepsTimeline(aligned))) return aligned;
+  return sameLength ? IDENTITY_CLOCK : null;
 }
 
 interface TimedCue {
@@ -89,19 +100,22 @@ export function toTranscriptSec(clock: TranscriptClock, playingSec: number): num
   for (const span of clock.spans) {
     const intoSpan = playingSec - span.playStartSec;
     if (!(intoSpan >= 0)) break;
-    transcriptSec =
-      intoSpan < span.lengthSec
-        ? span.transcriptStartSec + intoSpan
-        : span.transcriptStartSec + Math.max(0, span.lengthSec - BEFORE_NEXT_SPAN_SEC);
+    // Held back at the span's end too, so the next span's line never shows before its ad.
+    const lastSec = Math.max(0, span.lengthSec - BEFORE_NEXT_SPAN_SEC);
+    transcriptSec = span.transcriptStartSec + Math.min(intoSpan, lastSec);
   }
   return transcriptSec;
 }
 
 /** Transcript time to the playing time it is heard at; null when the file does not have it. */
 export function toPlayingSec(clock: TranscriptClock, transcriptSec: number): number | null {
-  for (const span of clock.spans) {
-    const intoSpan = transcriptSec - span.transcriptStartSec;
-    if (intoSpan >= 0 && intoSpan < span.lengthSec) return span.playStartSec + intoSpan;
+  // From the last span, so a line a moment before a span starts with it, not with the end of the
+  // span before and the ad after that.
+  for (let i = clock.spans.length - 1; i >= 0; i -= 1) {
+    const { playStartSec, transcriptStartSec, lengthSec } = clock.spans[i];
+    const intoSpan = transcriptSec - transcriptStartSec;
+    if (intoSpan < -LINE_START_TOLERANCE_SEC) continue;
+    return intoSpan < lengthSec ? playStartSec + Math.max(0, intoSpan) : null;
   }
   return null;
 }
