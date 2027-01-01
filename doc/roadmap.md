@@ -176,20 +176,26 @@ The transcript moves with the audio, line by line.
 Settings gets a switch named **Translation Features**. It is off until the listener turns it on.
 
 - **Off:** nothing about translating content shows anywhere: no buttons, menu items, prices or hints.
-- **On:** it unlocks every translation feature: Notes, transcripts and spoken audio.
-- **Translate any Notes or transcript at any time:** choose **Translate** on a ready set of Notes or a transcript, old or new, and pick the language. The original is kept, and **Original language** switches back.
-- Translating uses credits. The price shows before the work starts, and nothing is translated by itself because the setting is on.
+- **On:** it unlocks every translation feature: Notes, transcripts, the episode's show notes and spoken audio.
+- **What costs credits (Dan, 2027-01-01):**
+  - Free: the app's own text in every language.
+  - Credits: real-time translation of a podcast's audio.
+  - Credits: translating a transcript.
+  - Credits: translating Notes.
+  - Credits: translating the show notes an episode displays.
+- **Translate any Notes, transcript or show notes at any time:** choose **Translate** on a ready set of Notes, a transcript or an episode's show notes, old or new, and pick the language. The original is kept, and **Original language** switches back.
+- The price shows before the work starts, and nothing is translated by itself because the setting is on.
 - One translation per recording and language is kept and shared for public episodes, so later listeners do not wait. Private episodes are never shared.
 - Turning the setting off hides the features. Translations already made stay on the device and come back when it is on again.
 - The app's own **Language** setting (20 languages, 1.0.8) is separate: it is free, always visible, and does not need this setting.
 
 To decide: the price of a text translation, and whether a show's own transcript can be translated and shared.
 
-### Podcasts translated into spoken audio (Dan, 2027-01-01)
+### Podcasts translated into spoken audio, in real time (Dan, 2027-01-01)
 
 Shows only when translation features are on (see above).
 
-Hear an episode in your own language. The listener picks how much is translated:
+Hear an episode in your own language while it plays: the translation is made in real time, so the listener does not wait for the whole episode. The listener picks how much is translated:
 
 - **One episode**, from the episode or the player.
 - **Selected shows:** each new episode of the show.
