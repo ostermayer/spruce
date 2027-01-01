@@ -68,6 +68,19 @@ The standing device checks are under "Open platform threads".
 8. [ ] **Google Play (unverified).** The console checklist still shows the closed test as open, and nothing in the repo shows an upload. The signed 1.0.1 `.aab` is out of date; any upload needs a new build. This does not hold back 1.0.6.
 9. [ ] Clean up after the release: the `release/1.0.6` worktree and old build artifacts (the older worktrees went on 2026-12-26), and the unmerged `feat/dai-alignment` branch that ADR-049 replaced. Keep `feat/battery` (it holds the battery plan) and `fix/shownotes-glued-times` (see "Deferred findings") until that work is done.
 
+## Release 1.0.7, from build 17 (Dan, 2027-01-01)
+
+iOS build 17 and Android versionCode 17, with the same features on the App Store, Google Play, GitHub and Zapstore. Everything below passes review, all tests and an Android emulator check before the build.
+
+- [ ] **Follow the transcript while you listen** (see its section below).
+- [ ] **The zap button is orange** in every theme.
+- [ ] **The player reopens on the tab you left.** Video stays the first tab only for an episode you have not opened before.
+- [ ] **A failed download tries again by itself** when the connection is back, and its row says what is happening.
+- [ ] **No Notes yet:** the screen says that automatic Notes start after 2 minutes of playing. Notes and transcripts are never made automatically for episodes nobody plays (ADR-056).
+- [ ] **Android streams from hosts that refused it**, such as Buzzsprout.
+- [ ] **A stream that cannot play says so**, and the next Play tries again.
+- [ ] The privacy fix for restored episodes (item 1 under "Next").
+
 ## Planned for 1.0.8: Spruce in 20 languages (Dan, 2026-12-28)
 
 - [ ] **A language setting:** Settings gets a Language row. It follows the phone's language until the listener picks one, and changes the app without a reinstall.
