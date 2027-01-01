@@ -217,6 +217,9 @@
     "src/engine/__tests__/textScale.test.ts",
     "src/engine/__tests__/appIconTemplates.test.ts",
     "src/engine/__tests__/appIconCatalog.test.ts",
-    "src/engine/__tests__/appIconPicker.test.ts"
+    "src/engine/__tests__/appIconPicker.test.ts",
+    "src/engine/playback/transcriptFollow.ts",
+    "src/engine/playback/transcriptFollowState.ts",
+    "src/engine/__tests__/transcriptFollow.test.ts"
   ]
 }
