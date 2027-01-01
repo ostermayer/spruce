@@ -176,7 +176,10 @@ The transcript moves with the audio, line by line.
 Settings gets a switch named **Translation Features**. It is off until the listener turns it on.
 
 - **Off:** nothing about translating content shows anywhere: no buttons, menu items, prices or hints.
-- **On:** it unlocks every translation feature: Notes, transcripts, the episode's show notes and spoken audio.
+- **On:** two switches appear under it. Each turns on by itself, without the other:
+  - **Audio Translation:** spoken audio.
+  - **Notes and Transcript Translation:** Notes, transcripts and the episode's show notes.
+- **Translating all episodes of a show** covers both: the audio, and the Notes and transcript. Only the parts whose switch is on are made and charged. The price shows each part.
 - **What costs credits (Dan, 2027-01-01):**
   - Free: the app's own text in every language.
   - Credits: real-time translation of a podcast's audio.
@@ -193,12 +196,12 @@ To decide: the price of a text translation, and whether a show's own transcript 
 
 ### Podcasts translated into spoken audio (Dan, 2027-01-01)
 
-Shows only when translation features are on (see above).
+Shows only when Translation Features and Audio Translation are on (see above).
 
 Hear an episode in your own language without waiting: the translation is either ready before Play, or made in real time while the episode plays. The listener picks how much is translated:
 
 - **One episode**, from the episode or the player.
-- **Selected shows:** each new episode of the show.
+- **Selected shows:** each new episode of the show, with its transcript when that switch is on too.
 - **All episodes**, with a clear price and a spending limit before it starts.
 
 **Ready before Play (Dan, 2027-01-01).** With all episodes (or a show) turned on, and as long as the listener has credits, Spruce translates new episodes in the background and uses credits for it. The translated audio is ready when the listener presses Play.
