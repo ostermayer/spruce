@@ -176,7 +176,8 @@ function useFollowAfterPlay(options: AfterPlayOptions) {
     const wait = new AbortController();
     waitRef.current = wait;
     const lengthMs = await waitForPlayingLength(episodeId, wait.signal);
-    if (lengthMs === null) return;
+    // Another tab was opened meanwhile: nothing may cover it.
+    if (lengthMs === null || !latestRef.current.isOpen || !latestRef.current.isFocused) return;
     if (fitsLength(latestRef.current, lengthMs)) latestRef.current.follow();
     else openPlayer();
   }, []);

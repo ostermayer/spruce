@@ -82,7 +82,7 @@ interface Follow {
 }
 
 async function mountFollow(options: { screenReader?: boolean; reduceMotion?: boolean; current?: string; note?: boolean } = {}) {
-  const world = { lengthMs: LENGTH_MS, focused: true, active: true, isOpen: true, renders: 0, local: true };
+  const world = { lengthMs: LENGTH_MS, focused: true, active: true, isOpen: true, renders: 0, local: true, inline: false };
   const store = create(() => ({
     playback: { currentEpisodeId: options.current ?? 'one', positionMs: 0, usingAlternateMedia: false },
   }));
@@ -118,6 +118,7 @@ async function mountFollow(options: { screenReader?: boolean; reduceMotion?: boo
       usePineStore: store, getMeasuredDurationMs: () => world.lengthMs, isPlayingDownloadedFile: () => world.local,
     },
     'engine/notes/notesService': { usePineNotesStore: notes },
+    'engine/playback/inlineYoutubeTransport': { currentInlineTransport: () => (world.inline ? {} : null) },
     'engine/notes/archivePlayback': { noteKeyForEpisode: () => 'key' },
     'components/DowncastUI': { useAppActive: () => world.active },
     'components/ScaledText': {
@@ -381,6 +382,39 @@ describe('after Play on the transcript', () => {
       await p.wait;
       assert.equal(p.opened(), 1);
       await p.h.done();
+    }
+  });
+
+  it('opens nothing when the listener went to another tab during the wait', async () => {
+    for (const lengthMs of [LENGTH_MS, 90_000, 0]) {
+      const p = await play(lengthMs);
+      p.h.world.isOpen = false;
+      await p.h.redraw();
+      await p.h.act(() => p.h.timers.forEach((fire) => fire()));
+      await p.h.playAt(1);
+      await p.wait;
+      assert.equal(p.opened(), 0);
+      assert.equal(p.h.timers.size, 0);
+      await p.h.done();
+    }
+  });
+
+  it('opens the player at once for other media, which never gets a length here', async () => {
+    for (const other of ['alternate', 'inline', 'later'] as const) {
+      const h = await mountFollow({ current: 'one' });
+      h.world.lengthMs = 0;
+      if (other === 'inline') h.world.inline = true;
+      await h.playAt(0, { usingAlternateMedia: other === 'alternate' });
+      let opened = 0;
+      const wait = h.follow().afterPlay(() => { opened += 1; });
+      if (other === 'later') {
+        assert.equal(h.timers.size, 1, 'a normal file is waited for');
+        await h.playAt(0, { usingAlternateMedia: true });
+      }
+      await wait;
+      assert.equal(opened, 1, other);
+      assert.equal(h.timers.size, 0);
+      await h.done();
     }
   });
 

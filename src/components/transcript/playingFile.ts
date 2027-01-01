@@ -14,13 +14,17 @@ const LENGTH_WAIT_LIMIT_MS = 4000;
 export const isCurrentEpisode = (state: PineState, episodeId: string | undefined): boolean =>
   episodeId !== undefined && state.playback.currentEpisodeId === episodeId;
 
+/** The episode plays as its alternate video, or as a YouTube video inline: those are other cuts. */
+const playsOtherMedia = (state: PineState): boolean =>
+  state.playback.usingAlternateMedia || Boolean(currentInlineTransport());
+
 /**
- * The length the player measured for this episode's own audio, in ms; 0 while unknown. Also 0
- * for its alternate video and for a YouTube video playing inline: those are other cuts.
+ * The length the player measured for this episode's own audio, in ms; 0 while unknown, and
+ * always 0 for other media.
  */
 export function playingLengthMs(state: PineState, episodeId: string | undefined): number {
   if (episodeId === undefined || !isCurrentEpisode(state, episodeId)) return 0;
-  if (state.playback.usingAlternateMedia || currentInlineTransport()) return 0;
+  if (playsOtherMedia(state)) return 0;
   return getMeasuredDurationMs(episodeId);
 }
 
@@ -60,7 +64,7 @@ export function alignedRunsOf(notes: NotesState, episodeKey: string, episode: Ep
 
 /**
  * Waits until the player has measured the episode that just started: its length in ms, 0 when
- * the limit passed first, or null when the wait was aborted or another episode took over.
+ * the limit passed first or other media plays (that never gets a length here), or null when the wait was aborted or another episode took over.
  */
 export function waitForPlayingLength(episodeId: string, signal: AbortSignal): Promise<number | null> {
   return new Promise((resolve) => {
@@ -76,7 +80,7 @@ export function waitForPlayingLength(episodeId: string, signal: AbortSignal): Pr
     const settled = (state: PineState): boolean => {
       const lengthMs = playingLengthMs(state, episodeId);
       const current = isCurrentEpisode(state, episodeId);
-      if (current && lengthMs === 0) return false;
+      if (current && lengthMs === 0 && !playsOtherMedia(state)) return false;
       finish(current ? lengthMs : null);
       return true;
     };
