@@ -84,7 +84,7 @@ iOS build 17 and Android versionCode 17, with the same features on the App Store
 ## Planned for 1.0.8: Spruce in 20 languages (Dan, 2026-12-28)
 
 - [ ] **A language setting:** Settings gets a Language row. It follows the phone's language until the listener picks one, and changes the app without a reinstall.
-- [ ] **Every app in the top 20 languages:** iPhone, iPad, CarPlay and Android, all in the same release. Dan approved the list on 2027-01-01: English, Chinese (Simplified and Traditional), Hindi, Spanish, French, Bengali, Portuguese (Brazil), Indonesian, Russian, German, Japanese, Vietnamese, Turkish, Korean, Italian, Polish, Dutch, Thai and Swedish.
+- [ ] **Every app in the top 20 languages:** iPhone, iPad and Android, all in the same release. Dan approved the list on 2027-01-01: English, Chinese (Simplified and Traditional), Hindi, Spanish, French, Bengali, Portuguese (Brazil), Indonesian, Russian, German, Japanese, Vietnamese, Turkish, Korean, Italian, Polish, Dutch, Thai and Swedish.
 - [ ] Move all interface text into translation files, with English as the fallback. A test finds text left in the code and keys missing in a language.
 - [ ] Plurals, dates, numbers and sizes by language. All 20 read left to right.
 - [ ] **The release after 1.0.8: Arabic and Urdu**, with a right-to-left layout for the whole app and the website (Dan, 2027-01-01). The scrubber and the skip buttons keep their direction.
@@ -295,7 +295,7 @@ Details are in [CHANGELOG.md](../CHANGELOG.md) and [decisions.md](decisions.md).
 
 ## Open platform threads
 
-- **CarPlay entitlement.** `plugins/withCarPlay.js` adds `com.apple.developer.carplay-audio` only when `enableEntitlement` is true or `SPRUCE_ENABLE_CARPLAY_ENTITLEMENT=1`. `app.json` sets it to `false` until Apple approves the request. See NAT-26 below.
+- **CarPlay entitlement.** `plugins/withCarPlay.js` adds `com.apple.developer.carplay-audio` only when `enableEntitlement` is true or `SPRUCE_ENABLE_CARPLAY_ENTITLEMENT=1`. `app.json` sets it to `false` until Apple approves the request. **On hold (Dan, 2027-01-01): nothing was sent to Apple yet, and no release is planned.** Until then, the website, the store texts and the guides do not name CarPlay.
 - **iOS App Store.** 1.0.0 (build 4) is live ([app-store-submission.md](app-store-submission.md), section 9). iOS runs Bare Kit on V8, because Apple refused build 1 for private JavaScriptCore symbols (ADR-028). iOS sells credits through StoreKit 2 consumables as well as Lightning (ADR-029). France waits for its encryption declaration (ADR-030).
 - **Play Billing.** Built in 1.0.2: installs from Google Play buy credits through Google Play Billing, or by Lightning from 1.0.6 build 14, and other Android installs use Lightning (ADR-037). The Play Console steps in [google-play-submission.md](google-play-submission.md) are still open.
 - **Device checks** (no automated test can cover them):
@@ -324,7 +324,6 @@ Details are in [CHANGELOG.md](../CHANGELOG.md) and [decisions.md](decisions.md).
 | D04 | Should a feed that cannot be verified (entry past the 64 MB read cap or over 2 MB (ADR-035), item dropped, datacenter-blocked) fall back to a media-keyed job? Better coverage, weaker defense against feed-key poisoning. |
 | D05 | Should URL-caused failures (bad media, drip feeds, out-of-range clips) keep a small fee? |
 | EAS | There is no `eas.json` and no EAS project id in `app.json`. Run `npx eas-cli@latest build:configure` before the first EAS build. |
-| NAT-26 | Is CarPlay in the first App Store release? If yes, get Apple's approval and set the entitlement in a production build profile. If no, consider turning the bridge off until then. |
 
 ## Deferred findings
 
