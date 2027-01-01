@@ -71,9 +71,10 @@ The standing device checks are under "Open platform threads".
 ## Planned for 1.0.8: Spruce in 20 languages (Dan, 2026-12-28)
 
 - [ ] **A language setting:** Settings gets a Language row. It follows the phone's language until the listener picks one, and changes the app without a reinstall.
-- [ ] **Every app in the top 20 languages:** iPhone, iPad, CarPlay and Android, all in the same release. Agree on the 20 languages with Dan first.
+- [ ] **Every app in the top 20 languages:** iPhone, iPad, CarPlay and Android, all in the same release. Dan approved the list on 2027-01-01: English, Chinese (Simplified and Traditional), Hindi, Spanish, French, Bengali, Portuguese (Brazil), Indonesian, Russian, German, Japanese, Vietnamese, Turkish, Korean, Italian, Polish, Dutch, Thai and Swedish.
 - [ ] Move all interface text into translation files, with English as the fallback. A test finds text left in the code and keys missing in a language.
-- [ ] Plurals, dates, numbers and sizes by language. Right-to-left layout if Arabic, Urdu or another such language is among the 20.
+- [ ] Plurals, dates, numbers and sizes by language. All 20 read left to right.
+- [ ] **The release after 1.0.8: Arabic and Urdu**, with a right-to-left layout for the whole app and the website (Dan, 2027-01-01). The scrubber and the skip buttons keep their direction.
 - [ ] Check long translations with large Text Size on small phones, and with VoiceOver and TalkBack.
 - [ ] Texts the server sends (errors, notices), notifications, permission prompts, store pages and screenshots.
 - [ ] **The website in the same 20 languages (Dan, 2027-01-01):** a language menu on every page changes the site at once, and each language has its own address for search engines. Support comes with it. The English text of Privacy and Terms stays the binding one.
